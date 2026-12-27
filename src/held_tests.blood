@@ -73,3 +73,152 @@ test "picked lines out of view are told of, and come into view" {
         a.build_ui()
     }
 }
+test "a mask on a whole layer leaves the masks in it as they look" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = held_four()
+        let v = a.doc.layers[0].items.clone()
+        a.new_layer("Shape")
+        let by = a.add(plate_at(0.0, 0.0, 60.0, 400.0))
+        a.cur = 0
+        a.sel = v.clone()
+        assert !a.is_tied()
+        a.undo.clear()
+        a.tie_to([by])
+        assert a.undo.len() == 1 && a.sel.len() == v.len()
+        for i in a.sel { assert a.pool[i].sh.tied > 0 && bounds(a.pool[i].sh.area).1.x < 60.1 }
+        // The one that was masked before still keeps to its old outline, which begins at 20.
+        assert bounds(a.pool[a.sel[3]].sh.area).0.x > 19.9 && a.pool[a.sel[3]].sh.own.len() == 1
+        a.do_undo()
+        assert a.doc.layers[0].items == v
+    }
+}
+/// A closed square of line, and lines through it on the layer above.
+fn held_space() -> App needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    let a = pile()
+    let q = poly_path([pt(100.0, 100.0), pt(300.0, 100.0), pt(300.0, 300.0), pt(100.0, 300.0)])
+    a.doc.layers[0].items = [a.alloc(Shape { paths: [q], brush: Brush { size: 6.0, min_size: 1.0 } })]
+    a.doc.layers[1].items = [a.alloc(beam(150.0)), a.alloc(beam(200.0))]
+    a.cur = 1
+    a.tool = .Select
+    a.undo.clear()
+    a
+}
+fn space_at(mut a: App, p: P) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    a.book.space = 1
+    a.space_tap(p)
+    let n: u64 = 0
+    while a.book.space >= 2 && n < 5000 {
+        a.space_step()
+        n += 1
+    }
+}
+test "picked lines are put in a closed space afterwards, one step, and stay there when its lines move" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = held_space()
+        let v = a.doc.layers[1].items.clone()
+        a.sel = [v[0]]
+        space_at(mut a, pt(200.0, 200.0))
+        assert a.undo.len() == 1 && a.sel.len() == 1 && hold_of(a.pool[a.sel[0]].sh) == HELD_AREA
+        let b = bounds(a.pool[a.sel[0]].sh.area)
+        assert b.0.x > 99.0 && b.0.x < 106.0 && b.1.x > 294.0 && b.1.x < 301.0 && a.doc.layers[1].items[1] == v[1]
+        let held = a.sel.clone()
+        a.cur = 0
+        a.sel = a.doc.layers[0].items.clone()
+        a.map_sel(Mat.shift(50.0, 0.0))
+        assert bounds(a.pool[held[0]].sh.area).0.x == b.0.x
+        a.do_undo()
+        a.do_undo()
+        assert a.doc.layers[1].items == v
+        // Outside of it nothing closes in, and nothing changes.
+        a.sel = [v[0]]
+        space_at(mut a, pt(380.0, 380.0))
+        assert a.undo.len() == 0 && a.doc.layers[1].items == v && a.book.space == 0
+    }
+}
+test "an area takes the place of a mask, and free lets go of it" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = held_space()
+        let v = a.doc.layers[1].items.clone()
+        let by = a.alloc(plate_at(0.0, 0.0, 160.0, 400.0))
+        a.doc.layers[2].items = [by]
+        a.sel = [v[0]]
+        a.tie_to([by])
+        assert hold_of(a.pool[a.sel[0]].sh) == HELD_MASK
+        space_at(mut a, pt(200.0, 200.0))
+        let s = a.pool[a.sel[0]].sh.clone()
+        assert s.tied == 0 && s.own.len() == 0 && hold_of(s) == HELD_AREA && bounds(s.area).1.x > 290.0
+        a.hold_by(0)
+        assert a.pool[a.sel[0]].sh.area.len() == 0
+        // Live water can't, and says so.
+        a.pool[a.sel[0]].sh.brush.mode = MODE_WATER
+        let n = a.undo.len()
+        space_at(mut a, pt(200.0, 200.0))
+        assert a.undo.len() == n
+    }
+}
+test "a whole layer goes in a space with all that is held in it, is clipped, and let go again" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = held_space()
+        a.doc.layers[1].items.push(a.alloc(Shape { atop: true, ..beam(202.0) }))
+        let v = a.doc.layers[1].items.clone()
+        a.ask_held(100.0)
+        assert a.book.ask_all && a.take_held([1]) && a.sel.len() == 3
+        space_at(mut a, pt(200.0, 200.0))
+        assert a.undo.len() == 1
+        for i in a.sel { assert a.pool[i].sh.area.len() > 0 }
+        assert a.pool[a.sel[2]].sh.atop
+        a.do_undo()
+        assert a.doc.layers[1].items == v
+        a.hold_layers([1], true)
+        assert a.doc.layers[1].clip && a.undo.len() == 1
+        a.hold_layers([1], false)
+        assert !a.doc.layers[1].clip && a.undo.len() == 2
+        a.hold_layers([0], true)
+        assert a.undo.len() == 2
+        // Several at once.
+        pick_all(mut a, [1, 2])
+        assert a.take_held(a.asked_layers()) && a.sel.len() == 4 && !a.wide()
+    }
+}
+test "a hold that leaves nothing to see says so" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = held_space()
+        let v = a.doc.layers[1].items.clone()
+        let by = a.alloc(plate_at(0.0, 300.0, 50.0, 50.0))
+        a.doc.layers[2].items = [by]
+        a.sel = [v[0]]
+        a.tie_to([by])
+        assert a.nothing_shows(a.sel) && a.toast.starts_with("Nothing of it")
+        a.do_undo()
+        a.sel = [v[0]]
+        space_at(mut a, pt(200.0, 200.0))
+        assert a.toast == "Stays in this space, also when the lines around it move"
+        assert !a.nothing_shows(a.sel)
+    }
+}
+test "paint in a space can be a mask itself, and only what shows of it counts" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = held_space()
+        a.sel = [a.doc.layers[1].items[0]]
+        space_at(mut a, pt(200.0, 200.0))
+        let r = a.rings_of(a.sel)
+        let b = bounds(r)
+        // The line runs from 10 to 200, the space begins at 103.
+        assert r.len() > 0 && b.0.x > 99.0 && b.0.x < 106.0 && b.1.x > 195.0
+    }
+}
+test "a layer with its outline in it goes in that outline, and the outline stays whole" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = held_space()
+        let ring = a.doc.layers[0].items[0]
+        a.doc.layers[1].items.insert(0, ring) ?? ()
+        a.doc.layers[0].items.clear()
+        a.sel = a.doc.layers[1].items.clone()
+        space_at(mut a, pt(200.0, 230.0))
+        assert a.undo.len() == 1 && a.doc.layers[1].items[0] == ring && a.sel[0] == ring
+        for k in 1..3u64 {
+            let b = bounds(a.rings_of([a.sel[k]]))
+            assert b.0.x > 99.0 && b.0.x < 106.0 && b.1.x > 195.0
+        }
+    }
+}

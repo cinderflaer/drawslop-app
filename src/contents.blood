@@ -34,6 +34,8 @@ pub struct Book {
     wider: bool = false
     // The list that says how something is held is open, at this height; when a row was picked last
     ask: Option<f32> = .None, flash: f32 = -9999.0, high: f32 = 0.0
+    // That list is about whole layers; a tap is awaited that says which space is meant (1), or that space is being looked for (2, or 3 with the closed lines among what is picked), and where the tap was
+    ask_all: bool = false, space: u64 = 0, space_at: P = P {}
 }
 pub const ROW_ID: u64 = 40000
 /// Pictures of groups come after those of the home screen.
@@ -311,6 +313,7 @@ pub fn App.book_row(mut a: App, i: u64, x: f32, y: f32, w: f32) needs { Host, st
     if n > 0 && !all { a.ring(lx, y + 1.5 * d, rx - lx, h - 3.0 * d, 8.0 * d, t.on) }
     if asks {
         if !all { a.take_row(r, false) }
+        a.book.ask_all = false
         if a.sel.len() > 0 { a.book.ask = .Some(y) }
         return
     }
@@ -476,6 +479,7 @@ fn App.take_row(mut a: App, r: Line, add: bool) needs { Host, std.tasks.Tasks } 
     }
     if add { a.part_of(r.l) } else { a.book.many.clear() }
     let ids = a.line_ids(r)
+    a.book.space = 0
     if a.tying && a.sel.len() > 0 {
         a.tie_for = ids.clone()
         return

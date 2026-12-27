@@ -54,7 +54,7 @@ fn App.write_parts(a: App, mut w: AiFile, j: StrokeJob, t: Todo, cut: u64, mut v
             grain.push(id)
             continue
         }
-        if !rubs_out(a.pool[id].sh) && !j.takes(id) { continue }
+        if !rubs_out(a.pool[id].sh) && !j.takes(id) || !t.within && a.keeps_ground(t.l, id) { continue }
         let met = false
         for k in t.from..cut { if !met && !rubs_out(a.pool[t.items[k]].sh) && a.nearby(id, t.items[k]) { met = true } }
         if met { off.push(id) }
@@ -117,7 +117,10 @@ fn App.write_walk(a: App, mut w: AiFile, j: StrokeJob, move t: Todo, mut v: Vec<
     for g in t.n.gs { if g.0 == t.at { whole = .Some((g.0, g.1, g.2.clone())) } }
     if whole is .Some(g) {
         let own: Vec<(u64, Vec<u64>)> = []
-        for m in t.masks { if m.0 > g.0 && m.0 < g.1 { own.push((m.0, m.1.clone())) } }
+        if a.keeps_ground(t.l, t.items[g.0]) {
+            // Only what is rubbed out in it, and that up to its end at most.
+            for m in masks_in(t.items, g.0, g.1, t.masks) { own.push((m.0, m.1.clone())) }
+        } else { for m in t.masks { if m.0 > g.0 && m.0 < g.1 { own.push((m.0, m.1.clone())) } } }
         let fast = false
         for q in a.doc.layers[t.l].groups { if q.lock && !q.hide && q.items.contains(t.items[g.0]) { fast = true } }
         w.o.push_str(if fast { "1 A\nu\n0 A\n" } else { "u\n" })

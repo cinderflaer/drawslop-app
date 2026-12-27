@@ -22,7 +22,7 @@ pub fn Brush.solid_dabs(b: Brush) -> bool {
 
 /// Issue 174. Photoshop's hard texture modes put a step on the tip, at 100%. On the finer tip of a closer look more paint passes it, and a pencil grows
 /// darker as one zooms in. With this on the dabs keep the look of 100% above it, and that is broken into fine specks when the stroke is laid: see
-/// specked() in native/shaders.hlsl.h. Up to 100%, under a smudge and in traced exports nothing changes. Off: the old look.
+/// specked() in native/shaders.hlsl.h. Up to 100% and under a smudge nothing changes. Traced exports have the tip of 100% too, but no specks. Off: the old look.
 const FINE_SPECKS: bool = true
 /// How strong the specks are, 0 for none.
 pub fn Brush.fine_specks(b: Brush) -> f32 { if FINE_SPECKS { b.specks_due() } else { 0.0 } }

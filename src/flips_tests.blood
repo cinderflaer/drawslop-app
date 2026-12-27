@@ -92,3 +92,11 @@ test "several picked layers flip together around their common middle" {
         assert first_x(a, a.doc.layers[0].items[0]) == 10.0
     }
 }
+test "paint that shows only inside other paint does not move the middle of a flip" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = flips_sheet()
+        a.doc.layers[0].items.push(a.alloc(Shape { atop: true, paths: [Path { a: [corner_at(pt(100.0, 60.0)), corner_at(pt(390.0, 60.0))] }] }))
+        a.flip_picked(true)
+        assert near_to(first_x(a, a.doc.layers[0].items[0]), 200.0)
+    }
+}

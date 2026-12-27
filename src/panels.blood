@@ -49,6 +49,7 @@ priv fn toolbar(mut a: App) needs { Host, std.sys.Fs } {
             if k != .Select && k != .Node && k != .Width && k != .Eraser { a.sel.clear() }
             if !again { a.only.clear() }
             a.tying = false
+            a.book.space = 0
             if k != .Select && k != .Eraser { a.within = .None }
             a.nodes.clear()
             let p = match k {
@@ -430,7 +431,7 @@ priv fn layers(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
     let hw = (w - 42.0 * d) * 0.5
     if a.btn(402, x + 18.0 * d, by + 50.0 * d, hw, 30.0 * d, "${if inner { "Layer: " } else { "" }}${BLENDS[bl % 12]}", false) { a.pop = if a.pop == .Blend { .Layers } else { .Blend } }
     let gr = a.doc.layers[c].grain
-    if a.btn(409, x + 24.0 * d + hw, by + 50.0 * d, hw, 30.0 * d, if gr == 0 { if inner { "Layer: Grain" } else { "Grain" } } else { "Grain: ${INK_NAMES[(gr - 1) % 8]}" }, gr > 0) { if wide { a.say("Grain goes on one layer at a time. Tap Done first") } else { a.pop = if a.pop == .Grain { .Layers } else { .Grain } } }
+    if a.btn(if wide { 3718 } else { 409 }, x + 24.0 * d + hw, by + 50.0 * d, hw, 30.0 * d, if wide { "Show inside" } else { if gr == 0 { if inner { "Layer: Grain" } else { "Grain" } } else { "Grain: ${INK_NAMES[(gr - 1) % 8]}" } }, gr > 0 && !wide) { if wide { a.ask_held(by + 50.0 * d) } else { a.pop = if a.pop == .Grain { .Layers } else { .Grain } } }
     // A layer others are clipped to can be hidden while its shape still counts.
     if half {
         if a.btn(3710, x + 18.0 * d, by + 88.0 * d, w - 36.0 * d, 30.0 * d, "Hide, still clip", a.doc.layers[c].ghost) { a.toggle_ghost(c) }
@@ -445,7 +446,10 @@ priv fn layers(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
         if a.btn(3714, x + 18.0 * d, by + 129.0 * d, bw, 34.0 * d, "Merge", false) { a.merge_many(false) }
         if a.btn(3715, x + 24.0 * d + bw, by + 129.0 * d, bw, 34.0 * d, "Group", false) { a.merge_many(true) }
         if a.btn(3711, x + 30.0 * d + bw * 2.0, by + 129.0 * d, bw, 34.0 * d, "One shape", false) { a.join_many() }
-    } else { if a.btn(3711, x + 18.0 * d, by + 130.0 * d, w - 36.0 * d, 30.0 * d, "Make one shape", false) { a.join_layer() } }
+    } else {
+        if a.btn(3711, x + 18.0 * d, by + 129.0 * d, hw, 34.0 * d, "Make one shape", false) { a.join_layer() }
+        if a.btn(3718, x + 24.0 * d + hw, by + 129.0 * d, hw, 34.0 * d, "Show inside", false) { a.ask_held(by + 129.0 * d) }
+    }
     by += 38.0 * d
     let c = a.cur
     let iy = by + 154.0 * d
@@ -544,6 +548,7 @@ fn App.many_row(mut a: App, x: f32, y: f32, w: f32, by: f32) needs { Host, std.t
     if a.icon_btn(408, I_TRASH, cx + s * 5.0, y, b, false, true) { a.bin_many() }
     if a.pop == .Grain { a.pop = .Layers }
     a.blend_menu(x - 18.0 * d, by, w + 36.0 * d)
+    a.held_menu(x - 18.0 * d, w + 36.0 * d)
 }
 priv fn row_btn(mut a: App, id: u64, x: f32, y: f32, w: f32, s: str, key: str) -> bool {
     let d = a.dpi
@@ -1309,7 +1314,7 @@ priv fn overlay(mut a: App) needs { Host, std.tasks.Tasks } {
     if a.lift.rest { a.lift_shown() }
     if a.tool != .Select { return }
     // While all of one colour gets another one, nothing covers it.
-    if !(a.same.on && a.pop == .Color) && !a.grad.on && !a.bend.due && !(a.sel.len() > 40 && a.whole_layers()) { a.trace_picked(1.4 * d, c.fade(0.8)) }
+    if !(a.same.on && a.pop == .Color) && !a.grad.on && !a.bend.due && !(a.sel.len() > 40 && a.only_whole()) { a.trace_picked(1.4 * d, c.fade(0.8)) }
     if a.drag == .None || a.drag == .Ui { a.show_kin() }
     if a.bending() { return a.bend_overlay(c) }
     if a.grad.on { return a.grad_overlay() }

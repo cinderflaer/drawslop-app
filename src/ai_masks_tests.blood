@@ -160,3 +160,70 @@ test "the parts of erasers laid over each other take away just what all did toge
     // Who hardly takes anything beside a strong one has no part there; who took all still takes all.
     assert m[1][3] == 0 && m[0][0] == 255 && m[1][0] == 255 && m[0][8] == 20
 }
+/// Lines of see-through paint one over another, each with a line that shows only on it. As groups with their own ground in one layer, or each on a layer.
+priv fn vein_pile(n: u64, layers: bool) -> App needs { Host } {
+    let a = mask_page()
+    for k in 0..n {
+        if layers && k > 0 { a.new_layer("Veins $k") }
+        let y = 100.0 + k.to_f32() * 3.0
+        let low = a.add(Shape { sc: Col { r: 0.2, a: 0.5 }, ..mask_ink(y) })
+        let top = a.add(Shape { atop: true, sc: Col { g: 0.2 + k.to_f32() * 0.1 }, ..mask_ink(y + 1.0) })
+        if !layers { a.doc.layers[0].groups.push(Group { id: k + 1, name: "Veins $k", own: true, items: [low, top] }) }
+    }
+    a
+}
+/// How much there is in masks in the file.
+priv fn masked_much(mut a: App, look: u64, hidden: bool) -> (u64, u64) needs { Host, std.tasks.Tasks, std.sys.Fs } {
+    let set = ExportSet { kind: OUT_AI, paper: false, look: look, hidden: hidden }
+    let j = a.pens_begin(set)
+    while a.pens_step(mut j) {}
+    let o = std.bytes.Bytes.new()
+    for q in a.stroke_blocks(j, set, a.export_area(set), a.doc.w, a.doc.h) { o.push_bytes(inflated(q)) }
+    let w = o.to_str() ?? ""
+    (mask_count(w, "%_/Mask :"), mask_count(w, "\n%_S\n") + mask_count(w, "\n%_N\n") + mask_count(w, "\n%_f\n") + mask_count(w, "\n%_F\n"))
+}
+test "groups with their own ground over one another are masked each by its own paint, as on layers of their own" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        for look in [LOOK_QUICK, LOOK_BEST] {
+            let a = vein_pile(6, false)
+            let b = vein_pile(6, true)
+            let x = masked_much(mut a, look, false)
+            let y = masked_much(mut b, look, false)
+            assert x.0 == 6 && y.0 == 6
+            assert x.1 == y.1 && x.1 > 0
+            // Copied, flipped and moved it stays so.
+            a.sel = a.doc.layers[0].groups[5].items.clone()
+            a.map_sel(Mat { a: -1.0, e: 600.0 })
+            assert masked_much(mut a, look, false) == x
+            // Hidden groups that go along are masked by their own paint as well.
+            a.hide_group(3, true)
+            assert masked_much(mut a, look, true) == x
+        }
+    }
+}
+test "what is rubbed out in a group with its own ground is a mask on that group only" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let rub = Brush { size: 30.0, min_size: 1.0, mode: MODE_DAB, dab: Dab { tool: 3 } }
+        let much: Vec<(u64, u64)> = []
+        for way in 0..3u64 {
+            let a = mask_page()
+            let _ = a.add(mask_block(Col { r: 1.0, a: 1.0 }))
+            if way == 1 { a.new_layer("Veins") }
+            let low = a.add(mask_ink(100.0))
+            let off = a.add(Shape { brush: rub, ..mask_ink(102.0) })
+            // Painted over it later, in the group and outside.
+            let on = a.add(mask_ink(103.0))
+            if way != 1 { a.doc.layers[0].groups.push(Group { id: 1, name: "Veins", own: way == 0, items: [low, off, on] }) }
+            let _ = a.add(mask_ink(101.0))
+            let w = mask_words(mut a)
+            much.push((mask_count(w, "%_/Mask :"), mask_count(w, "\n%_S\n") + mask_count(w, "\n%_N\n")))
+            // The mask comes after the name of nothing: it is closed before the group is.
+            if way == 0 {
+                let q = w.split("%_/Mask :")
+                assert mask_count(q[0], "\nf\n") + mask_count(q[0], "\nF\n") == 1 && mask_count(q[1], "Veins") > 0
+            }
+        }
+        // One mask as on a layer of its own; without its own ground the slab under it has one too.
+        assert much[0] == much[1] && much[0].0 == 1 && much[2].0 == 2
+    }
+}

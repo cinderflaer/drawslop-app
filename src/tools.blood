@@ -900,6 +900,7 @@ pub fn App.press_canvas(mut a: App, e: Ev, real: bool) needs { Host, std.tasks.T
         }
         .Select => {
             if a.tying && a.sel.len() > 0 { return a.tie_at(p) }
+            if a.book.space > 0 && a.sel.len() > 0 { return a.space_tap(p) }
             if a.grad.on && a.grad_press(p) { return }
             if a.grab_bend(p, grab * 1.3) {
                 a.drag = .Bend

@@ -45,6 +45,21 @@ test "an Illustrator file has layers by name, live lines with their width, and g
         assert !has(v, "(Drawslop 2)")
     }
 }
+test "a plain shape keeps its gradient in the Illustrator file with the exact look" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = canvas()
+        for kind in [G_LINE, G_ROUND] {
+            let s = block(10.0, 20.0, 100.0)
+            s.grad = Grad { kind: kind, a: pt(10.0, 20.0), b: pt(110.0, 60.0), c: pt(0.0, 90.0), stops: two_shades(Col { r: 1.0 }, Col { b: 1.0, a: 0.0 }) }
+            let _ = a.add(s)
+        }
+        let j = a.export_begin(ExportSet { kind: OUT_AI })
+        while j.on { a.svg_step(mut j) }
+        let svg = std.mem.replace(mut j.o, std.bytes.Bytes.new())
+        let v = unpack_all(a.ai_blocks(std.bytes.Bytes.into_vec(move svg), [], j, a.doc.w, a.doc.h))
+        for s in ["%AI5_BeginGradient: (Gradient 1)", "%AI5_BeginGradient: (Gradient 2)", "1 (Gradient 1) ", "1 (Gradient 2) ", "0 Bg", "1 Bg"] { assert has(v, s) }
+    }
+}
 test "one layer, what is drawn, and hidden layers" {
     provide { Host, std.sys.Host, std.tasks.PoolTasks } {
         let a = canvas()

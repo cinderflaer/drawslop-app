@@ -68,12 +68,14 @@ fn Shares.under(mut o: Shares, s: Shape, rings: Vec<Vec<P>>) -> Vec<Vec<P>> {
     o.v[o.v.len() - 1].clone()
 }
 pub fn App.can_tie(a: App) -> bool { a.sel.len() > 0 }
+/// Whether all that is picked is masked. With only some of it masked, a whole layer for one, a mask can still be put on all of it.
 pub fn App.is_tied(a: App) -> bool {
-    for i in a.sel { if a.pool[i].sh.tied > 0 { return true } }
-    false
+    for i in a.sel { if a.pool[i].sh.tied == 0 { return false } }
+    a.sel.len() > 0
 }
 pub fn App.tie_ask(mut a: App) {
     a.tying = !a.tying
+    a.book.space = 0
     if a.tying { a.say("Now tap the shape or group it should show inside, here or in the Layers panel") }
 }
 /// What lies under a tap that is not selected itself: the shape with its whole group.
@@ -138,12 +140,17 @@ pub fn App.tie_to(mut a: App, whole: Vec<u64>) needs { Host, std.tasks.Tasks } {
     let v: Vec<Shape> = []
     let shares = Shares {}
     let held = a.sel_in_order()
+    let mixed = !a.is_tied()
     for i in held {
         let s = a.pool[i].sh.clone()
         if s.tied == 0 {
             s.own = if s.grow > 0.0 { shares.wider(s.area, s.grow) } else { s.area.clone() }
             s.own_bit = s.bit
-        }
+        } else { if mixed && s.tied != id {
+            // Masked already, among others that are not: it keeps to what it showed in, as a fixed space, within the new mask.
+            s.own = s.area.clone()
+            s.own_bit = false
+        } }
         s.grow = 0.0
         s.bit = false
         s.tied = id
@@ -175,7 +182,7 @@ pub fn App.tie_to(mut a: App, whole: Vec<u64>) needs { Host, std.tasks.Tasks } {
     }
     while a.undo.len() > steps + 1 { let _ = a.undo.remove(a.undo.len() - 1) ?? Doc {} }
     a.tie_note(id)
-    a.say("Shows only inside it now. Both stay whole: move or change them, the mask follows")
+    a.say(if a.nothing_shows(a.sel) { "Nothing of it lies inside that shape. Move one of them, or take it back with Undo" } else { "Shows only inside it now. Both stay whole: move or change them, the mask follows" })
 }
 fn App.in_order(a: App, ids: Vec<u64>) -> Vec<u64> {
     let v: Vec<u64> = []

@@ -26,6 +26,8 @@ XB="$DEVELOPER_DIR/usr/bin/xcodebuild -project native/ios/Drawslop.xcodeproj -sc
 if [ "$1" = sim ]; then $XB -destination 'generic/platform=iOS Simulator' -sdk iphonesimulator CODE_SIGN_IDENTITY=- build; echo "built $O/dd/Build/Products/Release-iphonesimulator/Drawslop.app"; exit; fi
 if [ "$1" != install ]; then $XB -destination generic/platform=iOS CODE_SIGNING_ALLOWED=NO build; echo "built (unsigned)"
   if [ "$1" = ipa ]; then P=$O/Payload/Drawslop.app; rm -rf $O/Payload $O/Drawslop.ipa; mkdir -p $O/Payload; cp -R $O/dd/Build/Products/Release-iphoneos/Drawslop.app $O/Payload/
+    # Notes for a debugger name the folders of this computer: not in what goes out.
+    "$BIN/strip" -S $P/Drawslop
     if [ -n "$BRUSHES" ]; then mkdir -p $P/Brushes; cp "$BRUSHES"/*.slopbrush $P/Brushes/; if [ -d "$BRUSHES/pics" ]; then cp -R "$BRUSHES/pics" $P/Brushes/; fi; fi; (cd $O && zip -qry Drawslop.ipa Payload); echo "packed $O/Drawslop.ipa"; fi
   exit; fi
 TEAM=${TEAM:-$(defaults read com.apple.dt.Xcode IDEProvisioningTeamByIdentifier 2>/dev/null | sed -n 's/.*teamID = "*\([A-Z0-9]*\).*/\1/p' | head -1)}

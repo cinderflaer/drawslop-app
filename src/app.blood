@@ -230,7 +230,7 @@ pub fn App.table_row(mut a: App, i: u64) {
     }
     let c = a.pool[i].sh.sc
     let c2 = a.pool[i].sh.sc2
-    let b = a.pool[i].sh.brush
+    let b = hairs_over(a.pool[i].sh.brush, a.pool[i].sh.mir)
     if b.mode == MODE_OIL { a.oil_shape_row(i) } else { a.brush_rows(SLOTS + i * ROWS + 1, c, c2, b, s, lie) }
     if !a.pool[i].sh.stroke { a.put_row(SLOTS + i * ROWS + ROWS - 1, lie_row(lie, Brush {}, 1.0, true)) }
     if a.pool[i].sh.atop && b.mode == MODE_DAB { a.table[SLOTS + i * ROWS + 5].r1 += 32.0 }

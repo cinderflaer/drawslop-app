@@ -45,6 +45,15 @@ fn over_angle(g: f32, mir: u64) -> f32 {
         _ => g + 3.1415927
     }
 }
+/// Bristles are a grain that travels with the brush, and the graphics card knows no mirrored one. Half a turn puts the hairs in the other order just as
+/// well, and along the stroke they still join up; only the specks in them are others.
+fn hairs_over(b: Brush, mir: u64) -> Brush {
+    if b.mode != MODE_DAB || mir != MIR_H && mir != MIR_V { return b }
+    let q = b
+    if q.dab.main.grain > 0 && q.dab.main.move_g <= 0.995 { q.dab.main.gangle += 3.1415927 }
+    if q.dab.second.grain > 0 && q.dab.second.move_g <= 0.995 { q.dab.second.gangle += 3.1415927 }
+    q
+}
 /// Turns everything from `from` on over: corners, and for prints the angle and the side. `b` laid them.
 fn mirror_mesh(mut m: Mesh, from: u64, b: Brush, mir: u64) {
     let k = over_by(mir)

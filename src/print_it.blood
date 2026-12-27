@@ -21,6 +21,24 @@ fn tied(s: Shape) -> bool {
     b.mode == MODE_WATER || b.mode == MODE_OIL || (b.mode == MODE_DAB && (b.dab.tool == 1 || b.dab.tool == 2 || (b.dab.tool != 3 && b.dab.blend > 0)))
 }
 fn rubs(s: Shape) -> bool { s.wipe || (s.stroke && s.brush.mode == MODE_DAB && s.brush.dab.tool == 3) }
+/// The ink a filled shape asks for. One with a gradient is not seen in its plain colour: it goes by the mean of the gradient, where that has paint.
+fn fill_ink(s: Shape) -> Col {
+    if s.grad.kind == 0 || s.grad.stops.len() < 2 { return s.fc }
+    let o = Col { r: 0.0, g: 0.0, b: 0.0, a: s.fc.a }
+    let n: f32 = 0.0
+    for i in 0..32u64 {
+        let c = s.grad.at((i.to_f32() + 0.5) / 32.0)
+        o.r += c.r * c.a
+        o.g += c.g * c.a
+        o.b += c.b * c.a
+        n += c.a
+    }
+    if n < 0.001 { return s.fc }
+    o.r = o.r / n
+    o.g = o.g / n
+    o.b = o.b / n
+    o
+}
 /// The same shape as an opening in another plate.
 fn opening(s: Shape) -> Shape {
     let o = s.clone()
@@ -46,14 +64,15 @@ fn App.bits(mut a: App, ids: [u64], mut out: Vec<Patch>) needs { Host } {
             out.push(Patch { id: id, rub: true })
             continue
         }
-        if s.fill && s.stroke && hue_gap(s.fc, s.sc) > 0.08 {
+        let ink = fill_ink(s)
+        if s.fill && s.stroke && hue_gap(ink, s.sc) > 0.08 {
             let f = a.alloc(Shape { stroke: false, ..s.clone() })
-            out.push(Patch { id: f, c: s.fc, area: d.x * d.y })
+            out.push(Patch { id: f, c: ink, area: d.x * d.y })
             let q = a.alloc(Shape { fill: false, ..s.clone() })
             out.push(Patch { id: q, c: s.sc, area: d.len() * s.brush.size })
             continue
         }
-        if s.fill { out.push(Patch { id: id, c: s.fc, area: d.x * d.y }) } else { out.push(Patch { id: id, c: s.sc, area: d.len() * s.brush.size }) }
+        if s.fill { out.push(Patch { id: id, c: ink, area: d.x * d.y }) } else { out.push(Patch { id: id, c: s.sc, area: d.len() * s.brush.size }) }
     }
 }
 /// Which plate each bit goes to: colours close to each other share one, and there are never more than a print shop would use.

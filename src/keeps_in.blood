@@ -33,16 +33,23 @@ fn App.ground_of(a: App, i: u64, l: Layer) -> Vec<u64> {
     a.lies_over(i, l.items)
 }
 /// The number of the group with its own ground each shape is in, plus one; empty when there is none at all.
-fn App.grounds(a: App) -> Vec<u32> {
+fn App.grounds(a: App) -> Vec<u32> { a.grounds_of(false) }
+/// The same, with hidden groups when `all`: a file can have those too.
+fn App.grounds_of(a: App, all: bool) -> Vec<u32> {
     let v: Vec<u32> = []
     let n: u32 = 0
     for l in a.doc.layers { for g in l.groups {
         n += 1
-        if !g.own || g.hide { continue }
+        if !g.own || g.hide && !all { continue }
         if v.len() == 0 { v = Vec.filled(a.pool.len(), 0u32) }
         for i in g.items { v[i] = n }
     } }
     v
+}
+/// Whether a shape of this layer is in a group with its own ground: what it takes away is gone from that group only.
+fn App.keeps_ground(a: App, l: u64, id: u64) -> bool {
+    for g in a.doc.layers[l].groups { if g.own && g.items.contains(id) { return true } }
+    false
 }
 /// Whether paint `k` counts for what shows only on paint in `i`: in a group with its own ground nothing outside that does.
 fn counts_for(own: [u32], k: u64, i: u64) -> bool { own.len() == 0 || i >= own.len() || k >= own.len() || own[i] == 0 || own[k] == own[i] }
