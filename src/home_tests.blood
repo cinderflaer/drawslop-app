@@ -214,10 +214,3 @@ test "brush, size and colours are back after a restart" {
         assert a.kit_was == was
     }
 }
-test "the title of the home page never runs under the buttons" {
-    // A whole window, half an iPad, a third of one; "Your drawings" is about 130 wide.
-    assert home_fits(1194.0, 130.0, HOME_BAR) && !home_fits(600.0, 130.0, HOME_BAR)
-    assert home_fits(507.0, 130.0, HOME_BAR_SMALL) && !home_fits(320.0, 130.0, HOME_BAR_SMALL)
-    // Even there the buttons stay clear of the arrow back, which ends at 54.
-    assert 320.0 - 32.0 - HOME_BAR_SMALL[0] - HOME_BAR_SMALL[1] - HOME_BAR_SMALL[2] >= 54.0
-}

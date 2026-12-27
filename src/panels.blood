@@ -354,7 +354,13 @@ priv fn layers(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
         a.text(1, x + 92.0 * d + ix, ry + rh * 0.5 - 8.0 * d, a.fitted(1, plain(name), w - (if on && !wide { 178.0 } else { 146.0 }) * d - ix), ink)
         let sub = "${BLENDS[a.doc.layers[l].blend % 12]}  ${(a.doc.layers[l].opacity * 100.0).to_u64()}%"
         if a.doc.layers[l].ghost { sub = "Hidden, still clips" }
-        a.text(3, x + 92.0 * d + ix, ry + rh * 0.5 + 9.0 * d, sub, ink.fade(0.7))
+        if a.doc.layers[l].clip { if a.base_of(l) is .Some(b) {
+            sub = "Clipped to ${a.doc.layers[b].name}"
+            // As in Photoshop: a bent arrow down to the layer it is clipped to.
+            a.bent_arrow(x + 17.0 * d + (if a.book.choose { 26.0 * d } else { 0.0 }), ry + rh * 0.36, ry + rh * 0.74, 7.0 * d, t.on.mix(t.ink, 0.35))
+        } }
+        if a.has_clipped(l) { a.line(pt(x + 92.0 * d + ix, ry + rh * 0.5 + 0.5 * d), pt(x + 92.0 * d + ix + a.text_w(1, a.fitted(1, plain(name), w - (if on && !wide { 178.0 } else { 146.0 }) * d - ix)), ry + rh * 0.5 + 0.5 * d), 1.2 * d, ink) }
+        a.text(3, x + 92.0 * d + ix, ry + rh * 0.5 + 9.0 * d, a.fitted(3, plain(sub), w - (if on && !wide { 178.0 } else { 146.0 }) * d - ix), ink.fade(0.7))
         let ex = x + w - 32.0 * d
         a.icon(if a.doc.layers[l].visible && !a.doc.layers[l].ghost { I_EYE } else { I_EYE_OFF }, ex, ry + rh * 0.5, 18.0 * d, ink.fade(if a.doc.layers[l].visible { 0.9 } else { 0.5 }))
         if a.held(410 + l, ex - 18.0 * d, ry, 40.0 * d, rh, 450.0, 0.0) { a.solo(l) }
@@ -494,6 +500,7 @@ priv fn layers(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
         a.grain_menu(a.beside(x, 210.0 * d, w), by)
     }
     a.blend_menu(x, by, w)
+    a.held_menu(x, w)
 }
 /// The list of blend modes, for the layer in use or all that are picked.
 fn App.blend_menu(mut a: App, x: f32, by: f32, w: f32) {
@@ -1303,6 +1310,7 @@ priv fn overlay(mut a: App) needs { Host, std.tasks.Tasks } {
     if a.tool != .Select { return }
     // While all of one colour gets another one, nothing covers it.
     if !(a.same.on && a.pop == .Color) && !a.grad.on && !a.bend.due && !(a.sel.len() > 40 && a.whole_layers()) { a.trace_picked(1.4 * d, c.fade(0.8)) }
+    if a.drag == .None || a.drag == .Ui { a.show_kin() }
     if a.bending() { return a.bend_overlay(c) }
     if a.grad.on { return a.grad_overlay() }
     let b = a.sel_box()
@@ -1335,6 +1343,7 @@ pub fn App.build_ui(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
     a.bar_tall = a.bar_new
     a.bar_new = 0.0
     if a.pop != a.pop_was {
+        a.book.ask = .None
         // Picking layers ends with their panel.
         if a.pop != .Layers && a.pop != .Blend && a.pop != .Grain { a.book.many.clear() }
         if a.pop != .Layers && a.pop != .Blend && a.pop != .Grain { a.book.choose = false }
@@ -1370,6 +1379,7 @@ pub fn App.build_ui(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
         if a.stamp_bar() || a.grad.on {} else { if a.tool == .Width { a.width_bar() } else { if a.tool == .Select || a.tool == .Node || a.tool == .Cut { context(mut a) } } }
         if a.grad.on { a.grad_bar() } else { a.carry_bar() }
         a.only_bar()
+        a.away_note()
         a.level = 1
         if a.studio { studio(mut a) }
         a.level = 2

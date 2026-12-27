@@ -101,6 +101,7 @@ fn App.put_shades(a: App, mut w: AiFile, j: StrokeJob, ids: Vec<u64>) {
 }
 /// Items one after the other that no eraser and no group comes between, cut by what they are kept in and seen through what they lie on.
 fn App.put_stretch(a: App, mut w: AiFile, j: StrokeJob, items: Vec<u64>, from: u64, to: u64) {
+    let own = a.grounds()
     let row: Vec<u64> = []
     for i in from..to { if !rubs_out(a.pool[items[i]].sh) { row.push(i) } }
     let i: u64 = 0
@@ -118,7 +119,7 @@ fn App.put_stretch(a: App, mut w: AiFile, j: StrokeJob, items: Vec<u64>, from: u
             }
             let run: Vec<u64> = []
             let first = row[i]
-            while i < e && a.pool[items[row[i]]].sh.atop {
+            while i < e && a.pool[items[row[i]]].sh.atop && (own.len() == 0 || own[items[row[i]]] == own[items[first]]) {
                 run.push(items[row[i]])
                 i += 1
             }
@@ -126,7 +127,7 @@ fn App.put_stretch(a: App, mut w: AiFile, j: StrokeJob, items: Vec<u64>, from: u
             let on: Vec<u64> = []
             for k in 0..first {
                 let met = false
-                for r in run { if !met && a.meets(items[k], r) { met = true } }
+                for r in run { if !met && counts_for(own, items[k], r) && a.meets(items[k], r) { met = true } }
                 if met { on.push(items[k]) }
             }
             a.put_seen(mut w, j, run, on, "On the paint below")

@@ -1,0 +1,365 @@
+/// What holds what, in the list of layers. Paint can show only on the paint of its layer (Inside: Layer), only within a fixed outline (Inside: Area),
+/// or only inside one shape (a mask). As in Photoshop a bent arrow points down at it, and what is held steps to the right.
+namespace drawslop
+
+const HELD_LAYER: u64 = 1
+const HELD_AREA: u64 = 2
+const HELD_MASK: u64 = 3
+/// How a shape is held; 0 when it is free. An outline that only an eraser left is none.
+fn hold_of(s: Shape) -> u64 { if s.tied > 0 { HELD_MASK } else { if s.atop { HELD_LAYER } else { if s.area.len() > 0 && !s.bit { HELD_AREA } else { 0 } } } }
+/// The name of what makes a mask: its group, or its brush.
+fn App.mask_name(mut a: App, id: u64) -> str {
+    for l in 0..a.doc.layers.len() { for k in 0..a.doc.layers[l].items.len() {
+        let i = a.doc.layers[l].items[k]
+        if !a.pool[i].sh.gives.contains(id) { continue }
+        if a.doc.layers[l].group_with(i) is .Some(g) { return a.doc.layers[l].groups[g].name.clone() }
+        let w = a.word_of(i)
+        return a.book.words[w].clone()
+    } }
+    "a shape"
+}
+/// Notes for every row how it is held, and which rows hold others.
+fn App.mark_held(mut a: App) {
+    for k in 0..a.book.rows.len() {
+        let r = a.book.rows[k]
+        if r.kind == 0 || r.from >= r.to { continue }
+        let l = a.doc.layers[r.l].clone()
+        if r.kind == 1 && l.groups[r.g - 1].hide { continue }
+        let first = a.pool[l.items[r.from]].sh.clone()
+        let how = hold_of(first)
+        // A group is held when all of it is, by one and the same mask.
+        if r.kind == 1 { for i in r.from..r.to { if a.pool[l.items[i]].sh.tied == 0 || a.pool[l.items[i]].sh.tied != first.tied { how = 0 } } }
+        a.book.rows[k].held = how
+        if how == HELD_MASK {
+            let s = a.mask_name(first.tied)
+            let at = a.book.words.len()
+            for i in 0..a.book.words.len() { if a.book.words[i] == s { at = i } }
+            if at == a.book.words.len() { a.book.words.push(s.clone()) }
+            a.book.rows[k].by = at
+        }
+        for i in r.from..r.to { if a.pool[l.items[i]].sh.gives.len() > 0 { a.book.rows[k].under = 3 } }
+        // Paint above it, in the same group or loose as well, that shows only on what lies below: from there on down.
+        if how == HELD_LAYER || r.kind == 3 && k > 0 && a.book.rows[k - 1].kind == 2 && a.book.rows[k - 1].to >= r.to && a.book.rows[k - 1].from <= r.from { continue }
+        let above = false
+        for z in 0..k { if a.book.rows[z].l == r.l && a.book.rows[z].held == HELD_LAYER && a.book.rows[z].from >= r.to && a.book.rows[z].g == (if r.kind == 1 { 0 } else { r.g }) { above = true } }
+        if !above || a.book.rows[k].under == 3 { continue }
+        a.book.rows[k].under = 2
+        for z in 0..k { if a.book.rows[z].under == 2 && a.book.rows[z].l == r.l && a.book.rows[z].deep == r.deep { a.book.rows[z].under = 1 } }
+    }
+}
+/// The words for it.
+fn App.held_word(a: App, r: Line) -> str {
+    match r.held {
+        1 => "Layer: only on paint below"
+        2 => "Area: inside an outline"
+        3 => "Mask: ${plain(a.book.words[r.by])}"
+        _ => ""
+    }
+}
+/// A line to the left and down, with a point: from the height y0 to y1, x is where it goes down.
+fn App.bent_arrow(mut a: App, x: f32, y0: f32, y1: f32, w: f32, c: Col) {
+    let d = a.dpi
+    a.line(pt(x + w, y0), pt(x, y0), 1.5 * d, c)
+    a.line(pt(x, y0), pt(x, y1), 1.5 * d, c)
+    a.line(pt(x - 3.2 * d, y1 - 3.6 * d), pt(x, y1), 1.5 * d, c)
+    a.line(pt(x + 3.2 * d, y1 - 3.6 * d), pt(x, y1), 1.5 * d, c)
+}
+/// A small outline in dashes: paint that is kept within a fixed space. No row holds it, so there is no arrow.
+fn App.dash_box(mut a: App, x: f32, y: f32, s: f32, c: Col) {
+    let q: [P; 4] = [pt(x, y), pt(x + s, y), pt(x + s, y + s), pt(x, y + s)]
+    for k in 0..4u64 { for i in 0..3u64 {
+        let t = i.to_f32() / 3.0
+        a.line(q[k].mix(q[(k + 1) % 4], t + 0.05), q[k].mix(q[(k + 1) % 4], t + 0.24), 1.5 * a.dpi, c)
+    } }
+}
+/// The colour of what holds, and of what is held, next to the blue of what is picked.
+fn kin_col() -> Col { rgb(0xff9d2e) }
+/// Whether paint above this row that shows only on what lies below is picked now.
+fn App.counted_on(a: App, i: u64) -> bool {
+    let r = a.book.rows[i]
+    if a.sel.len() == 0 || (r.under != 1 && r.under != 2) { return false }
+    for z in 0..i { let q = a.book.rows[z]
+        if q.l == r.l && q.held == HELD_LAYER && q.from >= r.to && q.g == (if r.kind == 1 { 0 } else { r.g }) && a.line_lit(q) > 0 { return true } }
+    false
+}
+/// The sign at the left of a row: an arrow down to what holds it, a dashed outline for a space, a bracket along the rows that picked paint above counts on.
+/// A tap on it says how the row is held and lets that be changed. True when it was tapped.
+fn App.held_sign(mut a: App, i: u64, x: f32, y: f32, h: f32, left: f32) -> bool {
+    let r = a.book.rows[i]
+    let d = a.dpi
+    let c = a.theme().on.mix(a.theme().ink, 0.35)
+    if r.held == HELD_LAYER || r.held == HELD_MASK { a.bent_arrow(x + 4.0 * d, y + h * 0.3, y + h * 0.78, 7.0 * d, c) }
+    if r.held == HELD_AREA { a.dash_box(x - 2.0 * d, y + h * 0.5 - 6.0 * d, 12.0 * d, c) }
+    if a.counted_on(i) {
+        let q = x - 5.0 * d
+        let end = if r.under == 2 { y + h - 5.0 * d } else { y + h }
+        a.line(pt(q, y), pt(q, end), 2.0 * d, kin_col())
+        if r.under == 2 { a.line(pt(q, end), pt(q + 4.0 * d, end), 2.0 * d, kin_col()) }
+    }
+    // Free paint that is picked shows a pale arrow, to hold it with.
+    let n = a.line_lit(r)
+    let free = r.held == 0 && r.kind > 1 && n > 0 && n == r.to - r.from
+    if free { a.bent_arrow(x - 11.0 * d, y + h * 0.34, y + h * 0.72, 6.0 * d, a.theme().ink.fade(0.35)) }
+    if a.book.choose || r.held == 0 && !free { return false }
+    let to = if r.held > 0 { x + 14.0 * d } else { if r.kind == 3 { x + 14.0 * d } else { x } }
+    let hit = a.tap(ROW_ID + i * 8 + 6, left, y, to - left, h)
+    a.bare(ROW_ID + i * 8 + 6)
+    hit
+}
+
+// ---- Changing it
+/// The small list that a tap on the sign opens, for what is picked.
+fn App.held_menu(mut a: App, x: f32, own: f32) needs { Host, std.tasks.Tasks } {
+    let .Some(y0) = a.book.ask else { return }
+    let how: u64 = 0
+    let n: u64 = 0
+    for i in a.sel {
+        let q = hold_of(a.pool[i].sh)
+        if n > 0 && q != how { how = 9 } else { if n == 0 { how = q } }
+        n += 1
+    }
+    if n == 0 {
+        a.book.ask = .None
+        return
+    }
+    let d = a.dpi
+    let t = a.theme()
+    let w = 236.0 * d
+    let rh = 46.0 * d
+    let rows: u64 = if how == HELD_AREA { 4 } else { 3 }
+    let h = rh * rows.to_f32() + 12.0 * d
+    let bx = a.beside(x, w, own)
+    let y = clampf(y0 - 20.0 * d, a.top() + 10.0 * d, fmax(a.h - h - 12.0 * d, a.top() + 10.0 * d))
+    a.level = 6
+    a.panel(bx, y, w, h)
+    let names: [str; 4] = ["Free", "Inside the layer", "Mask", "Inside an area"]
+    let says: [str; 4] = ["Shows everywhere", "Only on the paint below it", "Only inside one shape: tap that next", "Stays in the space it was painted in"]
+    let is: [u64; 4] = [0, HELD_LAYER, HELD_MASK, HELD_AREA]
+    for k in 0..rows {
+        let ry = y + 6.0 * d + rh * k.to_f32()
+        let on = is[k] == how
+        if on || a.over(bx, ry, w, rh) { a.box(bx + 6.0 * d, ry + 1.0 * d, w - 12.0 * d, rh - 2.0 * d, 8.0 * d, if on { t.on } else { t.field }) }
+        let ink = if on { rgb(0xffffff) } else { t.ink }
+        a.text(1, bx + 16.0 * d, ry + 16.0 * d, names[k], ink)
+        a.text(3, bx + 16.0 * d, ry + 32.0 * d, says[k], ink.fade(0.75))
+        let hit = a.tap(3721 + k, bx, ry, w, rh)
+        a.reads(3721 + k, names[k])
+        if hit {
+            a.book.ask = .None
+            if k == 0 { a.hold_by(0) }
+            if k == 1 { a.hold_by(HELD_LAYER) }
+            if k == 2 && !a.tying { a.tie_ask() }
+        }
+    }
+    // A tap anywhere else closes it.
+    if a.press && !a.over(bx, y, w, h) { a.book.ask = .None }
+}
+/// Lets what is picked show everywhere, or only on the paint of its layer. One step to undo.
+fn App.hold_by(mut a: App, how: u64) needs { Host, std.tasks.Tasks } {
+    let old: Vec<u64> = []
+    let new: Vec<Shape> = []
+    let no = false
+    for i in a.sel {
+        let s = a.pool[i].sh.clone()
+        if hold_of(s) == how || erases(s) || is_gap(s) { continue }
+        if how == HELD_LAYER && (s.stroke && !can_area(s.brush) || smears(s) || s.burn.len() > 0) {
+            no = true
+            continue
+        }
+        if s.tied > 0 {
+            s.area = s.own.clone()
+            s.bit = s.own_bit
+            s.own = []
+            s.tied = 0
+        }
+        // What an eraser took stays away; a space it was painted in lets go.
+        if !s.bit {
+            s.area = []
+            s.grow = 0.0
+        }
+        s.atop = how == HELD_LAYER
+        old.push(i)
+        new.push(move s)
+    }
+    if old.len() == 0 { return if no { a.say("Live water and blending brushes can't be held") } }
+    a.mark()
+    let out = a.alloc_all(move new)
+    a.swap_ones(old, out)
+    for z in 0..a.sel.len() { for k in 0..old.len() { if a.sel[z] == old[k] { a.sel[z] = out[k] } } }
+    a.book.own = true
+    a.nav_new = true
+    a.say(if how == HELD_LAYER { "Shows only on the paint below it now" } else { "Shows everywhere now" })
+}
+
+// ---- On the canvas
+/// What holds the picked paint and what it holds, worked out once for each selection.
+pub struct HeldKin { sig: u64 = 0, ids: Vec<u64> = [], on: Vec<bool> = [], rings: Vec<Vec<P>> = [], v: Vec<Vtx> = [], m: Mat = Mat {}, w: f32 = 0.0 }
+fn App.find_kin(mut a: App) {
+    let sig = a.traced_sig()
+    if a.kin_now.sig == sig { return }
+    let k = HeldKin { sig: sig }
+    let sel = a.ticked(a.sel)
+    let on: Vec<bool> = Vec.filled(a.pool.len(), false)
+    let gives: Vec<u64> = []
+    let ties: Vec<u64> = []
+    let seen: Vec<u64> = []
+    // For thousands nobody sees single lines any more.
+    if a.sel.len() <= 300 {
+        for i in a.sel {
+            let s: view Shape = a.pool[i].sh
+            for g in s.gives { if !gives.contains(g) { gives.push(g) } }
+            if s.tied > 0 && !ties.contains(s.tied) { ties.push(s.tied) }
+            if hold_of(s) == HELD_AREA {
+                let key = mask_key(s.area, s.grow)
+                if !seen.contains(key) {
+                    seen.push(key)
+                    for r in s.area { k.rings.push(r.clone()) }
+                }
+            }
+        }
+        for l in a.doc.layers {
+            if !l.visible { continue }
+            for i in l.items { if sel[i] && a.pool[i].sh.atop && a.pool[i].sh.tied == 0 { for j in a.ground_of(i, l) { on[j] = true } } }
+            for i in l.items {
+                if ties.len() > 0 { for g in a.pool[i].sh.gives { if ties.contains(g) { on[i] = true } } }
+                if a.pool[i].sh.tied > 0 && gives.contains(a.pool[i].sh.tied) { on[i] = true }
+            }
+            for i in l.items { if on[i] && !sel[i] && !k.ids.contains(i) { k.ids.push(i) } }
+        }
+    }
+    k.on = move on
+    a.kin_now = move k
+}
+/// A line in dashes, along points on the screen. Nothing outside it.
+fn App.dashes(mut a: App, v: [P], shut: bool, wide: f32, c: Col) {
+    let n = v.len()
+    if n < 2 { return }
+    let on = 7.0 * a.dpi
+    let all = 12.0 * a.dpi
+    let at: f32 = 0.0
+    for k in 0..(if shut { n } else { n - 1 }) {
+        let p = v[k]
+        let q = v[(k + 1) % n]
+        let far = p.dist(q)
+        let off = p.x < 0.0 && q.x < 0.0 || p.y < 0.0 && q.y < 0.0 || p.x > a.w && q.x > a.w || p.y > a.h && q.y > a.h
+        if far < 0.001 { continue }
+        if off || far > 6000.0 * a.dpi {
+            at = 0.0
+            continue
+        }
+        let s: f32 = 0.0
+        while s < far {
+            let step = fmin(if at < on { on - at } else { all - at }, far - s)
+            if at < on { a.line(p.mix(q, s / far), p.mix(q, (s + step) / far), wide, c) }
+            s += fmax(step, 0.05)
+            at += fmax(step, 0.05)
+            if at >= all { at -= all }
+        }
+    }
+}
+/// What holds the picked paint, or is held by it, in dashes of a second colour; and for a moment what was picked in the list, bold.
+fn App.show_kin(mut a: App) {
+    a.find_kin()
+    let d = a.dpi
+    let m = a.view()
+    let k = a.kin_now.m
+    if a.kin_now.v.len() == 0 && (a.kin_now.ids.len() > 0 || a.kin_now.rings.len() > 0) || a.kin_now.w != a.w || k.a != m.a || k.b != m.b || k.c != m.c || k.d != m.d || k.e != m.e || k.f != m.f {
+        let was = std.mem.replace(mut a.ui, [])
+        let ids = a.kin_now.ids.clone()
+        for i in ids { if !a.out_of_sight(i, 0.0) { for j in 0..a.pool[i].sh.paths.len() {
+            let v: Vec<P> = []
+            for e in flatten(a.pool[i].sh.paths[j], 0.5 / a.zoom, 1) { v.push(m.apply(e.p)) }
+            a.dashes(v, a.pool[i].sh.paths[j].closed, 1.6 * d, kin_col())
+        } } }
+        for r in a.kin_now.rings.clone() {
+            let v: Vec<P> = []
+            for p in r { v.push(m.apply(p)) }
+            a.dashes(v, true, 1.6 * d, kin_col())
+        }
+        let v = std.mem.replace(mut a.ui, move was)
+        a.kin_now.v = move v
+        a.kin_now.m = m
+        a.kin_now.w = a.w
+    }
+    a.ui.append_copy(a.kin_now.v)
+    let age = a.now - a.book.flash
+    if age >= 0.0 && age < 900.0 {
+        a.frames = 3
+        let c = a.theme().on.fade(0.85 * (1.0 - age / 900.0))
+        let n = if a.sel.len() > 200 { 200 } else { a.sel.len() }
+        for z in 0..n { let i = a.sel[z]
+            if a.out_of_sight(i, 0.0) { continue }
+            for j in 0..a.pool[i].sh.paths.len() {
+                let f = flatten(a.pool[i].sh.paths[j], 0.5 / a.zoom, 1)
+                for q in 1..f.len() { a.line(m.apply(f[q - 1].p), m.apply(f[q].p), 6.0 * d, c) }
+            } }
+    }
+}
+/// Whether a row is of something that holds what is picked, or is held by it.
+fn App.is_kin(a: App, r: Line) -> bool {
+    if a.sel.len() == 0 || a.kin_now.on.len() == 0 { return false }
+    let l: view Layer = a.doc.layers[r.l]
+    for i in r.from..r.to { if i < l.items.len() && l.items[i] < a.kin_now.on.len() && a.kin_now.on[l.items[i]] { return true } }
+    false
+}
+
+// ---- Out of view
+/// How many of the picked shapes lie outside what is seen.
+fn App.sel_away(a: App) -> u64 {
+    let n: u64 = 0
+    let m = a.view()
+    for i in a.sel {
+        let e: view Ent = a.pool[i]
+        if e.hi.x < e.lo.x { continue }
+        let lo = pt(1.0e9, 1.0e9)
+        let hi = pt(-1.0e9, -1.0e9)
+        for p in [e.lo, pt(e.hi.x, e.lo.y), e.hi, pt(e.lo.x, e.hi.y)] {
+            let q = m.apply(p)
+            lo = pt(fmin(lo.x, q.x), fmin(lo.y, q.y))
+            hi = pt(fmax(hi.x, q.x), fmax(hi.y, q.y))
+        }
+        if hi.x < 0.0 || lo.x > a.w || hi.y < a.top() || lo.y > a.h { n += 1 }
+    }
+    n
+}
+/// Says so when most of what is picked can't be seen, with a button that shows it.
+fn App.away_note(mut a: App) {
+    if a.sel.len() == 0 || a.tool != .Select && a.tool != .Node || a.drag != .None && a.drag != .Ui || a.lift.on { return }
+    let n = a.sel_away()
+    if n * 2 <= a.sel.len() { return }
+    let d = a.dpi
+    let t = a.theme()
+    let all = a.sel.len()
+    let s = if n == all { "${how_many(all, "")} picked, outside what you see" } else { "${how_many(all, "")} picked, $n outside what you see" }
+    let tw = a.text_w(1, s)
+    let bw = 66.0 * d
+    let w = tw + bw + 32.0 * d
+    let free = if a.pop == .Layers || a.pop == .Blend || a.pop == .Grain { a.book.z.x - 10.0 * d } else { a.w - 60.0 * d }
+    let low = free < w + 60.0 * d
+    let x = if low { fmax((a.w - w) * 0.5, 4.0 * d) } else { fmax(fmin(a.w * 0.5, free - w * 0.5) - w * 0.5, 56.0 * d) }
+    // Under the messages, clear of the bars at the bottom.
+    let y = if low { a.h - a.bar_tall - 104.0 * d } else { a.top() + 58.0 * d }
+    a.panel(x, y, w, 42.0 * d)
+    a.text(1, x + 16.0 * d, y + 21.0 * d, s, t.ink)
+    if a.btn(3720, x + w - bw - 4.0 * d, y + 4.0 * d, bw, 34.0 * d, "Show", true) { a.show_sel() }
+}
+/// Brings what is picked into view, no closer than it was.
+fn App.show_sel(mut a: App) {
+    let b = a.sel_box()
+    if b.1.x < b.0.x { return }
+    let c = b.0.mix(b.1, 0.5)
+    let w = fmax(b.1.x - b.0.x, 1.0)
+    let h = fmax(b.1.y - b.0.y, 1.0)
+    let cs = std.f32.abs(std.f32.cos(a.rot))
+    let sn = std.f32.abs(std.f32.sin(a.rot))
+    let right = if a.pop == .Layers { a.w - a.book.z.x } else { 60.0 * a.dpi }
+    let room = pt(fmax(a.w - right - 80.0 * a.dpi, 120.0 * a.dpi), fmax(a.h - a.top() - 200.0 * a.dpi, 120.0 * a.dpi))
+    let k = fmin(room.x / (w * cs + h * sn), room.y / (w * sn + h * cs))
+    let mid = pt(60.0 * a.dpi + room.x * 0.5, a.top() + room.y * 0.5 + 20.0 * a.dpi)
+    if k < a.zoom { a.zoom_at(mid, k / a.zoom) }
+    a.pan = a.pan.add(mid.sub(a.screen(c)))
+    a.loose = true
+    a.view_new = true
+    a.book.flash = a.now
+    a.frames = 3
+}

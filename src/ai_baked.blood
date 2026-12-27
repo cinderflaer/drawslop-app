@@ -9,6 +9,7 @@ const LOOK_MOST: f32 = 4000.0
 /// The strokes that masks are made of: erasers, and the paint that strokes show on when its outline alone does not tell where it is.
 fn App.masking(a: App, j: StrokeJob) -> Vec<u64> {
     let out: Vec<u64> = []
+    let own = a.grounds()
     for l in j.layers {
         let items = a.with_hidden(l, j.hidden)
         for i in 0..items.len() {
@@ -16,7 +17,7 @@ fn App.masking(a: App, j: StrokeJob) -> Vec<u64> {
             if rubs_out(s) && s.stroke && !out.contains(items[i]) { out.push(items[i]) }
             if !s.atop || rubs_out(s) { continue }
             let on: Vec<u64> = []
-            for k in 0..i { if a.meets(items[k], items[i]) { on.push(items[k]) } }
+            for k in 0..i { if counts_for(own, items[k], items[i]) && a.meets(items[k], items[i]) { on.push(items[k]) } }
             a.add_masking(on, mut out)
         }
         let below = l

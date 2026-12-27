@@ -12,6 +12,7 @@ typedef struct { float c0[4], c1[4]; float mat, scale, amount, angle, soft, roug
 // 9 everything before it in the layer turns into grain, row = how: see burn_row() in src/layer_grain.blood
 // 7 dabs of a mixing or smudging brush: t is the state it carries, see native/shaders.hlsl.h
 // 6 outline edges, nonzero winding: instance i is the triangle (uv of i, pos of i, pos of i+1), skipped where w = 0; the kind 2 after it paints the inside.
+// 10 begins a group that keeps its own ground: the next `count` draws are painted on an empty sheet, and that is laid over what is there.
 // src 2 = part of what is live, but its vertices are the kept ones. src 1 = live vertices, always after the layer's committed draws. row = shape row of a dab stroke (top bit: its finish needs mips, next bit: it blends with what is under it), ver tells rebuilt shapes apart, more = 1: only where the layer has paint already, 2: only within the outline before it (kind 8, edges as in kind 6, always kept vertices), cost = dab area / 256, x0..y1 = world bounds.
 // src 1 with ver above 0: the dabs are run ver - 1, handed over by ds_run, and start counts for nothing.
 // void ds_run(uint32_t slot, uint32_t from, const DsVtx *v, size_t n): what run `slot` holds from dab `from` on; the ones before it stay and never change any more.

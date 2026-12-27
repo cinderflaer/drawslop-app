@@ -21,6 +21,7 @@ static size_t portion(const Set&s,const float*m,const DsDraw*d,size_t q,size_t e
   // A smudging or mixing stroke comes first in a portion of its own: only then is what it needs worked out a bit every frame. Taken along at the end of
   // another it looks cheap, and has all that lies under it painted at once.
   {size_t y=e;while(y<end&&d[y].kind==8)y++;if(!first&&y<end&&d[y].kind==7)break;}
+  if(!first&&d[x].kind==GROUND)break; // that has a way of its own, see ownGround()
   if(d[x].kind==8){while(x<end&&d[x].kind==8)x++;if(x<end&&(d[x].more&2))x=maskEnd(d,x,end);} // with all that is kept in it
   else if(d[x].kind==GROUND)x=std::min(end,x+1+(size_t)d[x].count); // a group on its own ground is laid down in one go
   else if(lines(d[x]))x=groupEnd(d,x,end);else{x++;if(x<end&&d[x].kind==5)x++;}
@@ -32,12 +33,23 @@ static void hold(Set&s,const DsDraw*d,size_t q,size_t e){s.held.clear();for(;q<e
 static bool holds(const Set&s,const DsDraw*d,size_t q,size_t k){if(s.held.size()>k-std::min(q,k))return false;for(size_t i=0;i<s.held.size();i++){Item n=item(d,q+i);if(n.id!=s.held[i].id||memcmp(n.b,s.held[i].b,16))return false;}return true;}
 /// They are not: what was painted of them is of nobody any more. Where it lies goes along as paint of strokes that are gone, so it is painted again.
 static void drop(Set&s){for(Item i:s.held){i.id=~i.id;s.lost.push_back(i);}s.held.clear();s.band=0;s.in=false;}
+/// A group on its own ground that is too much for one frame: its sheet is painted in portions as well, and laid down when it is whole. True when that is done.
+static bool ownGround(Set&s,const Con&c,const float*m,const DsDraw*d,size_t q,size_t z,float&left){uint64_t key=hash(&only,sizeof only,hash(m,24));for(size_t i=q;i<z;i++)key=(key^item(d,i).id)*1099511628211ull;key|=1;
+ if(s.ownK!=key||!s.ownJob){if(!s.ownJob)s.ownJob=tex(s.w,s.h,PF,1,false);const double was=sheet_;sheet_=0;id<MTLRenderCommandEncoder>e=onto(s.ownJob,false);[e endEncoding];sheet_=was;s.ownK=key;s.ownAt=0;}
+ const size_t at=layerAt,from=q+1;layerAt=from;bool whole=true;
+ while(from+s.ownAt<z){if(left<=0){whole=false;break;}size_t x=from+s.ownAt;
+  if(d[x].kind==4){const DsDraw*y=x+1<z&&d[x+1].kind==5&&d[x+1].count?&d[x+1]:nullptr;if(costOf(d[x],m,s)>left*.2f&&!aside(d[x],m,s)&&!fill(s,c,m,d[x],y,left)){whole=false;break;}}
+  size_t e=portion(s,m,d,x,z,left);run(s,c,m,d,x,e,s.ownJob,true);s.ownAt=e-from;}
+ layerAt=at;if(!whole)return false;
+ Box r=roomOf(s);if(!r.empty()){id<MTLRenderCommandEncoder>o=onto(s.back,true,r);[o setScissorRect:rect(r)];[o setFragmentTexture:s.ownJob atIndex:0];quad(o,pOver);[o endEncoding];}
+ s.ownK=0;s.ownJob=nil;return true;}
 /// Goes on with the job of a layer: what is on it from jobAt on, into s.back. True when it is finished.
 static bool onwards(Set&s,const Con&c,const float*m,const DsDraw*d,size_t a,size_t k,float&left){
  auto ground=[&]{if(s.jobAt>0||s.part||s.jobCell||s.band||s.in)return;id<MTLRenderCommandEncoder>e=onto(s.back,false);[e endEncoding];};
  if((s.band||s.in)&&!holds(s,d,a+s.heldAt,k))drop(s);
  while(left>0&&a+s.jobAt<k){size_t q=a+s.jobAt;
   if(s.band){ground();if(strip(s,c,m,d,q,a+s.bandEnd,left)){s.band=0;painted(s,d,a,a+s.bandEnd);}else continue;}
+  else if(!s.in&&d[q].kind==GROUND){size_t z=std::min(k,q+1+(size_t)d[q].count);ground();if(!ownGround(s,c,m,d,q,z,left))return false;painted(s,d,a,z);}
   else{size_t end=s.in?a+s.inEnd:k;
    if(!s.in&&d[q].kind==8){size_t f=q;while(f<k&&d[f].kind==8)f++;
     if(f<k&&(d[f].more&2)){size_t to=maskEnd(d,f,k);bool mix=false;int many=0;for(size_t i=f;i<to;i++){mix|=d[i].kind==7;many+=d[i].kind!=5;}

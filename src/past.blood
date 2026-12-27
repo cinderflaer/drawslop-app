@@ -256,24 +256,7 @@ pub fn App.open_sent(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
     if n <= 0 { return }
     b.truncate(n.to_u64())
     // A tablet hands over a copy: that one has no place of its own to be saved back to.
-    if (try std.text.from_utf8(b)).ok() is .Some(p) { a.take_file(p, Host.share("") != 0 && !p.starts_with(a.data)) }
-}
-/// Does with a file from outside what somebody most likely means by it: a drawing is opened, an SVG is placed, brushes are brought in, a picture is laid under.
-pub fn App.take_file(mut a: App, p: str, copy: bool) needs { Host, std.sys.Fs, std.tasks.Tasks } {
-    let q = p.lower()
-    if q.ends_with(".svg") {
-        a.leave_home()
-        return a.place_svg_file(p)
-    }
-    if q.ends_with(".ai") || q.ends_with(".abr") || q.ends_with(".slopbrush") {
-        a.leave_home()
-        return a.load_brush_file(p, MODE_ART)
-    }
-    for e in [".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff"] { if q.ends_with(e) {
-        a.leave_home()
-        return a.add_photo_file(p)
-    } }
-    a.open_file(p, copy)
+    if (try std.text.from_utf8(b)).ok() is .Some(p) { a.open_file(p, Host.share("") != 0 && !p.starts_with(a.data)) }
 }
 fn App.open_file(mut a: App, from: str, copy: bool) needs { Host, std.sys.Fs, std.tasks.Tasks } {
     let p = from.clone()

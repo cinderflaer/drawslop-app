@@ -1,0 +1,75 @@
+namespace drawslop
+
+/// A slab, a line that shows only on it, one in an area, one masked by the slab; from low to high in one open layer.
+fn held_four() -> App needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    let a = pile()
+    let ring: Vec<Vec<P>> = [[pt(20.0, 20.0), pt(90.0, 20.0), pt(90.0, 90.0)]]
+    a.doc.layers[0].items = []
+    for s in [Shape { gives: [1], ..plate_at(0.0, 0.0, 400.0, 400.0) }, Shape { atop: true, ..beam(50.0) }, Shape { area: ring.clone(), ..beam(60.0) }, Shape { tied: 1, area: ring.clone(), ..beam(70.0) }, beam(80.0)] { a.doc.layers[0].items.push(a.alloc(s.clone())) }
+    a.cur = 0
+    a.book_open(0)
+    a.tool = .Select
+    a.build_ui()
+    a
+}
+test "every row says how its paint is held, and lines held in different ways have their own" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = held_four()
+        let o = ""
+        for r in a.book.rows { if r.l == 0 && r.kind > 0 { o = "$o${r.held}${r.under} " } }
+        // Free, mask, area, layer, and the slab, which is the mask.
+        assert o == "00 30 20 10 03 "
+    }
+}
+test "letting go and holding again are one step each, and an area that is only rubbed out of stays" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = held_four()
+        let v = a.doc.layers[0].items.clone()
+        a.sel = [v[1], v[2], v[3]]
+        a.hold_by(0)
+        assert a.undo.len() == 1
+        for i in a.sel { assert hold_of(a.pool[i].sh) == 0 && a.pool[i].sh.area.len() == 0 }
+        a.hold_by(HELD_LAYER)
+        assert a.undo.len() == 2 && a.sel.len() == 3
+        for i in a.sel { assert a.pool[i].sh.atop }
+        a.do_undo()
+        a.do_undo()
+        assert a.doc.layers[0].items == v
+        a.pool[v[4]].sh.area = [[pt(20.0, 20.0), pt(90.0, 20.0), pt(90.0, 90.0)]]
+        a.pool[v[4]].sh.bit = true
+        a.sel = [v[4]]
+        a.hold_by(HELD_LAYER)
+        assert a.pool[a.sel[0]].sh.area.len() == 1 && hold_of(a.pool[a.sel[0]].sh) == HELD_LAYER
+    }
+}
+test "what holds the picked paint is found, and what it holds" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = held_four()
+        let v = a.doc.layers[0].items.clone()
+        a.sel = [v[1]]
+        a.find_kin()
+        assert a.kin_now.ids == [v[0]]
+        a.sel = [v[2]]
+        a.find_kin()
+        assert a.kin_now.ids.len() == 0 && a.kin_now.rings.len() == 1
+        a.sel = [v[3]]
+        a.find_kin()
+        assert a.kin_now.ids == [v[0]]
+        a.sel = [v[0]]
+        a.find_kin()
+        assert a.kin_now.ids == [v[3]]
+    }
+}
+test "picked lines out of view are told of, and come into view" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = held_four()
+        a.sel = [a.doc.layers[0].items[4]]
+        assert a.sel_away() == 0
+        a.pan = a.pan.add(pt(9000.0, 0.0))
+        assert a.sel_away() == 1
+        a.build_ui()
+        a.show_sel()
+        assert a.sel_away() == 0
+        a.build_ui()
+    }
+}
