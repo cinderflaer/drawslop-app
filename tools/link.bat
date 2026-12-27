@@ -24,5 +24,5 @@ if exist shaders.bin (
 echo LINKED
 exit /b 0
 :linked
-link.exe /nologo /OUT:%OUT%.exe host_win.obj app.res %RES% obj\*.obj /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup /NODEFAULTLIB:libcmt /STACK:16777216 /OPT:REF kernel32.lib synchronization.lib bcrypt.lib ws2_32.lib legacy_stdio_definitions.lib msvcrt.lib ucrt.lib vcruntime.lib msvcprt.lib user32.lib gdi32.lib shell32.lib ole32.lib comdlg32.lib d3d11.lib dxgi.lib d3dcompiler.lib dwmapi.lib windowscodecs.lib uuid.lib oleaut32.lib dxguid.lib advapi32.lib
+link.exe /nologo /MAP:%OUT%.map /OUT:%OUT%.exe host_win.obj app.res %RES% obj\*.obj /SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup /NODEFAULTLIB:libcmt /STACK:16777216 /OPT:REF kernel32.lib synchronization.lib bcrypt.lib ws2_32.lib legacy_stdio_definitions.lib msvcrt.lib ucrt.lib vcruntime.lib msvcprt.lib user32.lib gdi32.lib shell32.lib ole32.lib comdlg32.lib d3d11.lib dxgi.lib d3dcompiler.lib dwmapi.lib windowscodecs.lib uuid.lib oleaut32.lib dxguid.lib advapi32.lib
 exit /b %ERRORLEVEL%

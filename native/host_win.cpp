@@ -174,7 +174,9 @@ API int32_t ds_open(void){
  weave();
  startStep("grain");fonts();startStep("letters");DEVMODEW dm={};dm.dmSize=sizeof dm;EnumDisplaySettingsW(0,ENUM_CURRENT_SETTINGS,&dm);logf("refresh %lu Hz",dm.dmDisplayFrequency);logf("ready %ux%u dpi %.2f msaa %u",cw,ch,dpi,ms);return 1;}
 static double clock_;
-API void ds_info(DsInfo*i){*i={(float)cw,(float)ch,dpi,script?(float)clock_:(float)nowms(),cpums,pending?1.f:0.f,1,ms};}
+/// DS_REAL=1: in a script time goes on within a frame as well, so what works for some milliseconds at a time (a fill) ends when it should.
+static double inFrame();
+API void ds_info(DsInfo*i){*i={(float)cw,(float)ch,dpi,script?(float)(clock_+inFrame()):(float)nowms(),cpums,pending?1.f:0.f,1,ms};}
 API void ds_glyphs(DsGlyph*g,size_t n){memcpy(g,glyphs,sizeof(DsGlyph)*std::min<size_t>(n,FONTS*95));}
 static bool shown;static LARGE_INTEGER woke;static double screenWait,handed; // since the last frame, in ms
 API int64_t ds_pump(DsEv*o,size_t n,uint32_t wait){
@@ -222,7 +224,7 @@ static void begin(ID3D11ShaderResourceView*from,const float*was,const float*now)
 static const size_t CELLS=3u<<20,CARRY_MAX=512u<<20;static const int BASES=3;static uint64_t stampB;
 struct Carry{ID3D11Texture2D*t=0;ID3D11ShaderResourceView*v=0;ID3D11UnorderedAccessView*u=0;int w=0,h=0,last=-1,N=0,cols=0;float f=1;uint64_t used=0;size_t bytes()const{return(size_t)w*h*4;}void drop(){SAFE(u);SAFE(v);SAFE(t);w=h=0;}Carry(){}Carry(const Carry&)=delete;Carry&operator=(const Carry&)=delete;~Carry(){drop();}
  bool make(int W,int H){D3D11_TEXTURE2D_DESC d={(UINT)W,(UINT)H,1,1,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE|D3D11_BIND_UNORDERED_ACCESS};if(FAILED(D->CreateTexture2D(&d,0,&t)))return false;D->CreateShaderResourceView(t,0,&v);D->CreateUnorderedAccessView(t,0,&u);w=W;h=H;return v&&u;}};
-typedef std::shared_ptr<Carry>Carried;static std::map<uint64_t,Carried>carries;static std::map<uint64_t,std::vector<DsVtx>>mixV;static size_t layerAt,layerEnd;static bool toCome=false;
+typedef std::shared_ptr<Carry>Carried;static std::map<uint64_t,Carried>carries;static std::map<uint64_t,std::vector<DsVtx>>mixV;static size_t layerAt,layerEnd;static bool toCome=false,goOn=false;
 struct Cells{ID3D11Buffer*b=0;ID3D11UnorderedAccessView*u=0;void drop(){SAFE(u);SAFE(b);}bool make(UINT n,UINT stride){drop();D3D11_BUFFER_DESC d={n*stride,D3D11_USAGE_DEFAULT,D3D11_BIND_UNORDERED_ACCESS,0,D3D11_RESOURCE_MISC_BUFFER_STRUCTURED,stride};if(FAILED(D->CreateBuffer(&d,0,&b)))return false;return SUCCEEDED(D->CreateUnorderedAccessView(b,0,&u));}};
 struct Sim{Cells cv,un,seen,f[2];int flip=0,x=0,y=0,w=0,h=0;size_t cells=0;Sim(){}Sim(const Sim&)=delete;Sim&operator=(const Sim&)=delete;~Sim(){cv.drop();un.drop();seen.drop();f[0].drop();f[1].drop();}
  bool prep(int X,int Y,int W,int H){x=X;y=Y;w=W;h=H;size_t n=((size_t)W+8)*(H+8);if(n>cells||!cv.u){cells=n+n/4;if(!cv.make((UINT)cells,8)||!un.make((UINT)cells,8)||!seen.make((UINT)cells,4)){cells=0;return false;}}for(auto&q:f)if(!q.u&&!q.make(64*64,16))return false;return true;}};static Sim scratch;
@@ -247,34 +249,39 @@ static void simulate(Sim&s,Carry&c,const std::vector<Step>&v,uint32_t row,float 
  if(fresh){s.flip=0;bind();b[0]=(float)(s.x-bx);b[1]=(float)(s.y-by);put(cbB,b,80);C->CSSetShader(csB,0,0);C->Dispatch((s.w+7)/8,(s.h+7)/8,1);}
  C->CSSetShader(csM[r[1].c1[3]<-.5f],0,0);UINT G=c.N/8;for(size_t i=0;i<v.size();i++){const DsVtx&q=v[i].v;float a[12]={q.x,q.y,q.u,q.v,q.w,q.a,(float)v[i].state,(float)v[i].m,v[i].m*r[4].rough,fresh&&!i?1.f:0.f,(float)v[i].state+1,(float)(q.s>>20)+(v[i].first?0:4096)};memcpy(b,a,48);put(cbB,b,80);bind();C->Dispatch(G,G,1);s.flip=1-s.flip;c.last=std::max(c.last,v[i].state);}
  ID3D11UnorderedAccessView*nu[6]={};C->CSSetUnorderedAccessViews(0,6,nu,0);C->CSSetShaderResources(0,7,nul);}
+/// What a frame may still do for what lies under a stroke, or nothing where it can not wait; and whether it has to be asked for again.
+static float*baseLeft;static bool baseWait;static bool carryAhead(const DsDraw*d,size_t q,float&left);static Carried carryOf(const DsDraw*d,size_t q);static size_t portion(const DsDraw*d,size_t q,size_t end,const float*m,float&left);
 /// The layer as it was before draw `q`, on a grid of `sg` cells per unit that holds at least the box `o`.
 static std::shared_ptr<Base>baseOf(const DsDraw*d,size_t q,float sg,const int*o,size_t end){std::shared_ptr<Base>b;size_t have=0;
  for(auto&x:bases){if(x->sg!=sg||o[0]<x->x||o[1]<x->y||o[2]>x->x+x->w||o[3]>x->y+x->h)continue;size_t n=x->ids.size();if(n>q-layerAt||(b&&n<have))continue;bool ok=true;for(size_t i=0;i<n&&ok;i++)ok=x->ids[i]==idAt(d,layerAt+i);if(ok){b=x;have=n;}}
- if(b&&b->busy&&have!=q-layerAt)b=nullptr;
+ if(b&&b->busy)b=nullptr; // its place holds the pictures of whoever asked for it: to look into it now crashed (own1, turned; the same trap as 17e13b7 on the iPad)
  if(!b){int u[4]={o[0],o[1],o[2],o[3]};for(size_t j=q;j<end;j++)if(d[j].kind==7&&!d[j].src){const DsShape&X=shp[(d[j].row&RM)+4];if(X.c1[3]!=sg)continue;int e[4];cellBox(d[j],sg,(int)X.c1[2],e);int w[4]={std::min(u[0],e[0]),std::min(u[1],e[1]),std::max(u[2],e[2]),std::max(u[3],e[3])};if((size_t)(w[2]-w[0])*(w[3]-w[1])<=CELLS*2&&w[2]-w[0]<=8192&&w[3]-w[1]<=8192)memcpy(u,w,16);}
   for(;;){size_t n=0;for(auto&x:bases)n+=!x->busy;if(n<(size_t)BASES)break;size_t k=bases.size();for(size_t i=0;i<bases.size();i++)if(!bases[i]->busy&&(k==bases.size()||bases[i]->used<bases[k]->used))k=i;bases.erase(bases.begin()+k);}
   b=std::make_shared<Base>();b->sg=sg;b->x=u[0];b->y=u[1];b->w=std::min(8192,u[2]-u[0]);b->h=std::min(8192,u[3]-u[1]);bases.push_back(b);}
  b->used=++stampB;size_t at=b->ids.size();if(b->set.lyT[0]&&at==q-layerAt)return b;
- b->busy=true;auto oj=job;UINT oms=ms;swapset(b->set);ms=std::min(ms,4u);tw=b->w;th=b->h;if(!msT)texs(false);job=oj;bool had=lyT[0]!=0;layerTex(0);DsFrame f={};f.m[0]=f.m[4]=sg;f.m[2]=(float)-b->x;f.m[5]=(float)-b->y;f.w=(float)tw;f.h=(float)th;
- viewport(tw,th);cbuf(cbF,&f,false);C->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);begin(had?lyV[0]:0,f.m,f.m);run(&f,d,layerAt+at,q);finish(lyT[0]);
- // Only the picture is worth keeping.
- lean();swapset(b->set);ms=oms;b->busy=false;for(size_t i=layerAt+at;i<q;i++)b->ids.push_back(idAt(d,i));return b;}
+ // The next strokes of it, to `end` at most; without `left` all of them. Says where it got to.
+ auto paint=[&](size_t end,float*left){size_t from=layerAt+b->ids.size(),to=end;b->busy=true;auto oj=job;UINT oms=ms;swapset(b->set);ms=std::min(ms,4u);tw=b->w;th=b->h;if(!msT)texs(false);job=oj;bool had=lyT[0]!=0;layerTex(0);DsFrame f={};f.m[0]=f.m[4]=sg;f.m[2]=(float)-b->x;f.m[5]=(float)-b->y;f.w=(float)tw;f.h=(float)th;
+  viewport(tw,th);cbuf(cbF,&f,false);C->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);begin(had?lyV[0]:0,f.m,f.m);if(left)to=portion(d,from,end,f.m,*left);run(&f,d,from,to);finish(lyT[0]);
+  // Only the picture is worth keeping.
+  if(to>=q)lean();swapset(b->set);ms=oms;b->busy=false;for(size_t i=from;i<to;i++)b->ids.push_back(idAt(d,i));};
+ // What a smudge among them carries is worked out before this picture is taken in hand: it may stand on just this one.
+ if(!baseLeft){while(b->ids.size()<q-layerAt){size_t i=layerAt+b->ids.size(),e=i;while(e<q&&d[e].kind==8)e++;if(e<q&&d[e].kind==7&&d[e].count){carryOf(d,e);b->used=++stampB;}if(e<q)e++;while(e<q){size_t y=e;while(y<q&&d[y].kind==8)y++;if(y<q&&d[y].kind==7)break;e=std::max(e+1,y);}if(layerAt+b->ids.size()<e)paint(e,0);}
+  if(!b->set.lyT[0])paint(q,0);return b;}
+ while(b->ids.size()<q-layerAt){size_t z=layerAt+b->ids.size();while(z<q&&d[z].kind==8)z++;if(*baseLeft<=0||(z<q&&d[z].kind==7&&!carryAhead(d,z,*baseLeft))){baseWait=true;return nullptr;}b->used=++stampB;if(b->ids.size()<q-layerAt)paint(q,baseLeft);}
+ if(!b->set.lyT[0])paint(q,0);return b;}
 static void again(const DsFrame*f){viewport(tw,th);cbuf(cbF,f,false);C->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);C->OMSetDepthStencilState(dOff,0);}
 struct Bef;static Bef*before();static void outside(const Bef&o,const DsDraw&x,const D3D11_RECT&r);static size_t maskAt(const DsDraw*d,size_t q);
 /// What a stroke meets: all of the layer, or only what lies within the outline it is kept in.
 static ID3D11ShaderResourceView*met(Base&b,const DsDraw*d,size_t q){if(!(d[q].more&2))return b.set.lyV[0];static ID3D11Texture2D*t;static ID3D11ShaderResourceView*v;SAFE(v);SAFE(t);auto oj=job;UINT oms=ms;swapset(b.set);ms=std::min(ms,4u);tw=b.w;th=b.h;if(!msT)texs(false);job=oj;DsFrame f={};f.m[0]=f.m[4]=b.sg;f.m[2]=(float)-b.x;f.m[5]=(float)-b.y;viewport(tw,th);cbuf(cbF,&f,false);C->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);begin(0,0,0);Bef*o=before();begin(lyV[0],f.m,f.m);D3D11_RECT all={0,0,(LONG)tw,(LONG)th};if(o)outside(*o,d[maskAt(d,q)],all);
  D3D11_TEXTURE2D_DESC e={tw,th,1,1,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE};if(SUCCEEDED(D->CreateTexture2D(&e,0,&t))){D->CreateShaderResourceView(t,0,&v);C->OMSetRenderTargets(0,0,0);C->ResolveSubresource(t,0,msT,0,DXGI_FORMAT_R8G8B8A8_UNORM);}lean();swapset(b.set);ms=oms;return v;}
-static Carried carryOf(const DsDraw*d,size_t q){uint64_t key=keyOf(d,q);auto h=carries.find(key);if(h!=carries.end()){h->second->used=stamp;return h->second;}
- const DsDraw&x=d[q];auto it=mixV.upper_bound(x.start);if(it==mixV.begin())return nullptr;--it;if(it->first+it->second.size()<x.start+(size_t)x.count)return nullptr;const DsVtx*v=it->second.data()+(x.start-it->first);std::vector<Step>st;steps(v,x.count,0,st,parts(x.row&RM));if(st.empty())return nullptr;
- uint32_t row=x.row&RM;const DsShape&X=shp[row+4];auto c=std::make_shared<Carry>();float sg=X.c1[3];int N=(int)X.c1[2],o[4];for(;;){cellBox(x,sg,N,o);int W=4096/N;if((size_t)(o[2]-o[0])*(o[3]-o[1])<=CELLS&&o[2]-o[0]<=8192&&o[3]-o[1]<=8192&&(st.back().state/W+1)*N<=8192)break;if(N<=16)break;N/=2;sg/=2;c->f/=2;}
- if(o[2]-o[0]>8192)o[2]=o[0]+8192;if(o[3]-o[1]>8192)o[3]=o[1]+8192;
- auto b=baseOf(d,q,sg,o,layerEnd);if(!b)return nullptr;int n=st.back().state+1;c->N=N;c->cols=std::min(n,4096/N);if(!c->make(c->cols*N,std::min(8192,((n-1)/c->cols+1)*N))||!scratch.prep(o[0],o[1],o[2]-o[0],o[3]-o[1]))return nullptr;simulate(scratch,*c,st,row,sg,met(*b,d,q),b->x,b->y,true);
- size_t sum=c->bytes();for(auto&p:carries)sum+=p.second->bytes();while(sum>CARRY_MAX&&!carries.empty()){auto k=carries.begin();for(auto i=carries.begin();i!=carries.end();++i)if(i->second->used<k->second->used)k=i;if(k->second->used==stamp&&sum<CARRY_MAX*2)break;sum-=k->second->bytes();carries.erase(k);}
- c->used=stamp;carries[key]=c;return c;}
 static void mixDabs(ID3D11RenderTargetView*out,const D3D11_RECT&r,ID3D11Buffer*vb,UINT start,UINT n,uint32_t row,const Carry&c){const DsShape*q=&shp[row];float k[8]={0,0,0,0,(float)row,0,(float)c.last,c.f};comC(k,8);ID3D11ShaderResourceView*nul[8]={};C->PSSetShaderResources(0,8,nul);C->OMSetRenderTargets(1,&out,0);C->RSSetScissorRects(1,&r);C->OMSetBlendState(bMix,0,~0u);C->OMSetDepthStencilState(dOff,0);C->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);C->IASetInputLayout(ild);bindV(vb);C->VSSetShader(vsm,0,0);C->PSSetShader(psm[q[1].c1[3]<-.5f],0,0);
  C->VSSetShaderResources(0,1,&sbv);ID3D11ShaderResourceView*sv[7]={sbv,c.v,0,0,0,tipAt(q[1].c0[0]),grAt(q[1].c0[1])};C->PSSetShaderResources(0,7,sv);C->DrawInstanced(4,n,0,start);C->PSSetShaderResources(0,8,nul);C->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);D3D11_RECT all={0,0,(LONG)tw,(LONG)th};C->RSSetScissorRects(1,&all);}
 /// Copies one screen-sized picture onto another, inside `r`.
 static void over(ID3D11ShaderResourceView*from,ID3D11RenderTargetView*to,const D3D11_RECT&r){ID3D11ShaderResourceView*nul[8]={};C->PSSetShaderResources(0,8,nul);C->OMSetRenderTargets(1,&to,0);C->PSSetShaderResources(0,1,&from);C->OMSetDepthStencilState(dOff,0);C->RSSetScissorRects(1,&r);quad(psld,to);C->PSSetShaderResources(0,1,nul);D3D11_RECT all={0,0,(LONG)tw,(LONG)th};C->RSSetScissorRects(1,&all);}
+/// How many brush pixels a frame may do. It goes by how long the last ones took: some 9 ms, so that a frame stays a frame.
+static float share=2.5e7f,spent,probed;static void tune(float ms){if(probed>share*.4f&&ms>0)share=std::clamp(share*std::clamp(9/ms,.6f,1.3f),3e6f,1e8f);}
+#include "win/ahead.h"
+#include "win/pen_under.h"
 /// Lays one finished mixing stroke on the picture in msT, in fine steps so soft strokes don't band.
 static void mixStroke(const DsFrame*f,const DsDraw*d,size_t q,const D3D11_RECT&r){const DsDraw&x=d[q];if(!vbS)return;Carried k=carryOf(d,q);again(f);if(!k||!under()||!fineTex(mx))return;over(udV,mx.r,r);mixDabs(mx.r,r,vbS,x.start,x.count,x.row&RM,*k);over(mx.v,msR,r);}
 // The mixing stroke under the pen: dabs that have settled are carried out for good, in the simulation and in a fine copy of the layer.
@@ -291,7 +298,7 @@ static void liveMixes(const DsFrame*f,const DsDraw*d,size_t k,size_t b,const flo
   if(!a.base){a.c.f=1;a.sg=X.c1[3];}N=(int)(N*a.c.f);cellBox(e,a.sg,N*2,o);
   if(!(a.base&&o[0]>=a.sim.x&&o[1]>=a.sim.y&&o[2]<=a.sim.x+a.sim.w&&o[3]<=a.sim.y+a.sim.h)){ // more canvas, then the stroke so far once more
    int pw=std::max(256,(o[2]-o[0])/2),ph=std::max(256,(o[3]-o[1])/2);int u[4]={o[0]-pw,o[1]-ph,o[2]+pw,o[3]+ph};while((size_t)(u[2]-u[0])*(u[3]-u[1])>CELLS*2&&N>16){N/=2;a.sg/=2;a.c.f/=2;for(int&z:u)z=(int)floorf(z*.5f);u[2]++;u[3]++;}
-   a.base=baseOf(d,k,a.sg,u,k);again(f);if(!a.base||!a.sim.prep(u[0],u[1],std::min(8192,u[2]-u[0]),std::min(8192,u[3]-u[1])))continue;fresh=true;st.clear();steps(v,to,0,st,parts(row));a.c.last=-1;}
+   a.base=underPen(d,k,a.sg,u,was,ly);again(f);if(!a.base||!a.sim.prep(u[0],u[1],std::min(8192,u[2]-u[0]),std::min(8192,u[3]-u[1])))continue;fresh=true;st.clear();steps(v,to,0,st,parts(row));a.c.last=-1;}
   a.c.N=N;a.c.cols=4096/N;int need=std::min(8192,(st.back().state/a.c.cols+1)*N);if(!a.c.t||a.c.h<need||a.c.w!=a.c.cols*N){Carry t;if(!t.make(a.c.cols*N,std::min(8192,need*2)))continue;if(a.c.t&&!fresh)C->CopySubresourceRegion(t.t,0,0,0,0,a.c.t,0,0);std::swap(t.t,a.c.t);std::swap(t.v,a.c.v);std::swap(t.u,a.c.u);std::swap(t.w,a.c.w);std::swap(t.h,a.c.h);}
   ID3D11ShaderResourceView*sees=a.base->set.lyV[0];if(fresh&&(d[q].more&2)){sees=met(*a.base,d,q);again(f);}simulate(a.sim,a.c,st,row,a.sg,sees,a.base->x,a.base->y,fresh);mixDabs(lmA.r,all,vbL,d[q].start+(UINT)a.m,(UINT)(to-a.m),row,a.c);a.m=to;}
  again(f);over(lmA.v,msR,all);j=0;for(size_t q=k;q<b;q++)if(d[q].kind==7){LiveMix&a=*lm[j++];if(a.c.last>=0&&a.m<d[q].count)mixDabs(msR,all,vbL,d[q].start+(UINT)a.m,(UINT)(d[q].count-a.m),d[q].row&RM,a.c);}}
@@ -331,24 +338,34 @@ static void begin(ID3D11ShaderResourceView*from,const float*was,const float*now)
 static void finish(ID3D11Texture2D*t){C->OMSetRenderTargets(0,0,0);C->ResolveSubresource(t,0,msT,0,DXGI_FORMAT_R8G8B8A8_UNORM);}
 // Rows that take a pixel of view `now` to the same spot in view `was`.
 void warp(const float*was,const float*now,float*o){float det=now[0]*now[4]-now[1]*now[3],a=now[4]/det,b=-now[1]/det,c=-now[3]/det,d=now[0]/det;for(int i=0;i<2;i++){const float*w=was+i*3;float p=w[0]*a+w[1]*c,q=w[0]*b+w[1]*d;o[i*4]=p;o[i*4+1]=q;o[i*4+2]=w[2]-p*now[2]-q*now[5];o[i*4+3]=0;}}
-static int scene(const DsFrame*f,const DsLayer*l,size_t nl,const DsDraw*d,size_t nd,bool force){const float BUDGET=5e7f;
+static int scene(const DsFrame*f,const DsLayer*l,size_t nl,const DsDraw*d,size_t nd,bool force){const float BUDGET=share;
  ID3D11ShaderResourceView*nul[8]={};C->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);C->RSSetState(rs);ID3D11SamplerState*ss[2]={sW,sC};C->PSSetSamplers(0,2,ss);viewport(tw,th);cbuf(cbF,f,false);ID3D11Buffer*cb[2]={cbF,cbC};C->VSSetConstantBuffers(0,2,cb);C->PSSetConstantBuffers(0,2,cb);C->OMSetDepthStencilState(dOff,0);C->PSSetShaderResources(0,8,nul);
  float left=BUDGET;int liveAt=-1;bool liveMixing=false,changed=force;static int livedAt=-1;static float livedM[6];int lifted=inNav?-1:livedAt;if(!inNav)livedAt=-1;if(!force)pending=false;
  // A layer that was half painted and is gone now, with another drawing for one, must not keep the others waiting.
  if(job.t>=0){bool there=false;for(size_t i=0;i<nl;i++)there|=l[i].visible&&(int)(l[i].tex%MAXL)==job.t;if(!there)job.t=-1;}
  for(size_t i=0;i<nl;i++){int t=l[i].tex%MAXL;if(!l[i].visible){ls[t].ok=false;continue;}if(layerTex(t))ls[t].ok=false;UINT a=l[i].first,b=(UINT)std::min<size_t>(a+l[i].count,nd),c=b;while(c>a&&(inNav?d[c-1].src==1:d[c-1].src!=0))c--;UINT n=c-a;LState&z=ls[t];layerAt=a;layerEnd=toCome?(UINT)nd:c;
   bool same=z.ok&&!memcmp(z.m,f->m,24);if(l[i].dirty){z.ok=false;same=false;if(job.t==t)job.t=-1;}
-  if(!same||n<z.n||force){float est=0;if(!force)for(UINT q=a;q<c;q++)est+=drawCost(d[q],f->m);
-   if(force||est<=left){left-=est;begin(0,0,0);drawRun(f,d,a,c);finish(lyT[t]);changed=true;z.due=true;z.n=n;memcpy(z.m,f->m,24);z.ok=true;if(!force&&job.t==t)job.t=-1;}
+  const bool unknown=!force&&(!same||n>z.n)&&unknownMix(d,same?a+z.n:a,c);
+  // A piece that goes on where the last one ended.
+  if(force&&goOn&&same&&n>=z.n){if(n>z.n){begin(lyV[t],z.m,f->m);drawRun(f,d,a+z.n,c);finish(lyT[t]);z.due=true;z.n=n;}changed=true;}
+  else if(!same||n<z.n||force){float est=0;if(!force)for(UINT q=a;q<c;q++)est+=drawCost(d[q],f->m);
+   if(force||(est<=left&&!unknown)){left-=est;begin(0,0,0);drawRun(f,d,a,c);finish(lyT[t]);changed=true;z.due=true;z.n=n;memcpy(z.m,f->m,24);z.ok=true;if(!force&&job.t==t)job.t=-1;}
    else{pending=true;
     // The stroke that was just finished takes a while to be painted for good: until then its last live picture stays, or it would blink.
     if(t==lifted&&ex.liveT&&ex.liveV&&!memcmp(livedM,f->m,24)){std::swap(ex.liveT,lyT[t]);std::swap(ex.liveV,lyV[t]);memcpy(z.m,f->m,24);z.due=true;changed=true;}
     if(job.t>=0&&memcmp(job.m,f->m,24))job.t=-1; // the view moved on: start over, the old picture keeps showing
-    if(job.t<0&&left>BUDGET*.5f){job.t=t;job.at=0;memcpy(job.m,f->m,24);resolved(ex.backT,ex.backV);begin(0,0,0);}else if(job.t==t&&left>0)begin(ex.backV,f->m,f->m);
-    if(job.t==t&&left>0){UINT q=a+job.at,e=q;while(e<c&&left>0){left-=drawCost(d[e],f->m);e++;if(e<c&&d[e].kind==5)e++;}drawRun(f,d,q,e);job.at=e-a;finish(ex.backT);if(e>=c){changed=true;z.due=true;std::swap(ex.backT,lyT[t]);std::swap(ex.backV,lyV[t]);z.n=n;memcpy(z.m,f->m,24);z.ok=true;job.t=-1;}}}}
+    if(job.t<0&&left>BUDGET*.5f){job.t=t;job.at=0;memcpy(job.m,f->m,24);resolved(ex.backT,ex.backV);begin(0,0,0);finish(ex.backT);}
+    if(job.t==t&&left>0){bool on=false;auto up=[&]{if(!on){again(f);begin(ex.backV,f->m,f->m);on=true;}};
+     while(a+job.at<c&&left>0){UINT q=a+job.at,e=q;while(e<c&&d[e].kind==8)e++;
+      if(e<c&&d[e].kind==7&&d[e].count){bool known=carryAhead(d,e,left);again(f);if(!known||left<=0)break;if(!(d[e].more&2)){up();if(!mixAhead(f,d,e,left))break;job.at=e+1-a;continue;}}
+      up();e=(UINT)portion(d,q,c,f->m,left);drawRun(f,d,q,e);job.at=e-a;}
+     if(on)finish(ex.backT);if(a+job.at>=c){changed=true;z.due=true;std::swap(ex.backT,lyT[t]);std::swap(ex.backV,lyV[t]);z.n=n;memcpy(z.m,f->m,24);z.ok=true;job.t=-1;}}}}
+  // A smudge that was just finished, or came back: it goes on what is there, a bit every frame, and until then its live picture stays.
+  else if(n>z.n&&unknown){pending=true;resolved(ex.backT,ex.backV);C->OMSetRenderTargets(0,0,0);C->CopyResource(ex.backT,lyT[t]);job.t=t;job.at=z.n;memcpy(job.m,f->m,24);z.ok=false;if(t==lifted&&ex.liveT&&ex.liveV&&!memcmp(livedM,f->m,24)){std::swap(ex.liveT,lyT[t]);std::swap(ex.liveV,lyV[t]);z.due=true;changed=true;}}
   else if(n>z.n){if(memcmp(z.m,f->m,24))sharp(t);begin(lyV[t],z.m,f->m);drawRun(f,d,a+z.n,c);finish(lyT[t]);changed=true;z.due=true;z.n=n;}
   if(c<b&&memcmp(z.m,f->m,24))sharp(t);
   bool mixing=false;for(UINT q=c;q<b;q++)mixing|=d[q].kind==7;if(c<b&&!(mixing&&inNav)){resolved(ex.liveT,ex.liveV);if(mixing){liveMixing=true;Bef*o=0;if(d[b-1].more&2){begin(lyV[t],z.m,f->m);o=before();}begin(0,0,0);liveMixes(f,d,c,b,z.m,lyV[t]);if(o){D3D11_RECT w={0,0,(LONG)tw,(LONG)th};outside(*o,d[maskAt(d,b-1)],w);}}else{begin(lyV[t],z.m,f->m);drawRun(f,d,c,b);}finish(ex.liveT);liveAt=t;if(!inNav){livedAt=t;memcpy(livedM,f->m,24);}}}
+ if(!inNav)spent=BUDGET-left;
  if(!inNav&&!liveMixing&&!lm.empty()){lm.clear();lmA.drop();}
  C->PSSetShaderResources(0,8,nul);
  // The paper changes with the view only, and the stack of layers only when something was drawn: a frame that just moves the pointer costs next to nothing.
@@ -382,10 +399,13 @@ API int32_t ds_water(uint32_t sl,uint32_t w,uint32_t h,uint32_t x0,uint32_t y0,u
  D3D11_TEXTURE2D_DESC d={};if(poolT[sl])poolT[sl]->GetDesc(&d);if(!poolT[sl]||d.Width!=w||d.Height!=h){SAFE(poolV[sl]);SAFE(poolT[sl]);poolV[sl]=0;poolT[sl]=0;d={w,h,1,1,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_SHADER_RESOURCE};if(FAILED(D->CreateTexture2D(&d,0,&poolT[sl])))return 0;D->CreateShaderResourceView(poolT[sl],0,&poolV[sl]);x0=y0=0;x1=w;y1=h;}
  if(poolG.size()<=sl)poolG.resize(sl+1,0);poolG[sl]++;
  if(x1>x0&&y1>y0){D3D11_BOX b={x0,y0,0,x1,y1,1};C->UpdateSubresource(poolT[sl],0,&b,px+((size_t)y0*w+x0)*4,w*4,0);}return 1;}
+/// How much a paper grain differs from place to place, as in host_ios.mm: its smallest copy holds that beside its mean, and close up a pencil needs it (issue 174).
+static uint8_t spreadOf(const uint8_t*px,int w,int h,int c){double all=0;int n=0;for(int k=0;k<400;k++){int X=(int)((k*7919ull)%(uint32_t)std::max(w-16,1)),Y=(int)((k*104729ull)%(uint32_t)std::max(h-16,1)),W=std::min(w,16),H=std::min(h,16);double s=0,q=0;
+  for(int y=0;y<H;y++)for(int x=0;x<W;x++){double v=px[((size_t)(Y+y)*w+X+x)*c]/255.;s+=v;q+=v*v;}s/=W*H;all+=q/(W*H)-s*s;n++;}return(uint8_t)std::clamp(sqrt(std::max(all/n,0.))*8*255+.5,1.,255.);}
 API int32_t ds_tile(uint32_t kind,uint32_t sl,uint32_t w,uint32_t h,const uint8_t*px,size_t n){
  if(kind==2){if(sl>255)return 0;if(picV.size()<=sl)picV.resize(sl+1,0);SAFE(picV[sl]);if(!w||!h)return 1;if(w>8192||h>8192||n<(size_t)w*h*4)return 0;D3D11_TEXTURE2D_DESC d={w,h,0,1,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE,0,D3D11_RESOURCE_MISC_GENERATE_MIPS};ID3D11Texture2D*t=0;if(FAILED(D->CreateTexture2D(&d,0,&t)))return 0;C->UpdateSubresource(t,0,0,px,w*4,0);D->CreateShaderResourceView(t,0,&picV[sl]);SAFE(t);if(!picV[sl])return 0;C->GenerateMips(picV[sl]);return 1;}
  UINT bpp=n<(size_t)w*h*2?1:n<(size_t)w*h*4?2:4;if(!w||!h||w>8192||h>8192||n<(size_t)w*h*bpp||sl>4096)return 0;auto&V=kind?grV:tipV;auto&G=kind?grG:tipG;if(V.size()<=sl){V.resize(sl+1,0);G.resize(sl+1,0);}
- D3D11_TEXTURE2D_DESC d={w,h,0,1,bpp==1?DXGI_FORMAT_R8_UNORM:bpp==2?DXGI_FORMAT_R8G8_UNORM:DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE,0,D3D11_RESOURCE_MISC_GENERATE_MIPS};ID3D11Texture2D*t=0;ID3D11ShaderResourceView*v=0;if(FAILED(D->CreateTexture2D(&d,0,&t))){logf("tile %ux%u failed",w,h);return 0;}C->UpdateSubresource(t,0,0,px,w*bpp,0);D->CreateShaderResourceView(t,0,&v);SAFE(t);if(!v)return 0;C->GenerateMips(v);SAFE(V[sl]);V[sl]=v;G[sl]=++tileGen;return 1;}
+ D3D11_TEXTURE2D_DESC d={w,h,0,1,bpp==1?DXGI_FORMAT_R8_UNORM:bpp==2?DXGI_FORMAT_R8G8_UNORM:DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE,0,D3D11_RESOURCE_MISC_GENERATE_MIPS};ID3D11Texture2D*t=0;ID3D11ShaderResourceView*v=0;if(FAILED(D->CreateTexture2D(&d,0,&t))){logf("tile %ux%u failed",w,h);return 0;}C->UpdateSubresource(t,0,0,px,w*bpp,0);D->CreateShaderResourceView(t,0,&v);SAFE(t);if(!v)return 0;C->GenerateMips(v);if(const uint8_t sp=kind&&bpp==2?spreadOf(px,(int)w,(int)h,2):0){double m=0;for(size_t i=0;i<(size_t)w*h;i++)m+=px[i*2];const uint8_t last[2]={(uint8_t)(m/w/h+.5),sp};D3D11_TEXTURE2D_DESC e;ID3D11Resource*x=0;v->GetResource(&x);((ID3D11Texture2D*)x)->GetDesc(&e);C->UpdateSubresource(x,e.MipLevels-1,0,last,2,0);SAFE(x);}SAFE(V[sl]);V[sl]=v;G[sl]=++tileGen;return 1;}
 /// The graphics card went away (driver update, crash, unplugged). Everything drawn is safe in the app: it closes as usual, which saves, and starts again with the drawing open.
 static void lost(){static bool once=false;if(once)return;once=true;logf("graphics card lost, starting again");push(9,0,0,0,0,0,0);
  if(nowms()<20000||script)return; // straight after the start it would only happen again
@@ -396,12 +416,12 @@ API void ds_run(uint32_t slot,uint32_t from,const DsVtx*v,size_t n){if(slot>=409
 API void ds_frame(const DsFrame*f,const DsLayer*l,size_t nl,const DsDraw*d,size_t nd,const DsVtx*lv,size_t nlv,const DsVtx*u,size_t nu,const DsUi*uc,size_t nuc){follow(f->desk);stamp++;liveV.assign(lv,lv+nlv);
  static std::vector<DsDraw>own;bool any=false;for(size_t i=0;i<nd&&!any;i++)any=d[i].src==1&&d[i].ver;if(any){own.assign(d,d+nd);for(auto&x:own)if(x.src==1&&x.ver){size_t k=x.ver-1;x.ver=0;x.start=(uint32_t)liveV.size();if(k<runs.size()&&runs[k].size()>=x.count)liveV.insert(liveV.end(),runs[k].begin(),runs[k].begin()+x.count);else x.count=0;}d=own.data();lv=liveV.data();nlv=liveV.size();}
  if(!S&&!script){dyn(vbL,nL,lv,nlv);lf=*f;ll.assign(l,l+nl);ld.assign(d,d+nd);return;}static ID3D11Query*qd,*q0,*q1;static int qs;if(!qd){D3D11_QUERY_DESC a={D3D11_QUERY_TIMESTAMP_DISJOINT,0},b={D3D11_QUERY_TIMESTAMP,0};D->CreateQuery(&a,&qd);D->CreateQuery(&b,&q0);D->CreateQuery(&b,&q1);}
- static double gs;static int gn;if(qs==2){D3D11_QUERY_DATA_TIMESTAMP_DISJOINT j;UINT64 a,b;if(C->GetData(qd,&j,sizeof j,D3D11_ASYNC_GETDATA_DONOTFLUSH)==S_OK&&C->GetData(q0,&a,8,0)==S_OK&&C->GetData(q1,&b,8,0)==S_OK){qs=0;if(!j.Disjoint){gpuNow=(b-a)*1000./j.Frequency;gs+=(b-a)*1000./j.Frequency;if(++gn==60){logf("gpu %.2f ms",gs/gn);gs=0;gn=0;}}}}
+ static double gs;static int gn;if(qs==2){D3D11_QUERY_DATA_TIMESTAMP_DISJOINT j;UINT64 a,b;if(C->GetData(qd,&j,sizeof j,D3D11_ASYNC_GETDATA_DONOTFLUSH)==S_OK&&C->GetData(q0,&a,8,0)==S_OK&&C->GetData(q1,&b,8,0)==S_OK){qs=0;if(!j.Disjoint){gpuNow=(b-a)*1000./j.Frequency;tune((float)gpuNow);gs+=(b-a)*1000./j.Frequency;if(++gn==60){logf("gpu %.2f ms",gs/gn);gs=0;gn=0;}}}}
  bool probe=qs==0;if(probe){C->Begin(qd);C->End(q0);}LARGE_INTEGER t0,t1;QueryPerformanceCounter(&t0);bool force=false;
  if(sized||tw!=cw||th!=ch){sized=false;tw=cw;th=ch;C->ClearState();C->Flush();if(S)S->ResizeBuffers(0,cw,ch,DXGI_FORMAT_UNKNOWN,DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);else{SAFE(shotT);D3D11_TEXTURE2D_DESC d={cw,ch,1,1,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_RENDER_TARGET};D->CreateTexture2D(&d,0,&shotT);}texs();force=true;}
  dyn(vbL,nL,lv,nlv);dyn(vbU,nU,u,nu);const size_t every=nl;const bool paints=[&]{static bool f=true;if(f){f=false;startStep("first frame asked");}return ready(script||nlv>0);}();if(!paints)nl=0;
  if(f->nav>=1&&f->art[2]>0){UINT nw=std::min(2048u,(UINT)f->nav),nh=std::max(1u,std::min(2048u,(UINT)(nw*f->art[3]/f->art[2]+.5f)));DsFrame g=*f;float m[6]={nw/f->art[2],0,-f->art[0]*nw/f->art[2],0,nh/f->art[3],-f->art[1]*nh/f->art[3]};memcpy(g.m,m,24);g.w=(float)nw;g.h=(float)nh;g.grid=0;swapset(nv);inNav=true;if(tw!=nw||th!=nh){tw=nw;th=nh;texs();}navI=scene(&g,l,nl,d,nd,true);swapset(nv);inNav=false;}
- int a=scene(f,l,nl,d,nd,force);accI=a;lf=*f;ll.assign(l,l+every);ld.assign(d,d+nd);if(!paints)pending=true;
+ int a=scene(f,l,nl,d,nd,force);accI=a;if(probe)probed=spent;lf=*f;ll.assign(l,l+every);ld.assign(d,d+nd);if(!paints)pending=true;
  ID3D11ShaderResourceView*nul[4]={};C->OMSetRenderTargets(0,0,0);C->PSSetShaderResources(0,1,&acV[a]);quad(pscp,msR);C->PSSetShaderResources(0,4,nul);
  cbuf(cbI,f,true);bindV(vbU);C->OMSetBlendState(bOver,0,~0u);C->OMSetRenderTargets(1,&msR,dsV);C->ClearDepthStencilView(dsV,D3D11_CLEAR_STENCIL,0,0);UINT uref=0;bool uwnd=false;D3D11_RECT uclip={0,0,(LONG)tw,(LONG)th};
  for(size_t i=0;i<nuc;i++){const DsUi&x=uc[i];if(x.kind==3){D3D11_RECT r={(LONG)x.x,(LONG)x.y,(LONG)(x.x+x.w),(LONG)(x.y+x.h)};if(x.w<=0)r={0,0,(LONG)tw,(LONG)th};C->RSSetScissorRects(1,&r);uclip=r;continue;}if(!x.count||x.kind==7)continue;
@@ -426,16 +446,11 @@ API int32_t ds_export(const uint8_t*p,size_t n,uint32_t w,uint32_t h,const float
  ms=oms;tw=0;th=0;(void)ow;(void)oh;return ok;}
 // Pieces of the drawing for the vector export. The next ds_frame makes its own pictures again, because tw and th differ from the window or are 0.
 API int32_t ds_hands(void){return 0;} // what is selected moves as a picture the app makes, see src/lifted.blood
-API int32_t ds_region(const DsFrame*f,const DsLayer*l,size_t nl,const DsDraw*d,size_t nd,uint8_t*o,size_t n){static TS rg;if(!n){swapset(rg);drop();tw=th=0;swapset(rg);return 0;}UINT w=(UINT)f->w,h=(UINT)f->h;if(!w||!h||w>4096||h>4096||n<(size_t)w*h*4||!vbS)return 0;ready(true);stamp++;auto oj=job;swapset(rg);inNav=true;struct Back{decltype(oj)&j;~Back(){swapset(rg);inNav=false;job=j;}}back{oj};if(tw!=w||th!=h){tw=w;th=h;texs();}int a=scene(f,l,nl,d,nd,true);
- D3D11_TEXTURE2D_DESC t={w,h,1,1,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_STAGING,0,D3D11_CPU_ACCESS_READ};ID3D11Texture2D*q=0;int ok=0;if(SUCCEEDED(D->CreateTexture2D(&t,0,&q))){C->CopyResource(q,acT[a]);D3D11_MAPPED_SUBRESOURCE m;if(SUCCEEDED(C->Map(q,0,D3D11_MAP_READ,0,&m))){for(UINT y=0;y<h;y++)memcpy(o+(size_t)y*w*4,(uint8_t*)m.pData+(size_t)y*m.RowPitch,(size_t)w*4);C->Unmap(q,0);ok=1;}SAFE(q);}return ok;}
-/// The same for the exports, which ask for many pieces before they fetch the first. Here each is painted right away.
-struct Going{UINT w,h;std::vector<uint8_t>px;};static std::map<int32_t,Going>going;static int32_t goingN;
+#include "win/pieces.h"
 API uint32_t ds_left(void){return 0;}
 API void ds_exporting(uint32_t){}
-API int32_t ds_region_go(const DsFrame*f,const DsLayer*l,size_t nl,const DsDraw*d,size_t nd){Going g{(UINT)f->w,(UINT)f->h};if(!g.w||!g.h||g.w>4096||g.h>4096)return 0;g.px.resize((size_t)g.w*g.h*4);toCome=nl==1;bool ok=ds_region(f,l,nl,d,nd,g.px.data(),g.px.size());toCome=false;if(!ok)return 0;going[++goingN]=std::move(g);return goingN;}
 // Here a piece is painted in one go, smudges and all.
 API int32_t ds_region_ahead(const DsFrame*,const DsLayer*,size_t,const DsDraw*,size_t,int32_t,float){return -2;}
-API int32_t ds_region_get(int32_t id,uint32_t x,uint32_t y,uint32_t w,uint32_t h,uint64_t at,uint64_t row,uint8_t*o,size_t n){auto i=going.find(id);if(i==going.end())return 0;Going g=std::move(i->second);going.erase(i);if(x+w>g.w||y+h>g.h||(h&&at+(h-1)*row+w*4>n))return 0;for(uint32_t v=0;v<h;v++)memcpy(o+at+v*row,&g.px[((size_t)(y+v)*g.w+x)*4],w*4);return 1;}
 API int32_t ds_texture(const uint8_t*p,size_t n){if(!n){weave();return 1;}std::wstring path=wide(p,n);IWICBitmapDecoder*de=0;if(!wic()||FAILED(wic()->CreateDecoderFromFilename(path.c_str(),0,GENERIC_READ,WICDecodeMetadataCacheOnLoad,&de)))return 0;IWICBitmapFrameDecode*fr=0;IWICBitmapScaler*sc=0;IWICFormatConverter*cv=0;de->GetFrame(0,&fr);wic()->CreateBitmapScaler(&sc);wic()->CreateFormatConverter(&cv);int ok=0;const UINT z=1024;
  if(fr&&SUCCEEDED(sc->Initialize(fr,z,z,WICBitmapInterpolationModeFant))&&SUCCEEDED(cv->Initialize(sc,GUID_WICPixelFormat32bppRGBA,WICBitmapDitherTypeNone,0,0,WICBitmapPaletteTypeCustom))){std::vector<uint8_t>b(z*z*4);if(SUCCEEDED(cv->CopyPixels(0,z*4,(UINT)b.size(),b.data()))){grain(b.data(),z);ok=1;}}SAFE(cv);SAFE(sc);SAFE(fr);SAFE(de);return ok;}
 /// Cameras note which way up they were held.
@@ -486,6 +501,7 @@ API void ds_title(const uint8_t*p,size_t n){SetWindowTextW(W,wide(p,n).c_str());
 #include <psapi.h>
 static double left_;static std::vector<double>cpuT,gpuT,wayT;
 static double tick(){LARGE_INTEGER q;QueryPerformanceCounter(&q);return q.QuadPart*1000./qf.QuadPart;}
+static double inFrame(){static const bool on=getenv("DS_REAL")!=0;return on&&left_>0?std::max(0.,tick()-left_):0;}
 /// Work per frame since the last "stat": time in the app, on the GPU, and from leaving the app until the picture is there; and the memory in use now.
 static void stat(const char*n){for(auto*v:{&cpuT,&gpuT,&wayT}){std::sort(v->begin(),v->end());double q=0;for(double x:*v)q+=x;size_t k=v->size();logf("%s %s: %zu frames, mean %.2f, 95%% %.2f, worst %.2f ms",n,v==&cpuT?"cpu":v==&gpuT?"gpu":"until shown",k,k?q/k:0,k?(*v)[k*95/100]:0,k?v->back():0);v->clear();}
  PROCESS_MEMORY_COUNTERS_EX m={sizeof m};K32GetProcessMemoryInfo(GetCurrentProcess(),(PROCESS_MEMORY_COUNTERS*)&m,sizeof m);double vm=0;IDXGIDevice*x=0;if(SUCCEEDED(D->QueryInterface(&x))){IDXGIAdapter*a=0;x->GetAdapter(&a);IDXGIAdapter3*a3=0;if(a&&SUCCEEDED(a->QueryInterface(&a3))){DXGI_QUERY_VIDEO_MEMORY_INFO i={};a3->QueryVideoMemoryInfo(0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&i);vm=i.CurrentUsage/1048576.;}SAFE(a3);SAFE(a);SAFE(x);}logf("%s memory: %.0f MB, on the GPU %.0f MB",n,m.PrivateUsage/1048576.,vm);}

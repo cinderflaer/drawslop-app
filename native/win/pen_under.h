@@ -1,0 +1,11 @@
+// What a smudging brush meets while the pen is down. To paint the layer anew for it took half a second in a full drawing, at the very moment the pen comes
+// down. The picture of the layer is on the screen already, so the brush takes it from there; the finished stroke is worked out from the paint itself. As on the iPad (blend_live.h).
+#pragma once
+/// Is what lies under it painted in no time, going on from a picture that is there?
+static bool baseNear(const DsDraw*d,size_t q,float sg,const int*o){size_t have=0;for(auto&x:bases){if(x->busy||x->sg!=sg||o[0]<x->x||o[1]<x->y||o[2]>x->x+x->w||o[3]>x->y+x->h||x->ids.size()>q-layerAt||x->ids.size()<have)continue;bool ok=true;for(size_t i=0;i<x->ids.size()&&ok;i++)ok=x->ids[i]==idAt(d,layerAt+i);if(ok)have=x->ids.size();}
+ if(unknownMix(d,layerAt+have,q))return false;UINT w=tw,h=th;tw=std::max(1,o[2]-o[0]);th=std::max(1,o[3]-o[1]);float m[6]={sg,0,(float)-o[0],0,sg,(float)-o[1]},est=0;for(size_t i=layerAt+have;i<q&&est<1e8f;i++)est+=drawCost(d[i],m);tw=w;th=h;return est<share*.4f;}
+/// ly: the picture of the layer as it is on the screen, painted in view `m`. Past the edge of the screen it knows of no paint.
+static std::shared_ptr<Base>underPen(const DsDraw*d,size_t q,float sg,const int*u,const float*m,ID3D11ShaderResourceView*ly){if(!ly||baseNear(d,q,sg,u))return baseOf(d,q,sg,u,q);
+ auto b=std::make_shared<Base>();b->sg=sg;b->x=u[0];b->y=u[1];b->w=std::min(8192,u[2]-u[0]);b->h=std::min(8192,u[3]-u[1]);C->GenerateMips(ly);auto oj=job;swapset(b->set);tw=b->w;th=b->h;layerTex(0);ID3D11RenderTargetView*r=0;if(lyT[0])D->CreateRenderTargetView(lyT[0],0,&r);
+ if(r){float g[6]={sg,0,(float)-b->x,0,sg,(float)-b->y},k[12]={};warp(m,g,k+4);comC(k,12);ID3D11ShaderResourceView*nul[8]={};C->PSSetShaderResources(0,8,nul);viewport(tw,th);C->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);C->OMSetDepthStencilState(dOff,0);C->OMSetRenderTargets(1,&r,0);C->PSSetShaderResources(0,1,&ly);quad(pswp,r);C->PSSetShaderResources(0,1,nul);C->OMSetRenderTargets(0,0,0);}
+ bool ok=r!=0;SAFE(r);swapset(b->set);job=oj;return ok?b:nullptr;}

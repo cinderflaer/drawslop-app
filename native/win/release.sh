@@ -4,7 +4,7 @@
 # NAME=Drawslop-test EXT=.sloptest makes one for trying it out beside the real one. LINKED=folder takes the programs linked there before.
 set -euo pipefail
 export LC_ALL=C; cd "$(dirname "$0")/../.."; D=$PWD; TURN=${TURN:-}; export PATH="$HOME/.blood/bin:$PATH"
-C=$D/target/public; HEAD=$(git rev-parse HEAD:src HEAD:tools | tr -d "\n"); fail(){ echo "STOPPED: $*" >&2; exit 1; }
+C=$D/target/public; HEAD=$(git rev-parse HEAD:src HEAD:tools/cc.sh | tr -d "\n"); fail(){ echo "STOPPED: $*" >&2; exit 1; }
 prepare(){ [ "$(cat "$C/COMMIT" 2>/dev/null)" = "$HEAD" ] && return; [ -z "$(git status --porcelain -- src native tools)" ] || fail "there are changes that are in no commit"
  rm -rf "$C"; mkdir -p "$C/obj"; git archive HEAD | tar xf - -C "$C"; cd "$C"; $TURN blood build drawslop.main --emit-ir --target x86_64-pc-windows-msvc -o ir > ir.log 2>&1 || { tail -20 ir.log; fail "not built"; }
  (cd ir; $TURN ${TURN:+cpu} sh -c 'ls *.ll | xargs -P 3 -n1 nice sh ../tools/cc.sh ../obj'); [ "$(ls obj | wc -l)" -eq "$(ls ir/*.ll | wc -l)" ] || fail "objects are missing"; rm -rf ir; echo "$HEAD" > COMMIT; cd "$D"; }
@@ -24,7 +24,8 @@ if [ -n "${LINKED:-}" ]; then cp "$LINKED/$NAME.exe" "$T/files/"; else
  grep -q '^LINKED' "$T/link.log" || { sed -E 's/[0-9]+(\.[0-9]+){3}/<ip>/g' "$T/link.log" | tail -15; fail "not linked"; }
  printf 'get %s/%s.exe %s/files/\n' $R "$NAME" "$T" | sftp -q $S -b - "$WIN" >/dev/null; ssh $S "$WIN" "Remove-Item -Recurse -Force $R"; fi
 python3 "$I/check.py" "$T/files" ${PRIVATE:-}
-makensis -V2 -DNAME="$NAME" -DVERSION="$V" -DEXT="$EXT" -DFILES="$T/files" -DICON="$ICO" -DOUT="$T/$NAME-Setup-$V.exe" "$I/setup.nsi"
+LC_ALL=en_US.UTF-8 makensis -V2 -DNAME="$NAME" -DVERSION="$V" -DEXT="$EXT" -DFILES="$T/files" -DICON="$ICO" -DOUT="$T/$NAME-Setup-$V.exe" "$I/setup.nsi"
+# (makensis falls over when the language is C.)
 # The installer is packed tight: looked at once more from the outside and with everything taken out of it.
 mkdir -p "$T/out"; 7zz x -y -o"$T/out" "$T/$NAME-Setup-$V.exe" >/dev/null; cmp "$T/out/$NAME.exe" "$T/files/$NAME.exe"; cp "$T/$NAME-Setup-$V.exe" "$T/out/"
 python3 "$I/check.py" "$T/out" ${PRIVATE:-}

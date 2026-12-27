@@ -50,7 +50,7 @@ static int ring;static bool begun;static id<MTLTexture>grainT,atlasT;static DsGl
 struct Box{int x0,y0,x1,y1;bool empty()const{return x1<=x0||y1<=y0;}};
 // What a layer texture currently shows: how many draws, in which view. over: where it still shows what the pen left there instead of the finished stroke.
 struct Item{uint64_t id;float b[4];};
-struct LState{size_t n;float m[6];bool ok;int soft=0; /* soft 1: from the large picture, as good as painted; 2: only until it is painted */bool half=false;bool one=false;int cut=0; /* whether it comes in pieces, said once when it begins to stand in: 1 yes, 2 in one go, 0 not said yet */ int cells=0; /* how many cells of the screen are painted since it was a stand-in, see view.h */ std::vector<Item>it;uint64_t made;Box over={0,0,0,0},over2={0,0,0,0};bool bare=false; /* over: where the picture is not right yet; over2: and there, after that; bare: nothing to see there */};
+struct LState{size_t n;float m[6];bool ok;int soft=0; /* soft 1: from the large picture, as good as painted; 2: only until it is painted */bool half=false;bool one=false;int has[5]={0,0,0,0,0}; /* how many of its strokes are in each of its pieces, see cells.h */ int cut=0; /* whether it comes in pieces, said once when it begins to stand in: 1 yes, 2 in one go, 0 not said yet */ int cells=0; /* how many cells of the screen are painted since it was a stand-in, see view.h */ std::vector<Item>it;uint64_t made;Box over={0,0,0,0},over2={0,0,0,0};bool bare=false; /* over: where the picture is not right yet; over2: and there, after that; bare: nothing to see there */};
 /// Whether a layer's picture is newer than its smaller sizes, and what is new in it since the layers were last laid over each other. = true: it was painted anew; in(): only there.
 struct Mip{bool v=false,whole=true;uint32_t gen=1,seen=0,laid=0;Box part={0,0,0,0},ext={0,0,0,0},box={0,0,0,0};float m[6]={};operator bool()const{return v;}void operator=(bool b){v=b;if(b){gen++;whole=true;ext={0,0,0,0};}}
  void in(Box b){v=true;gen++;auto j=[](Box a,Box b){return a.empty()?b:b.empty()?a:Box{std::min(a.x0,b.x0),std::min(a.y0,b.y0),std::max(a.x1,b.x1),std::max(a.y1,b.y1)};};part=j(part,b);ext=j(ext,b);}}; // ext: paint there that is not of what is said to be on the layer; box: where it has paint, in view m
@@ -483,7 +483,9 @@ static void burn(Set&s,const Con&c,const DsDraw&x,id<MTLTexture>to){if(grV.size(
  const DsShape&q=rows()[x.row&0x3fffffff];float k[16]={q.c1[0],q.c1[1],q.scale,q.angle,q.c1[2],q.c1[3],q.amount,0,0,0,0,0,q.c0[0],q.c0[1],q.c0[2],q.c0[3]};id<MTLRenderCommandEncoder>e=onto(to,true);[e setScissorRect:rect(r)];[e setFragmentBytes:&c length:sizeof c atIndex:1];[e setFragmentBytes:k length:64 atIndex:2];[e setFragmentTexture:s.tmp atIndex:0];[e setFragmentTexture:grV[255]atIndex:4];quad(e,pBurn);[e endEncoding];}
 static void plain(Set&s,const Con&c,const float*m,const DsDraw*d,size_t a,size_t b,id<MTLTexture>to,bool keep){size_t q=a;
  // Paint that stays inside what is there: with nothing there, there is nothing to stay in.
- while(q<b){if(d[q].kind==8){q++;continue;}if(work>slice())breathe();if(d[q].src!=1)work+=costOf(d[q],m,s)-(d[q].kind==7?d[q].count*4000.f:0);if((d[q].more&1)&&!keep){id<MTLRenderCommandEncoder>e=onto(to,false);[e endEncoding];keep=true;}
+ // The second tip of a stroke goes with the first. When the row of strokes was cut between the two, for its buffers were large, it was counted as if it were painted once more:
+ // up to 55M that took no time, and the chip was taken for far faster than it is.
+ while(q<b){if(d[q].kind==8||d[q].kind==5){q++;continue;}if(work>slice())breathe();if(d[q].src!=1)work+=costOf(d[q],m,s)-(d[q].kind==7?d[q].count*4000.f:0);if((d[q].more&1)&&!keep){id<MTLRenderCommandEncoder>e=onto(to,false);[e endEncoding];keep=true;}
   if(d[q].kind==9){if(keep)burn(s,c,d[q],to);q++;continue;}
   if(d[q].kind==7){if(!keep){id<MTLRenderCommandEncoder>e=onto(to,false);[e endEncoding];keep=true;}mixStroke(s,c,m,d,q,to);unload();q++;continue;}
   if(d[q].kind<4||d[q].kind==6){size_t e=q;bool zap=clears(d[q]);while(e<b&&(d[e].kind<4||d[e].kind==6)&&(d[e].more&1)==(d[q].more&1)&&clears(d[e])==zap)e++;bool any=false;Box r;for(size_t i=q;i<e&&!any;i++)any=d[i].count&&worldBox(m,d[i].x0,d[i].y0,d[i].x1,d[i].y1,0,s,r);
@@ -617,7 +619,7 @@ static void scene(Set&s,const DsFrame&f,const DsLayer*l,size_t nl,const DsDraw*d
    // one layer without anything to show would keep back all others until everything is painted.
    if(rough&&!large_)rough=haveOld(t)&&seenWhole(s,t,f.m,itemsKey(itemsOf(d,a,k)));
    if(good||rough){float w[16]={1};w[3]=1;id<MTLRenderCommandEncoder>e;if(good||large_){warp(bigM,f.m,w+4);if(K.mip[t]){mips(K.ly[t]);K.mip[t]=false;}}e=onto(s.ly[t],false);if((good||large_)&&showK(e,t,w))quad(e,pFine);[e endEncoding];z.over=z.over2={0,0,0,0};z.bare=false;
-    s.mip[t]=true;z.n=n;z.it.clear();note(z,d,a,k);memcpy(z.m,f.m,24);z.ok=true;z.soft=rough?2:1;z.cells=0;z.cut=0;z.one=thick>est*.15f;z.half=rough&&(haveOld(t)?standIns(s,t,f.m,itemsKey(z.it),large_?zoom(bigM):zoom(f.m)*1e-3f):zoom(bigM)/zoom(f.m))>.3f; /* half size would hardly be sharper */ if(s.job==t)s.job=-1;fits=true;}
+    s.mip[t]=true;z.n=n;z.it.clear();note(z,d,a,k);memcpy(z.m,f.m,24);z.ok=true;z.soft=rough?2:1;z.cells=0;z.cut=0;memset(z.has,0,sizeof z.has);z.one=thick>est*.15f;z.half=rough&&(haveOld(t)?standIns(s,t,f.m,itemsKey(z.it),large_?zoom(bigM):zoom(f.m)*1e-3f):zoom(bigM)/zoom(f.m))>.3f; /* half size would hardly be sharper */ if(s.job==t)s.job=-1;fits=true;}
    // What is quick to paint gets painted for real once the view rests.
    else if(fits&&z.soft&&light&&!moving)fits=false;}
   bool fitsV=fits;if(z.soft==2&&main&&!moving)fits=false;
