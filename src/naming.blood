@@ -175,8 +175,10 @@ priv fn App.name_set(mut a: App, g: u64, s: str) needs { std.sys.Fs } {
             a.sets[g - 6] = move was
             return a.say("Could not rename that set")
         }
-        // On a disk that sees no difference between capitals it is the same file.
-        if std.text.ascii_lower_str(to) != std.text.ascii_lower_str(was) { let _ = try std.sys.Fs.remove("${a.data}/Brushes/$was.slopbrush") }
+        // On a disk that sees no difference between capitals it is the same file. Where both are there it is not, or the set would come twice at the next start.
+        let both: u64 = 0
+        for e in (try std.sys.Fs.list("${a.data}/Brushes")).ok() ?? [] { if e.name == "$to.slopbrush" || e.name == "$was.slopbrush" { both += 1 } }
+        if both == 2 || std.text.ascii_lower_str(to) != std.text.ascii_lower_str(was) { let _ = try std.sys.Fs.remove("${a.data}/Brushes/$was.slopbrush") }
     }
     let from = "$was\t"
     let new = "$to\t"

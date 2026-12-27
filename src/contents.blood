@@ -3,9 +3,11 @@
 namespace drawslop
 
 /// One row: kind 0 a layer, 1 a group, 2 a bundle, 3 a single shape. It stands for the items `from` up to `to` of its layer, back to front.
+/// held: how its paint is held, see held.blood; by: the word for the mask; under: 1 when paint above shows only on this row and others, 2 on the last of those,
+/// 3 when it is a mask for others.
 /// g: its group, or the one it is in, plus one. A hidden group stands for its gap.
 @derive(Copy)
-pub struct Line { kind: u64 = 0, l: u64 = 0, g: u64 = 0, from: u64 = 0, to: u64 = 0, deep: f32 = 0.0, y: f32 = 0.0, name: u64 = 0 }
+pub struct Line { kind: u64 = 0, l: u64 = 0, g: u64 = 0, from: u64 = 0, to: u64 = 0, deep: f32 = 0.0, y: f32 = 0.0, name: u64 = 0, held: u64 = 0, by: u64 = 0, under: u64 = 0 }
 /// The picture of a group: what it shows, and its number with the host.
 @derive(Copy)
 struct Small { id: u64 = 0, sig: u64 = 0, used: u64 = 0, w: f32 = 1.0, h: f32 = 1.0, ok: bool = false }
@@ -30,6 +32,10 @@ pub struct Book {
     choose: bool = false, many: Vec<u64> = [], fades: Vec<(u64, f32)> = [], warn: str = ""
     // Paint kept inside soft paint was given an outline: it may show wider than it did, see keeps_in.blood
     wider: bool = false
+    // The list that says how something is held is open, at this height; when a row was picked last
+    ask: Option<f32> = .None, flash: f32 = -9999.0, high: f32 = 0.0
+    // That list is about whole layers; a tap is awaited that says which space is meant (1), or that space is being looked for (2, or 3 with the closed lines among what is picked), and where the tap was
+    ask_all: bool = false, space: u64 = 0, space_at: P = P {}
 }
 pub const ROW_ID: u64 = 40000
 /// Pictures of groups come after those of the home screen.
@@ -74,6 +80,7 @@ fn App.book_sig(a: App) -> u64 {
         for i in l.items {
             let e: view Ent = a.pool[i]
             h = mixed(h, i * 4294967296 + e.ver.to_u64())
+            h = mixed(h, hold_of(e.sh) + e.sh.tied * 8 + e.sh.gives.len() * 1048576)
             h = mixed(h, if e.sh.stroke { e.sh.sc.pack().to_u64() } else { e.sh.fc.pack().to_u64() + 1 })
         }
         for g in l.groups {
@@ -104,7 +111,7 @@ fn App.word_of(mut a: App, id: u64) -> u64 {
 }
 /// Whether two shapes go in one bundle: the same name and the same colour.
 fn App.alike(mut a: App, i: u64, j: u64) -> bool {
-    if a.word_of(i) != a.word_of(j) { return false }
+    if a.word_of(i) != a.word_of(j) || hold_of(a.pool[i].sh) != hold_of(a.pool[j].sh) || a.pool[i].sh.tied != a.pool[j].sh.tied { return false }
     let p = a.pool[i].sh.stroke
     if p != a.pool[j].sh.stroke { return false }
     if p { a.pool[i].sh.sc.pack() == a.pool[j].sh.sc.pack() && a.pool[i].sh.fill == a.pool[j].sh.fill } else { a.pool[i].sh.fc.pack() == a.pool[j].sh.fc.pack() }
@@ -156,6 +163,7 @@ pub fn App.book_rows(mut a: App) {
             to = from
         }
     }
+    a.mark_held()
 }
 fn App.put_line(mut a: App, r: Line) {
     a.book.rows.push(Line { y: a.book.tall, ..r })
@@ -238,6 +246,9 @@ pub fn App.book_begin(mut a: App, h: f32) {
     // A tap on the eye of a layer, an undo: what was open may be gone.
     a.book_sel()
     a.book_rows()
+    // The bars for a selection make the list shorter: what was just picked stays in view.
+    if h < a.book.high - 1.0 && a.sel.len() > 0 { a.book.find = true }
+    a.book.high = h
     if !a.book.find { return }
     a.book.find = false
     for r in a.book.rows {
@@ -292,10 +303,20 @@ pub fn App.book_row(mut a: App, i: u64, x: f32, y: f32, w: f32) needs { Host, st
     // With several in hand a round mark stands before every row.
     let marks = a.book.choose
     let lx = x + 10.0 * d + r.deep * 14.0 * d + (if marks { 26.0 * d } else { 0.0 })
+    // What is held steps to the right, with an arrow down to what holds it.
+    let asks = a.held_sign(i, lx, y, h, x)
+    if r.held > 0 { lx += 14.0 * d }
     let rx = x + w - 10.0 * d
     let lifted = a.book.moving && a.book.grab.len() > 0 && r.from < a.doc.layers[r.l].items.len() && a.book.grab.contains(a.doc.layers[r.l].items[r.from])
     a.box(lx, y + 1.5 * d, rx - lx, h - 3.0 * d, 8.0 * d, if all { t.on.fade(if lifted { 0.4 } else { 0.9 }) } else { if a.over(x, y, w, h) && !a.scrolling && !a.book.moving { t.field } else { t.panel.mix(t.ink, if r.deep > 1.5 { 0.06 } else { 0.03 }) } })
+    if n == 0 && a.is_kin(r) { a.ring(lx, y + 1.5 * d, rx - lx, h - 3.0 * d, 8.0 * d, kin_col()) }
     if n > 0 && !all { a.ring(lx, y + 1.5 * d, rx - lx, h - 3.0 * d, 8.0 * d, t.on) }
+    if asks {
+        if !all { a.take_row(r, false) }
+        a.book.ask_all = false
+        if a.sel.len() > 0 { a.book.ask = .Some(y) }
+        return
+    }
     let ink = if all { rgb(0xffffff) } else { t.ink }
     let gone = r.kind == 1 && a.doc.layers[r.l].groups[r.g - 1].hide
     let shut = r.kind == 1 && a.doc.layers[r.l].groups[r.g - 1].lock
@@ -356,7 +377,10 @@ pub fn App.book_row(mut a: App, i: u64, x: f32, y: f32, w: f32) needs { Host, st
         a.group_pic(q, px, y + 6.0 * d, 40.0 * d, h - 12.0 * d)
         let room = end - tx - 4.0 * d
         a.text(1, tx, mid - 8.0 * d, a.fitted(1, plain(name), room), ink)
-        a.text(3, tx, mid + 9.0 * d, if n > 0 && !all { "$n of ${q.items.len()}" } else { how_many(q.items.len(), "") }, ink.fade(0.7))
+        let much = if n > 0 && !all { "$n of ${q.items.len()}" } else { how_many(q.items.len(), "") }
+        if r.held > 0 { much = "$much, ${a.held_word(r)}" }
+        a.text(3, tx, mid + 9.0 * d, a.fitted(3, much, room), ink.fade(0.7))
+        if r.under == 3 { a.line(pt(tx, mid - 0.5 * d), pt(tx + a.text_w(1, a.fitted(1, plain(name), room)), mid - 0.5 * d), 1.2 * d, ink) }
     } else {
         let e: view Shape = a.pool[items[r.from]].sh
         let c = Col { a: 1.0, ..(if e.stroke { e.sc } else { e.fc }) }
@@ -379,8 +403,11 @@ pub fn App.book_row(mut a: App, i: u64, x: f32, y: f32, w: f32) needs { Host, st
         if !some.is_empty() { say = ", $some${how_many(r.to - r.from, name)}" }
         let room = end - tx - 4.0 * d - a.text_w(3, say)
         let s = a.fitted(1, plain(name), room)
-        a.text(1, tx, mid, s, ink)
-        a.text(3, tx + a.text_w(1, s), mid, say, ink.fade(0.75))
+        let ty = if r.held > 0 { mid - 8.0 * d } else { mid }
+        a.text(1, tx, ty, s, ink)
+        a.text(3, tx + a.text_w(1, s), ty, say, ink.fade(0.75))
+        if r.under == 3 { a.line(pt(tx, ty + 8.0 * d), pt(tx + a.text_w(1, s), ty + 8.0 * d), 1.2 * d, ink) }
+        if r.held > 0 { a.text(3, tx, mid + 9.0 * d, a.fitted(3, a.held_word(r), end - tx - 4.0 * d), if all { ink.fade(0.8) } else { t.on.mix(t.ink, 0.35) }) }
         name = "$name$say"
     }
     let bx = if can { lx + 30.0 * d } else { lx }
@@ -452,6 +479,7 @@ fn App.take_row(mut a: App, r: Line, add: bool) needs { Host, std.tasks.Tasks } 
     }
     if add { a.part_of(r.l) } else { a.book.many.clear() }
     let ids = a.line_ids(r)
+    a.book.space = 0
     if a.tying && a.sel.len() > 0 {
         a.tie_for = ids.clone()
         return
@@ -470,6 +498,7 @@ fn App.take_row(mut a: App, r: Line, add: bool) needs { Host, std.tasks.Tasks } 
         a.sel.clear()
     } }
     a.book.own = true
+    a.book.flash = a.now
     a.within = if add && a.within != within { .None } else { within }
     if !add {
         a.sel = ids.clone()

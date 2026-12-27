@@ -495,7 +495,8 @@ fn AiFile.put_shape_of(mut w: AiFile, s: Shape, name: str) {
     }
     if s.fill {
         for q in s.paths { w.path_on(mut way, Path { closed: true, ..q.clone() }) }
-        w.put_way(mut way, ai_unit(s.fc), s.fc.a.to_f64(), true)
+        let g = fill_grad(s)
+        if g.kind > 0 { w.put_grad(mut way, g, s.fc.a.to_f64(), rings(s, 0.1)) } else { w.put_way(mut way, ai_unit(s.fc), s.fc.a.to_f64(), true) }
         put_name(mut w.o, if s.stroke { "$name fill" } else { name })
     }
     if !s.stroke { return }

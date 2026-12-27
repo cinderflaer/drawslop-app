@@ -119,7 +119,7 @@ float3 blendf(float3 b,float3 s,int m){
  if(m==12)return lerp(2*b*s,1-2*(1-b)*(1-s),step(.5,s)); if(m==13)return saturate(b+s-1); if(m==14)return saturate(b+s); return s;}
 )X";
 static const char *HLSL_COMP = R"X(
-cbuffer C:register(b1){float4 k;float4 k2;float4 k3;float4 k4;}; // k opacity blend clip warp; k2 k3 this view -> the view the layer was drawn in
+cbuffer C:register(b1){float4 k;float4 k2;float4 k3;float4 k4;}; // k opacity blend clip warp (1 the layer and what clips it, 2 the layer only, 3 what clips it only); k2 k3 this view -> the view that was drawn in
 Texture2D src:register(t0);Texture2D dst:register(t1);Texture2D basE:register(t2);
 struct Q{float4 sv:SV_Position;float2 uv:TEXCOORD0;};
 Q vsq(uint i:SV_VertexID){Q o;o.uv=float2((i<<1)&2,i&2);o.sv=float4(o.uv*float2(2,-2)+float2(-1,1),0,1);return o;}
@@ -143,7 +143,7 @@ float4 grained(Texture2D T,float4 s,float edge,float2 q,float2 qx,float2 qy,floa
   else{v=dot(T.SampleLevel(wrapS,p+off,0),ch);v=((kd>3.5?1-v:v)-.5)*dot(ch,float4(1.025,1.05,1.015,1.07))+.5;}
   all+=v<C||C>.998?1:0;part+=v<C*t?1:0;}
  float k=smoothstep(9,16,fp),cut=lerp(1,saturate(s.a),ed);all=lerp(all/N,C,k)*cut;part=lerp(part/N,C*t,k)*cut;return float4(A*(all-part)+B*part,all);}
-float4 pscomp(Q i):SV_Target{int3 p=int3(i.sv.xy,0);float4 s=k.w>.5?old(src,i.sv.xy):src.Load(p);float4 d=dst.Load(p),b=0;if(k.z>.5)b=k.w>.5?old(basE,i.sv.xy):basE.Load(p);
+float4 pscomp(Q i):SV_Target{int3 p=int3(i.sv.xy,0);float4 s=k.w>.5&&k.w<2.5?old(src,i.sv.xy):src.Load(p);float4 d=dst.Load(p),b=0;if(k.z>.5)b=(k.w>.5&&k.w<1.5)||k.w>2.5?old(basE,i.sv.xy):basE.Load(p);
  float ea=fwidth(s.a),eb=fwidth(b.a);[branch]if(k2.w+k3.w>.5){float det=m0.x*m1.y-m0.y*m1.x;float2 z=i.sv.xy-float2(m0.z,m1.z),w=float2(m1.y*z.x-m0.y*z.y,-m1.x*z.x+m0.x*z.y)/det,wx=float2(m1.y,-m1.x)/det,wy=float2(-m0.y,m0.x)/det;
   if(k2.w>.5)s=grained(water,s,ea,w,wx,wy,k2.w,k4);if(k3.w>.5)b=grained(water,b,eb,w,wx,wy,k3.w,-1);}
  s*=k.x;if(k.z>.5)s*=b.a;
@@ -216,8 +216,10 @@ float3 unpack(float a){return float3(fmod(floor(a/65536),256),fmod(floor(a/256),
 #define TIGHT(D) 1
 #endif
 DP vsdab(DI v){v.s&=0xfffff;DP o;float2 q=float2(v.vid&1,v.vid>>1)*2-1;Shape S=shapes[v.s],D=shapes[v.s+1];float R=abs(v.w),rn=max(abs(v.uv.y),.02);
- float3 pk=unpack(v.a);float mr=.8/zoomf();if(R<mr){pk.x*=R/mr;R=mr;}
- [branch]if(ISPS&&D.scale<9e4)q*=TIGHT(D)+float2(1,1/rn)/(R*zoomf()); // one pixel of room, so a tip cut tight fades out instead of ending in a stair
+ // On the page no dab is thinner than .8 of a dot, and it has a rim of one: what is traced for an export has both of a pencil too, or thin lines were gone.
+ float zd=zoomf();if(ISPS&&m0.w<-.5&&zd>1&&shapes[v.s+2].c1.y>0)zd=1;
+ float3 pk=unpack(v.a);float mr=.8/zd;if(R<mr){pk.x*=R/mr;R=mr;}
+ [branch]if(ISPS&&D.scale<9e4)q*=TIGHT(D)+float2(1,1/rn)/(R*zd); // one pixel of room, so a tip cut tight fades out instead of ending in a stair
  float2 l=q*float2(R,R*rn);float2 wp=v.pos+rot(l,v.uv.x);float2 z=float2(dot(m0.xyz,float3(wp,1)),dot(m1.xyz,float3(wp,1)));
  o.sv=float4(z.x*vp.z*2-1,1-z.y*vp.w*2,0,1);o.uv=q*float2(v.w<0?-1:1,v.uv.y<0?-1:1);o.wp=wp;o.lp=l;o.k=float4(pk,R);o.s=v.s;
  if(ISPS){float k=floor(v.uv.x/6.2831853),h=(k-1)*.0490874-v.uv.x;o.lp=k<1?float2(rn+2,0):normalize(float2(cos(h)*(v.w<0?-1:1),sin(h)/rn*(v.uv.y<0?-1:1)))*rn;float g=floor(v.t)+.5;float3 c=lerp(S.c0.rgb,S.c1.rgb,frac(v.t));
@@ -286,8 +288,9 @@ float4 laid(float2 px,uint row){Shape D=shapes[row+1],ly=shapes[row+(D.seed<-5?3
 // How much of a dab lands on this spot, and how high it stands.
 float2 tone(DP i,Shape D){float R=i.k.w,pr=i.k.z,zm=zoomf();Shape ly=shapes[i.s+(D.seed<-5?3:5)];float2 u=i.uv*.5+.5,nt;DIMS(tipT,nt);float lv=max(log2(nt.x/(2*R*zm)),0);
  if(ISPS){float t;[branch]if(D.scale<9e4){
-   // m0.w is 1 where a pencil stays as it always was: for what a smudge stands on, or a finished one would pick up other paint than when it was made,
-   // and for what is traced for an export, where every speck would become an outline.
+   // m0.w is 1 where a pencil stays as it always was: for what a smudge stands on, or a finished one would pick up other paint than when it was made.
+   // It is -1 for what is traced for an export: that is painted eight times as large, and has to be as strong as the page at 100%, but without the
+   // specks of covv(), or every one of them would become an outline.
    // The hard texture modes put a step on the tip. Photoshop does that at 100%, on a tip averaged down to the size of the dab; a finer tip lets more
    // paint past the step, and a pencil would grow darker as one zooms in. So the tip stays as it is at 100%, and only the paper gets finer.
    bool hard=D.c0.y>=0&&fmod(D.c1.x,16)>6.5;float zt=hard&&shapes[i.s+2].c1.y>0&&m0.w<.5&&zm>1&&.512*(max(nt.x,nt.y)/D.scale-4)>R?1:zm;
@@ -345,7 +348,7 @@ float4 covv(CP i){int3 p=int3(i.sv.xy,0);uint id=(uint)(k2.x+.5);Shape S=shapes[
  if(ISPS){Shape X=shapes[id+4];[branch]if(X.c0.x>=0)A=papered(A,w,D,X.c0.x,zm,X.c0.y,gu);
   SK sp;sp.c=0;sp.k=0;[branch]if(X.c0.z>0||abs(fmod(X.c1.x,32)-15)<.5)sp=speck(w/gu,zm*gu);
   if(X.c0.z>0)A=saturate(A+(lerp(hash(sp.c.xy+.5),hash(sp.c.zw+.5),sp.k)-.5)*1.8*min(zm*gu,1)*A*(1-A));if(X.c0.w>0)A*=2.6-2*A; // wet edges, measured: 60% inside, 84% at the rim
-  [branch]if(B.c1.y>0&&m0.w<.5&&zm>1)A=specked(A,w,D,zm,B.c1.y); // a stroke made larger has its larger grain in D already
+  [branch]if(B.c1.y>0&&abs(m0.w)<.5&&zm>1)A=specked(A,w,D,zm,B.c1.y); // a stroke made larger has its larger grain in D already
   A*=m.r;if(abs(fmod(X.c1.x,32)-15)<.5)A=lerp(step(hash(sp.c.xy+3.7),A),step(hash(sp.c.zw+3.7),A),sp.k);A*=S.c0.a;if(A<.002)discard;return float4(saturate(c),saturate(A));}
  float edge=0;
  [branch]if(B.c0.x+B.c0.y>0){float r=max(B.c1.w*zm,1.);float2 iv=vp.zw;float lv=max(log2(r)-.5,0);float s=0;[unroll]for(int j=0;j<8;j++){float g=j*.7854+.3;s+=pa.SampleLevel(clampS,(i.sv.xy+float2(cos(g),sin(g))*r)*iv,lv).a;}

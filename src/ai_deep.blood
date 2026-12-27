@@ -38,6 +38,8 @@ fn App.nest_of(a: App, j: StrokeJob, l: u64, items: Vec<u64>, from: u64, to: u64
         for g in gs { if e > g.0 && e < g.1 { e = g.0 } }
         let v: Vec<u64> = []
         for r in m.1 {
+            // That mask lies in its group.
+            if !within && a.keeps_ground(l, r) { continue }
             let met = e == m.0 && !within || a.pool[r].sh.burn.len() > 0
             for i in from..e { if !met && !rubs_out(a.pool[items[i]].sh) && a.meets(r, items[i]) { met = true } }
             if met { v.push(r) }

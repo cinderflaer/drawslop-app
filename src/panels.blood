@@ -49,6 +49,7 @@ priv fn toolbar(mut a: App) needs { Host, std.sys.Fs } {
             if k != .Select && k != .Node && k != .Width && k != .Eraser { a.sel.clear() }
             if !again { a.only.clear() }
             a.tying = false
+            a.book.space = 0
             if k != .Select && k != .Eraser { a.within = .None }
             a.nodes.clear()
             let p = match k {
@@ -83,33 +84,35 @@ priv fn taskbar(mut a: App) {
     a.box(x, top, w + 4.0, a.h - top + 4.0, 0.0, t.bar)
     a.box(x, top, 1.0, a.h - top, 0.0, t.line)
     let cx = x + w * 0.5
-    let b = 40.0 * d
     let y = top + 30.0 * d
+    // In a low window the buttons move closer together, so that none lies under those at the bottom: zoom, and in a narrow one help.
+    let k = clampf((a.h - (if a.w > 815.0 * d { 80.0 } else { 126.0 }) * d - y - 20.0 * d) / (354.0 * d), 0.5, 1.0)
+    let b = fmin(40.0, 46.0 * k) * d
     if a.icon_btn(40, I_LAYERS, cx, y, b, a.pop == .Layers || a.pop == .Blend || a.pop == .Grain, true) { a.pop = if a.pop == .Layers || a.pop == .Blend || a.pop == .Grain { .None } else { .Layers } }
-    if a.icon_btn(41, I_STUDIO, cx, y + 46.0 * d, b, a.studio, true) { a.studio = !a.studio }
-    if a.icon_btn(42, I_GRID, cx, y + 92.0 * d, b, a.pop == .Canvas || a.pop == .Size, true) { a.pop = if a.pop == .Canvas || a.pop == .Size { .None } else { .Canvas } }
-    a.box(x + 14.0 * d, y + 120.0 * d, w - 28.0 * d, 1.0, 0.0, t.line)
-    if a.icon_btn(43, I_PLUS, cx, y + 150.0 * d, b, false, true) {
+    if a.icon_btn(41, I_STUDIO, cx, y + 46.0 * k * d, b, a.studio, true) { a.studio = !a.studio }
+    if a.icon_btn(42, I_GRID, cx, y + 92.0 * k * d, b, a.pop == .Canvas || a.pop == .Size, true) { a.pop = if a.pop == .Canvas || a.pop == .Size { .None } else { .Canvas } }
+    a.box(x + 14.0 * d, y + 120.0 * k * d, w - 28.0 * d, 1.0, 0.0, t.line)
+    if a.icon_btn(43, I_PLUS, cx, y + 150.0 * k * d, b, false, true) {
         a.mark()
         a.new_layer("Layer ${a.doc.layers.len() + 1}")
     }
     let vis = a.doc.layers[a.cur].visible
-    if a.icon_btn(44, if vis { I_EYE } else { I_EYE_OFF }, cx, y + 196.0 * d, b, false, true) {
+    if a.icon_btn(44, if vis { I_EYE } else { I_EYE_OFF }, cx, y + 196.0 * k * d, b, false, true) {
         a.mark()
         a.doc.layers[a.cur].visible = !vis
         a.touch()
     }
     let clip = a.doc.layers[a.cur].clip
-    if a.icon_btn(45, I_CLIP, cx, y + 242.0 * d, b, clip, a.cur > 0) {
+    if a.icon_btn(45, I_CLIP, cx, y + 242.0 * k * d, b, clip, a.cur > 0) {
         a.mark()
         a.doc.layers[a.cur].clip = !clip
         a.touch()
     }
-    a.box(x + 14.0 * d, y + 275.0 * d, w - 28.0 * d, 1.0, 0.0, t.line)
-    if a.icon_btn(48, I_PHOTO, cx, y + 308.0 * d, b, a.pop == .Photo, true) { toggle_pop(mut a, .Photo) }
-    if a.icon_btn(49, if a.still { I_LOCK } else { I_OPEN }, cx, y + 354.0 * d, b, a.still, true) {
+    a.box(x + 14.0 * d, y + 275.0 * k * d, w - 28.0 * d, 1.0, 0.0, t.line)
+    if a.icon_btn(48, I_PHOTO, cx, y + 308.0 * k * d, b, a.pop == .Photo, true) { toggle_pop(mut a, .Photo) }
+    if a.icon_btn(49, if a.still { I_LOCK } else { I_OPEN }, cx, y + 354.0 * k * d, b, a.still, true) {
         a.still = !a.still
-        a.say(if a.still { "Canvas locked: your hand can't move it. Tap the lock again to move it" } else { "Canvas free: fingers move, zoom and turn it again" })
+        a.say(if a.still { "Canvas locked: your hand can't move it. Tap the lock again to move it" } else { if system_of(a.data) == ON_WINDOWS { "Canvas free: you can move, zoom and turn it again" } else { "Canvas free: fingers move, zoom and turn it again" } })
     }
     let z = "${std.f32.round(a.zoom / a.dpi * 100.0).to_i64()}%"
     a.text_mid(3, cx, a.h - 22.0 * d, z, t.dim)
@@ -354,7 +357,13 @@ priv fn layers(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
         a.text(1, x + 92.0 * d + ix, ry + rh * 0.5 - 8.0 * d, a.fitted(1, plain(name), w - (if on && !wide { 178.0 } else { 146.0 }) * d - ix), ink)
         let sub = "${BLENDS[a.doc.layers[l].blend % 12]}  ${(a.doc.layers[l].opacity * 100.0).to_u64()}%"
         if a.doc.layers[l].ghost { sub = "Hidden, still clips" }
-        a.text(3, x + 92.0 * d + ix, ry + rh * 0.5 + 9.0 * d, sub, ink.fade(0.7))
+        if a.doc.layers[l].clip { if a.base_of(l) is .Some(b) {
+            sub = "Clipped to ${a.doc.layers[b].name}"
+            // As in Photoshop: a bent arrow down to the layer it is clipped to.
+            a.bent_arrow(x + 17.0 * d + (if a.book.choose { 26.0 * d } else { 0.0 }), ry + rh * 0.36, ry + rh * 0.74, 7.0 * d, t.on.mix(t.ink, 0.35))
+        } }
+        if a.has_clipped(l) { a.line(pt(x + 92.0 * d + ix, ry + rh * 0.5 + 0.5 * d), pt(x + 92.0 * d + ix + a.text_w(1, a.fitted(1, plain(name), w - (if on && !wide { 178.0 } else { 146.0 }) * d - ix)), ry + rh * 0.5 + 0.5 * d), 1.2 * d, ink) }
+        a.text(3, x + 92.0 * d + ix, ry + rh * 0.5 + 9.0 * d, a.fitted(3, plain(sub), w - (if on && !wide { 178.0 } else { 146.0 }) * d - ix), ink.fade(0.7))
         let ex = x + w - 32.0 * d
         a.icon(if a.doc.layers[l].visible && !a.doc.layers[l].ghost { I_EYE } else { I_EYE_OFF }, ex, ry + rh * 0.5, 18.0 * d, ink.fade(if a.doc.layers[l].visible { 0.9 } else { 0.5 }))
         if a.held(410 + l, ex - 18.0 * d, ry, 40.0 * d, rh, 450.0, 0.0) { a.solo(l) }
@@ -424,7 +433,7 @@ priv fn layers(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
     let hw = (w - 42.0 * d) * 0.5
     if a.btn(402, x + 18.0 * d, by + 50.0 * d, hw, 30.0 * d, "${if inner { "Layer: " } else { "" }}${BLENDS[bl % 12]}", false) { a.pop = if a.pop == .Blend { .Layers } else { .Blend } }
     let gr = a.doc.layers[c].grain
-    if a.btn(409, x + 24.0 * d + hw, by + 50.0 * d, hw, 30.0 * d, if gr == 0 { if inner { "Layer: Grain" } else { "Grain" } } else { "Grain: ${INK_NAMES[(gr - 1) % 8]}" }, gr > 0) { if wide { a.say("Grain goes on one layer at a time. Tap Done first") } else { a.pop = if a.pop == .Grain { .Layers } else { .Grain } } }
+    if a.btn(if wide { 3718 } else { 409 }, x + 24.0 * d + hw, by + 50.0 * d, hw, 30.0 * d, if wide { "Show inside" } else { if gr == 0 { if inner { "Layer: Grain" } else { "Grain" } } else { "Grain: ${INK_NAMES[(gr - 1) % 8]}" } }, gr > 0 && !wide) { if wide { a.ask_held(by + 50.0 * d) } else { a.pop = if a.pop == .Grain { .Layers } else { .Grain } } }
     // A layer others are clipped to can be hidden while its shape still counts.
     if half {
         if a.btn(3710, x + 18.0 * d, by + 88.0 * d, w - 36.0 * d, 30.0 * d, "Hide, still clip", a.doc.layers[c].ghost) { a.toggle_ghost(c) }
@@ -439,7 +448,10 @@ priv fn layers(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
         if a.btn(3714, x + 18.0 * d, by + 129.0 * d, bw, 34.0 * d, "Merge", false) { a.merge_many(false) }
         if a.btn(3715, x + 24.0 * d + bw, by + 129.0 * d, bw, 34.0 * d, "Group", false) { a.merge_many(true) }
         if a.btn(3711, x + 30.0 * d + bw * 2.0, by + 129.0 * d, bw, 34.0 * d, "One shape", false) { a.join_many() }
-    } else { if a.btn(3711, x + 18.0 * d, by + 130.0 * d, w - 36.0 * d, 30.0 * d, "Make one shape", false) { a.join_layer() } }
+    } else {
+        if a.btn(3711, x + 18.0 * d, by + 129.0 * d, hw, 34.0 * d, "Make one shape", false) { a.join_layer() }
+        if a.btn(3718, x + 24.0 * d + hw, by + 129.0 * d, hw, 34.0 * d, "Show inside", false) { a.ask_held(by + 129.0 * d) }
+    }
     by += 38.0 * d
     let c = a.cur
     let iy = by + 154.0 * d
@@ -494,6 +506,7 @@ priv fn layers(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
         a.grain_menu(a.beside(x, 210.0 * d, w), by)
     }
     a.blend_menu(x, by, w)
+    a.held_menu(x, w)
 }
 /// The list of blend modes, for the layer in use or all that are picked.
 fn App.blend_menu(mut a: App, x: f32, by: f32, w: f32) {
@@ -537,6 +550,7 @@ fn App.many_row(mut a: App, x: f32, y: f32, w: f32, by: f32) needs { Host, std.t
     if a.icon_btn(408, I_TRASH, cx + s * 5.0, y, b, false, true) { a.bin_many() }
     if a.pop == .Grain { a.pop = .Layers }
     a.blend_menu(x - 18.0 * d, by, w + 36.0 * d)
+    a.held_menu(x - 18.0 * d, w + 36.0 * d)
 }
 priv fn row_btn(mut a: App, id: u64, x: f32, y: f32, w: f32, s: str, key: str) -> bool {
     let d = a.dpi
@@ -575,7 +589,7 @@ priv fn file_menu(mut a: App) needs { Host, std.sys.Fs } {
         a.place_svg()
         hit = true
     }
-    if row_btn(mut a, 605, ix, z + k, iw, "Export or share...", "") {
+    if row_btn(mut a, 605, ix, z + k, iw, if system_of(a.data) == ON_WINDOWS { "Export..." } else { "Export or share..." }, "") {
         a.pop = .Export
         return
     }
@@ -1302,7 +1316,8 @@ priv fn overlay(mut a: App) needs { Host, std.tasks.Tasks } {
     if a.lift.rest { a.lift_shown() }
     if a.tool != .Select { return }
     // While all of one colour gets another one, nothing covers it.
-    if !(a.same.on && a.pop == .Color) && !a.grad.on && !a.bend.due && !(a.sel.len() > 40 && a.whole_layers()) { a.trace_picked(1.4 * d, c.fade(0.8)) }
+    if !(a.same.on && a.pop == .Color) && !a.grad.on && !a.bend.due && !(a.sel.len() > 40 && a.only_whole()) { a.trace_picked(1.4 * d, c.fade(0.8)) }
+    if a.drag == .None || a.drag == .Ui { a.show_kin() }
     if a.bending() { return a.bend_overlay(c) }
     if a.grad.on { return a.grad_overlay() }
     let b = a.sel_box()
@@ -1335,6 +1350,7 @@ pub fn App.build_ui(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
     a.bar_tall = a.bar_new
     a.bar_new = 0.0
     if a.pop != a.pop_was {
+        a.book.ask = .None
         // Picking layers ends with their panel.
         if a.pop != .Layers && a.pop != .Blend && a.pop != .Grain { a.book.many.clear() }
         if a.pop != .Layers && a.pop != .Blend && a.pop != .Grain { a.book.choose = false }
@@ -1370,6 +1386,7 @@ pub fn App.build_ui(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
         if a.stamp_bar() || a.grad.on {} else { if a.tool == .Width { a.width_bar() } else { if a.tool == .Select || a.tool == .Node || a.tool == .Cut { context(mut a) } } }
         if a.grad.on { a.grad_bar() } else { a.carry_bar() }
         a.only_bar()
+        a.away_note()
         a.level = 1
         if a.studio { studio(mut a) }
         a.level = 2

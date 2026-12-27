@@ -70,7 +70,7 @@ vertex QP vfour(uint vid[[vertex_id]],uint n[[instance_id]],constant VX*v[[buffe
 #define THERE(J) (g+int(J)>=0&&g+int(J)<=last)
 #define SHOWN(J) (g+int(J)>=int(run.x)&&g+int(J)<int(run.x+run.y))
 DP i=d.vsdab(DI{q[0].pos,q[0].uv,q[0].a,q[0].w,q[0].t,0,0});FP f=one(i,q[0],F,sh,air,d);
- float one_=1/d.zoomf(),lim=.8*one_;float2 p0=q[0].pos,edge=abs(i.uv)-float2(one_)/(i.k.w*float2(1,max(abs(q[0].uv.y),.02)));float4 at_[4];float2 rr[4];float2x2 turn0;float2 lo=0,hi=0; // how much of its square a dab fills is the same for all four; around that a pixel of room
+ float zd=d.zoomf();if(fMODE>6&&!fROUND&&sh[2].c1.y>0&&F.m0.w<-.5f&&zd>1)zd=1;float one_=1/zd,lim=.8*one_;float2 p0=q[0].pos,edge=abs(i.uv)-float2(one_)/(i.k.w*float2(1,max(abs(q[0].uv.y),.02)));float4 at_[4];float2 rr[4];float2x2 turn0;float2 lo=0,hi=0; // how much of its square a dab fills is the same for all four; around that a pixel of room
  for(uint j=0;j<4;j++){constant VX&b=FOURTH(j);float s=sin(b.uv.x),c=cos(b.uv.x);float2 r=max(abs(b.w),lim)*float2(1,max(abs(b.uv.y),.02));at_[j]=float4(b.pos-p0,c,s);rr[j]=float2(b.w<0?-1:1,b.uv.y<0?-1:1)/r;if(j==0)turn0=float2x2(float2(c,-s),float2(s,c));
   float2 h=edge*r+one_,g=turn0*at_[j].xy;float cc=abs(c*at_[0].z+s*at_[0].w),ss=abs(s*at_[0].z-c*at_[0].w);float2 z=float2(h.x*cc+h.y*ss,h.x*ss+h.y*cc);lo=j?min(lo,g-z):g-z;hi=j?max(hi,g+z):g+z;}
  float2 w=float2(vid&1?hi.x:lo.x,vid>>1?hi.y:lo.y),u[4];w=float2(w.x*at_[0].z-w.y*at_[0].w,w.x*at_[0].w+w.y*at_[0].z);
@@ -118,7 +118,7 @@ fragment F4 flaid4(CP i[[stage_in]],constant Frame&F[[buffer(1)]],constant Shape
 /// The app's own brushes in the tables below.
 static const int OWN=10;
 static uint32_t textHash(const std::string&s,const char*from,const char*to){size_t a=s.find(from),b=s.find(to);uint32_t h=2166136261u;if(a==std::string::npos||b==std::string::npos)return 0;for(;a<b;a++)h=(h^(uint8_t)s[a])*16777619u;return h;}
-static const uint32_t FAST_OF=4012090240u;
+static const uint32_t FAST_OF=573333810u;
 static bool fastTrue(){static const bool ok=[]{uint32_t h=textHash(HLSL_DAB,"DP vsdab(","struct CP{");if(h!=FAST_OF)fprintf(stderr,"dab.h: the shared dab shader changed (%uu), dabs take the long way\n",h);return h==FAST_OF;}();return ok;}
 static const uint32_t MIX_OF=1277262827u; // the same for vsmix() and psmix()
 static bool mixTrue(){static const bool ok=[]{uint32_t h=textHash(std::string(HLSL_DAB)+"$","DP vsmix(","$");if(h!=MIX_OF)fprintf(stderr,"dab.h: psmix() changed (%uu), mixing brushes take the long way\n",h);return h==MIX_OF;}();return ok;}

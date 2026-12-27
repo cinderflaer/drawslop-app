@@ -137,6 +137,7 @@ Section "Uninstall"
  RMDir "$INSTDIR"
  ; What it keeps to see that it was closed unexpectedly (win/crash.h). The notes themselves stay with the drawings.
  Delete "$LOCALAPPDATA\${NAME}\blackbox*"
+ Delete "$LOCALAPPDATA\${NAME}\window.txt"
  RMDir "$LOCALAPPDATA\${NAME}"
  Delete "$SMPROGRAMS\${NAME}.lnk"
  Delete "$DESKTOP\${NAME}.lnk"

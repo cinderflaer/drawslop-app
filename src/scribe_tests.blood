@@ -27,3 +27,15 @@ pub test "an autosave written elsewhere is the same file, and one that comes in 
         assert new != want && ((try std.sys.Fs.read_text(to)).ok() ?? "") == new
     }
 }
+pub test "a drawing is written whole over the old one, and one that can not be written leaves nothing" {
+    provide { std.sys.Host } {
+        let dir = "${test_room()}/keep-test"
+        let _ = try std.sys.Fs.create_dir(dir)
+        let to = "$dir/one.slop"
+        assert keep_file(to, "first") && keep_file(to, "second")
+        assert ((try std.sys.Fs.read_text(to)).ok() ?? "") == "second"
+        assert !keep_file("$dir/not there/one.slop", "third")
+        // Nothing that was written aside is left behind.
+        assert ((try std.sys.Fs.list(dir)).ok() ?? []).len() == 1
+    }
+}

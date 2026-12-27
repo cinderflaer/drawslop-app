@@ -46,6 +46,28 @@ test "what is in the middle of a zoomed and turned page stays there when the scr
         assert std.f32.abs(a.pan.dist(p) - 50.0) < 0.5
     }
 }
+test "a window that moves to a screen with another scale shows the page as before" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        // A fitted page fits there too, and back again.
+        let a = tablet(1112.0, 834.0)
+        let z = a.zoom
+        let p = a.pan
+        a.rescaled(2.0, 2224.0, 1668.0)
+        assert a.dpi == 2.0 && a.w == 2224.0 && std.f32.abs(a.zoom - z * 2.0) < 0.0001 && a.pan.dist(p.mul(2.0)) < 0.5
+        a.rescaled(1.0, 1112.0, 834.0)
+        assert std.f32.abs(a.zoom - z) < 0.0001 && a.pan.dist(p) < 0.5
+        // The same window, only the scale changed: fitted anew.
+        a.rescaled(1.5, 1112.0, 834.0)
+        assert a.w == 1112.0 && a.zoom < z
+        // Zoomed in by hand: as large beside the buttons as it was, with the same place in the middle.
+        let b = tablet(1112.0, 834.0)
+        b.zoom_at(pt(700.0, 300.0), 5.0)
+        let y = b.zoom
+        let mid = b.world(pt(564.0, 445.0))
+        b.rescaled(2.0, 2000.0, 1600.0)
+        assert std.f32.abs(b.zoom - y * 2.0) < 0.001 && b.world(pt(1016.0, 856.0)).dist(mid) < 0.5
+    }
+}
 test "a line under way when the screen turns is kept, and what the pen does before it lifts adds nothing" {
     provide { Host, std.sys.Host, std.tasks.PoolTasks } {
         let a = tablet(1112.0, 834.0)
@@ -127,5 +149,36 @@ test "what lies under a panel can't be pressed through it" {
         let l = a.lids[a.lids.len() - 1].z
         let p = pt(l.x + 20.0, l.y + l.h - 3.0)
         assert a.covered_at(1, p) && !a.covered_at(5, p) && !a.covered_at(1, pt(l.x + 20.0, l.y + l.h + 30.0))
+    }
+}
+test "in a low window no button at the side lies under another" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        // The smallest window there is, a wider one, and a full screen of 1080 dots at twice the size.
+        let sizes: [P; 4] = [pt(584.0, 561.0), pt(800.0, 561.0), pt(960.0, 461.0), pt(1112.0, 834.0)]
+        for s in sizes {
+            let a = tablet(s.x, s.y)
+            a.build_ui()
+            let locks: u64 = 0
+            let photos: u64 = 0
+            let y = a.top() + 4.0
+            while y < s.y {
+                a.still = false
+                a.nav = false
+                a.help = false
+                a.pop = .None
+                let e = Ev { x: s.x - 26.0, y: y, id: 1 }
+                let _ = a.event(Ev { kind: 1, ..e })
+                a.build_ui()
+                a.press = false
+                let _ = a.event(Ev { kind: 3, ..e })
+                a.build_ui()
+                a.rel = false
+                a.hot = 0
+                if a.still { locks += 1 }
+                if a.pop == .Photo { photos += 1 }
+                y += 4.0
+            }
+            assert locks > 5 && photos > 5
+        }
     }
 }

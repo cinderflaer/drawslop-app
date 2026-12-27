@@ -53,6 +53,10 @@ pub const UI_ROWS: u64 = SLOTS - 24 * ROWS
 pub const BLENDS: [str; 12] = ["Normal", "Multiply", "Screen", "Overlay", "Darken", "Lighten", "Color dodge", "Color burn", "Soft light", "Difference", "Hue & color", "Luminosity"]
 
 pub struct App {
+    // What the copied shapes lay on, see keeps_in.blood
+    clip_feet: Vec<Footing> = []
+    // What holds the picked paint, see held.blood
+    kin_now: HeldKin = HeldKin {}
     // Names next to buttons and the help mode, see tell.blood; the window for a new name, see naming.blood
     tell: Tell = Tell {}, help: bool = false, naming: Naming = Naming {}, twice_id: u64 = 0, twice_t: f32 = -9999.0
     // Document
@@ -78,8 +82,10 @@ pub struct App {
     sym: u64 = 0, sym_n: f32 = 6.0, grid: bool = false, snap: bool = false
     // Turning the page stops at every so many degrees (0: anywhere), and where the fingers have really turned it to
     turn_snap: u64 = 0, rot_free: f32 = 0.0
+    // What the wheel has turned since the last stop: a touchpad and a fine wheel come in small parts of a step
+    wheel_turn: f32 = 0.0
     // Two fingers only shift the canvas until they clearly zoom or turn. loose: the canvas was moved, and still has to come to rest on whole dots of the screen
-    gest_k: f32 = 1.0, gest_turn: f32 = 0.0, gest_free: bool = false, gest_over: bool = false, gest_held: P = P {}, gest_at: u32 = 0, more: bool = false, early: Option<Touch> = .None, loose: bool = false
+    gest_k: f32 = 1.0, gest_turn: f32 = 0.0, gest_free: bool = false, gest_over: bool = false, gest_held: P = P {}, gest_at: u32 = 0, more: bool = false, early: Option<Touch> = .None, palm: bool = false, loose: bool = false
     // The page stays where it is, whatever fingers and palms do
     still: bool = false
     // A large selection in the hand, see lifted.blood, places on the graphics card that are free again, and how much of the eraser's way is done
@@ -226,7 +232,7 @@ pub fn App.table_row(mut a: App, i: u64) {
     }
     let c = a.pool[i].sh.sc
     let c2 = a.pool[i].sh.sc2
-    let b = a.pool[i].sh.brush
+    let b = hairs_over(a.pool[i].sh.brush, a.pool[i].sh.mir)
     if b.mode == MODE_OIL { a.oil_shape_row(i) } else { a.brush_rows(SLOTS + i * ROWS + 1, c, c2, b, s, lie) }
     if !a.pool[i].sh.stroke { a.put_row(SLOTS + i * ROWS + ROWS - 1, lie_row(lie, Brush {}, 1.0, true)) }
     if a.pool[i].sh.atop && b.mode == MODE_DAB { a.table[SLOTS + i * ROWS + 5].r1 += 32.0 }
@@ -954,6 +960,7 @@ pub fn App.duplicate_sel(mut a: App) needs { Host, std.tasks.Tasks } {
     let seen = a.hand.shown
     let v: Vec<Shape> = []
     for i in a.sel { v.push(a.pool[i].sh.clone()) }
+    let feet = a.footings(a.sel, false)
     a.tie_copies(mut v)
     for s in mut v { s.map(Mat.shift(by.x, by.y)) }
     let at = a.homes()
@@ -964,6 +971,7 @@ pub fn App.duplicate_sel(mut a: App) needs { Host, std.tasks.Tasks } {
         a.soil(l)
     }
     if in_it { a.keep_in_group(out) } else { for k in 0..was.len() { a.regroup(home[k], [was[k].clone()], out, false) } }
+    a.land_inside(out, feet)
     a.sel = move out
     if seen { a.hand_copied(by) }
 }

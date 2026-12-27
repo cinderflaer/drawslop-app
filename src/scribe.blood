@@ -13,7 +13,7 @@ pub fn write_down(move q: Save) -> Written needs { std.sys.Fs } {
     let n = q.n
     let to = next_to(q.data)
     let t = q.text()
-    let ok = (try std.sys.Fs.write_atomic(to, t)).is_ok()
+    let ok = keep_file(to, t)
     Written { n: n, ok: ok, ms: ((std.perf.now_ns() - from) / 1000).to_f32() / 1000.0 }
 }
 /// It has been written.
@@ -43,7 +43,7 @@ fn App.hand_over(mut a: App, move q: Save) needs { std.sys.Fs } {
         a.scribe.post = .Some(move q)
         return
     }
-    let _ = try std.sys.Fs.write_atomic("${a.data}/autosave.slop", q.text())
+    let _ = keep_file("${a.data}/autosave.slop", q.text())
 }
 /// The autosave of right now, that need not be there when this returns.
 pub fn App.autosave_soon(mut a: App) needs { std.sys.Fs } {

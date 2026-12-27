@@ -64,9 +64,10 @@ fn App.weight(a: App, id: u64) -> f32 {
 fn App.look_at_hand(mut a: App) needs { Host } {
     if a.hand.most < 0 { a.hand.most = Host.hands() }
     if a.hand.ready && a.hand.sel == a.sel { return }
-    let most = a.hand.most
+    let most = a.hand.most & 255
+    let every = a.hand.most
     let owed = std.mem.replace(mut a.hand.owed, [])
-    a.hand = InHand { most: most, ready: true, sel: a.sel.clone(), owed: move owed, took: a.hand.took, redo_t: a.hand.redo_t }
+    a.hand = InHand { most: every, ready: true, sel: a.sel.clone(), owed: move owed, took: a.hand.took, redo_t: a.hand.redo_t }
     if most == 0 || a.sel.len() == 0 { return }
     let has: Vec<bool> = Vec.filled(a.pool.len(), false)
     for i in a.sel { if i < has.len() { has[i] = true } }
@@ -212,7 +213,7 @@ fn App.redo_step(mut a: App) needs { Host, std.tasks.Tasks } {
 }
 /// Its picture is seen from an angle while the hand pulls at a corner. False when that can't be shown: then the strokes themselves have to follow.
 pub fn App.hand_bent(mut a: App, from: View, to: View) -> bool {
-    if !a.hand.shown || (a.hand.state != 0 && a.hand.state != 3 && a.hand.state != 6) { return false }
+    if !a.hand.shown || a.plain_hand() || (a.hand.state != 0 && a.hand.state != 3 && a.hand.state != 6) { return false }
     for q in a.hand.layers { if q.1 >= 3 { return false } }
     let m = to.square(from) ?? return false
     a.hand.state = 6
@@ -225,8 +226,14 @@ pub fn App.hand_unbent(mut a: App) {
     a.hand_same()
     a.hand.state = 7
 }
-/// A smudge that gets other settings is only right in the layer itself: nothing of it stays in the hand.
+/// Whether this host can only move, turn and resize what is in the hand.
+fn App.plain_hand(a: App) -> bool { a.hand.most >= 256 }
+/// A smudge that gets other settings is only right in the layer itself: nothing of it stays in the hand. The same for all, on a host that only moves.
 fn App.lets_go(mut a: App) -> bool {
+    if a.plain_hand() {
+        a.hand.state = 0
+        return true
+    }
     for q in a.hand.layers { if q.1 == 4 {
         a.hand.state = 0
         return true
@@ -271,7 +278,7 @@ fn App.hand_parts(mut a: App, mut ls: Vec<GLayer>, mut ds: Vec<GDraw>) needs { H
     for q in a.hand.layers {
         if q.0 >= a.doc.layers.len() { continue }
         // Nothing of a smudge is painted before it is pulled at: it changes with every other setting it gets.
-        if q.1 == 4 && a.hand.state == 0 { continue }
+        if (q.1 == 4 || a.plain_hand()) && a.hand.state == 0 { continue }
         let tex = (a.doc.layers[q.0].tex % 64).to_u32()
         let new: u32 = if fresh || a.dirty[a.doc.layers[q.0].tex % 64] { 1 } else { 0 }
         let mine: Vec<u64> = []

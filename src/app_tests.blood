@@ -267,6 +267,33 @@ test "a palm that lands before the pen moves nothing and undoes nothing" {
         assert a.doc.layers[0].items.len() == 2 && a.touches.len() == 0
     }
 }
+test "a palm taken back before the pen is down leaves the page where it was" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = sheet()
+        a.build_ui()
+        a.pen_seen = true
+        a.finger = false
+        a.now = 5000.0
+        let at = a.screen(pt(400.0, 400.0))
+        // Told so by the host the page goes back; without a word, or long after, it stays.
+        for k in 0..3u64 {
+            a.now += 3000.0
+            let pan = a.pan
+            let palm = Ev { dev: 2, id: 20 + k.to_u32(), x: at.x + 200.0, y: at.y + 200.0 }
+            let _ = a.event(Ev { kind: 1, ..palm })
+            let _ = a.event(Ev { kind: 2, x: at.x + 215.0, ..palm })
+            assert a.pan.dist(pan) > 10.0
+            let _ = a.event(Ev { kind: 11, flags: if k == 1 { 0 } else { 128 }, ..palm })
+            assert a.drag == .None && a.touches.is_empty()
+            a.now += if k == 2 { 900.0 } else { 60.0 }
+            let pen = Ev { dev: 1, id: 7, x: at.x, y: at.y, p: 0.5 }
+            let _ = a.event(Ev { kind: 10, ..pen })
+            let _ = a.event(Ev { kind: 1, ..pen })
+            assert a.drag == .Ink && !a.palm && (a.pan.dist(pan) < 0.001) == (k == 0)
+            let _ = a.event(Ev { kind: 3, ..pen })
+        }
+    }
+}
 test "a line the system cuts off is kept, a touch it takes back is not" {
     provide { Host, std.sys.Host, std.tasks.PoolTasks } {
         let a = sheet()

@@ -28,6 +28,14 @@ const OUT_SAYS: [str; 12] = [
     "Layers with their names, to go on with", "in Illustrator."
     "The drawing itself, to go on with on another iPad", "or Windows PC. Brushes and photos travel along."
 ]
+/// The two lines under the kinds of file, in the words of the system.
+pub fn out_says(kind: u64, sys: u64) -> (str, str) {
+    if kind == OUT_SLOP && sys == ON_WINDOWS { return ("The drawing itself, to go on with on another PC".clone(), "or a tablet. Brushes and photos travel along.".clone()) }
+    if kind == OUT_SLOP && sys == ON_ANDROID { return ("The drawing itself, to go on with on a tablet".clone(), "or Windows PC. Brushes and photos travel along.".clone()) }
+    (OUT_SAYS[kind * 2].clone(), OUT_SAYS[kind * 2 + 1].clone())
+}
+/// The button that keeps an export. Only the iPad has a place called Files; Android asks for a name.
+pub fn keep_word(share: bool, sys: u64) -> str { if share && sys != ON_ANDROID { "Save in Files" } else { "Save as..." } }
 const PAGES: [str; 5] = ["As drawn", "A5", "A4", "A3", "Letter"]
 const PAGE_W: [f32; 5] = [0.0, 419.53, 595.28, 841.89, 612.0]
 const PAGE_H: [f32; 5] = [0.0, 595.28, 841.89, 1190.55, 792.0]
@@ -611,8 +619,9 @@ pub fn App.export_sheet(mut a: App) needs { Host } {
     k = a.chips(4903, ix, q + 50.0 * d, iw, low, if a.out.kind > 2 { a.out.kind - 3 } else { 9 })
     if k < 3 && s.kind == a.out.kind { s.kind = k + 3 }
     q += 100.0 * d
-    a.text(3, ix, q + 12.0 * d, OUT_SAYS[a.out.kind * 2], t.dim)
-    a.text(3, ix, q + 28.0 * d, OUT_SAYS[a.out.kind * 2 + 1], t.dim)
+    let says = out_says(a.out.kind, system_of(a.data))
+    a.text(3, ix, q + 12.0 * d, says.0, t.dim)
+    a.text(3, ix, q + 28.0 * d, says.1, t.dim)
     q += 44.0 * d
     if pic {
         let z = a.export_area(s)
@@ -712,7 +721,7 @@ pub fn App.export_sheet(mut a: App) needs { Host } {
     let b = y + tall * d - 60.0 * d
     let half = (iw - 8.0 * d) * 0.5
     if share && a.btn(4940, ix, b, half, 44.0 * d, "Share...", false) { a.out_go = 2 }
-    if a.btn(4941, if share { ix + half + 8.0 * d } else { ix }, b, if share { half } else { iw }, 44.0 * d, if share { "Save in Files" } else { "Save as..." }, true) { a.out_go = 1 }
+    if a.btn(4941, if share { ix + half + 8.0 * d } else { ix }, b, if share { half } else { iw }, 44.0 * d, keep_word(share, system_of(a.data)), true) { a.out_go = 1 }
     a.out = s
     if a.out_go > 0 { a.pop = .None }
 }
