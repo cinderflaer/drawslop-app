@@ -86,7 +86,7 @@ test "a colour laid over the picture is only for strokes that have one and the s
         assert !a.one_ink(i)
     }
 }
-test "erasers by themselves can be in the hand, smudges by themselves can't" {
+test "erasers by themselves can be in the hand, smudges too, the two together can't" {
     provide { Host, std.sys.Host } {
         let a = crowd()
         a.hand.most = 3
@@ -104,9 +104,28 @@ test "erasers by themselves can be in the hand, smudges by themselves can't" {
         assert a.hand.ok && a.hand.layers[0].1 == 0
         rub.brush.dab.tool = 1
         a.pool[ids[2]].sh = rub.clone()
-        a.sel = [ids[2]]
+        a.sel = [ids[2], ids[3]]
         a.look_at_hand()
         assert !a.hand.ok
+        a.sel = [ids[2]]
+        a.tool = .Select
+        a.look_at_hand()
+        assert a.hand.ok && a.hand.layers[0].1 == 4
+        for g in mut a.pool[ids[2]].segs { g.kind = K_MIX }
+        // Nothing goes to the graphics card before it is pulled at.
+        let ls: Vec<GLayer> = []
+        let ds: Vec<GDraw> = []
+        a.hand_parts(mut ls, mut ds)
+        assert ls.len() == 0 && !a.hand.shown
+        // Then it only says where its brush went: smudging it again would take what lies there now.
+        a.hand.state = 1
+        a.hand_parts(mut ls, mut ds)
+        assert ls.len() == 2 && ls[0].how == 4 && ls[0].count > 0 && a.hand.shown
+        for k in ls[0].first.to_u64()..(ls[0].first + ls[0].count).to_u64() { assert ds[k].kind != K_MIX }
+        // With other settings only the layer itself is right.
+        a.hand.state = 3
+        a.hand_redo()
+        assert a.hand.state == 0
     }
 }
 test "a picture seen from an angle goes where the strokes themselves go" {

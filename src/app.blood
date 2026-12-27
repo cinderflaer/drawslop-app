@@ -53,6 +53,8 @@ pub const UI_ROWS: u64 = SLOTS - 24 * ROWS
 pub const BLENDS: [str; 12] = ["Normal", "Multiply", "Screen", "Overlay", "Darken", "Lighten", "Color dodge", "Color burn", "Soft light", "Difference", "Hue & color", "Luminosity"]
 
 pub struct App {
+    // What holds the picked paint, see held.blood
+    kin_now: HeldKin = HeldKin {}
     // Names next to buttons and the help mode, see tell.blood; the window for a new name, see naming.blood
     tell: Tell = Tell {}, help: bool = false, naming: Naming = Naming {}, twice_id: u64 = 0, twice_t: f32 = -9999.0
     // Document

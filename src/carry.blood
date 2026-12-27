@@ -58,6 +58,7 @@ pub fn App.paste_sel(mut a: App) needs { Host, std.tasks.Tasks } {
 pub fn App.sel_to(mut a: App, l: u64) needs { Host } {
     if l >= a.doc.layers.len() || a.sel.len() == 0 { return }
     if a.doc.layers[l].locked { return a.say("${a.doc.layers[l].name} is locked") }
+    let (sel, cur) = (a.sel.clone(), a.cur)
     a.mark()
     let was = a.doc.layers.clone()
     let ids = a.sel_in_order()
@@ -69,7 +70,8 @@ pub fn App.sel_to(mut a: App, l: u64) needs { Host } {
     a.soil(l)
     a.cur = l
     a.sel = move ids
-    a.keep_inside_of(was, [])
+    a.keep_inside_of(was, [], [Group { items: a.sel.clone() }])
+    if a.wider_no(sel, cur) { return }
     a.say("Moved to ${a.doc.layers[l].name}")
 }
 pub fn App.sel_to_new(mut a: App) needs { Host } {

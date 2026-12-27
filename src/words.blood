@@ -110,6 +110,13 @@ fn layer_words(id: u64, label: str) -> (str, str) {
         3713 => return said("Opacity", "Fades everything you picked. Layers that differ keep their differences.")
         3714 => return said("", "Makes one layer of the layers you picked, in the place of the lowest. Groups and lines you picked inside layers become one group.")
         3715 => return said("", "Puts the layers you picked together in one layer. Each stays a group in it, with its own name, eye and lock.")
+        3716 => return said("", "Mirrors what you picked from left to right, around its own middle. With nothing picked it mirrors the whole layer.")
+        3717 => return said("", "Mirrors what you picked from top to bottom, around its own middle. With nothing picked it mirrors the whole layer.")
+        3720 => return said("", "What you picked lies outside what you see. This brings it into view.")
+        3721 => return said("", "Lets it show everywhere again.")
+        3722 => return said("", "Shows it only on the paint that lies below it, in its layer or group.")
+        3723 => return said("", "Shows it only inside one shape. Tap that shape next, in the drawing or in the list.")
+        3724 => return said("", "It stays in the space it was painted in. To let go of that, choose Free.")
         3710 => return said("", "Hides the paint of this layer, while the layers clipped to it keep its shape.")
         7200 => return said("Rename layer", "Gives this layer another name. A double tap on the layer does the same.")
         _ => {}
@@ -495,6 +502,8 @@ fn more_words(id: u64, label: str) -> (str, str) {
             1 => said("Open or close", "Shows what is in here, the topmost first. Lines one after another with the same brush and colour are one row.")
             2 => said("Show or hide group", "Hides this group. Hidden groups are not in an export.")
             3 => said("Lock group", "Keeps this group as it is: it can't be selected or erased. Tap again to unlock it.")
+            5 => said("Pick", "Tap the round mark to pick this along with others, and again to leave it out.")
+            6 => said("How it is held", "An arrow: this shows only on what lies below, or only inside one shape. A dashed outline: it stays in the space it was painted in. Tap it to change that.")
             _ => said("Move", "Drag this up or down to put it over or under other things, in a group, or on another layer.")
         }
     }

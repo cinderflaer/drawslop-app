@@ -221,7 +221,7 @@ static void dabStroke(ID3D11Buffer*vb,UINT start,UINT n,UINT row,ID3D11Buffer*vb
  ID3D11ShaderResourceView*nul[8]={};C->OMSetRenderTargets(1,&out,0);C->PSSetShaderResources(0,8,nul);if(row>>31)C->GenerateMips(pt.v[0]);row&=RM;const DsShape*sr=&shp[row];bool psb=sr[1].c1[3]<-.5f;float k[8]={(float)q.left,(float)q.top,(float)q.right,(float)q.bottom,(float)row,n2?1.f:0.f};comC(k,8);
  ID3D11ShaderResourceView*sv[8]={sbv,own?udV:0,pt.v[0],pt.v[1],n2?pt.v[2]:0,0,grAt(psb?(sr[2].c1[1]>0?sr[1].c0[1]:sr[4].c0[0]>=0?sr[1].seed:-1):sr[2].c0[2]>0?0:sr[1].seed),n2?pt.v[3]:0};C->PSSetShaderResources(0,8,sv);C->OMSetBlendState(own?bNone:bOver,0,~0u);C->RSSetScissorRects(1,&clip);C->IASetInputLayout(0);C->VSSetShader(vscv,0,0);C->PSSetShader((own?pscb:pscv)[psb],0,0);C->Draw(4,0);
  C->PSSetShaderResources(0,8,nul);C->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);C->RSSetScissorRects(1,&all);}
-static float drawCost(const DsDraw&x,const float*m){if(x.kind==8)return 0;if(x.kind==9)return tw*(float)th*4;if(x.kind<4)return x.count*20.f;float z=fabsf(m[0]*m[4]-m[1]*m[3]);D3D11_RECT r;if(!screenBox(m,x.x0,x.y0,x.x1,x.y1,r))return 0;float all=std::max(1.f,(x.x1-x.x0)*(x.y1-x.y0)*z),in=(float)(r.right-r.left)*(r.bottom-r.top);return x.cost*256.f*z*std::min(1.f,in/all)+x.count*40.f+in*2+60000+(x.kind==7?in+x.count*4000.f:0);}
+static float drawCost(const DsDraw&x,const float*m){if(x.kind==8)return 0;if(x.kind==10)return tw*(float)th*3;if(x.kind==9)return tw*(float)th*4;if(x.kind<4)return x.count*20.f;float z=fabsf(m[0]*m[4]-m[1]*m[3]);D3D11_RECT r;if(!screenBox(m,x.x0,x.y0,x.x1,x.y1,r))return 0;float all=std::max(1.f,(x.x1-x.x0)*(x.y1-x.y0)*z),in=(float)(r.right-r.left)*(r.bottom-r.top);return x.cost*256.f*z*std::min(1.f,in/all)+x.count*40.f+in*2+60000+(x.kind==7?in+x.count*4000.f:0);}
 void warp(const float*was,const float*now,float*o);
 // ---- mixing and smudging, as in host_ios.mm: what the brush carries is worked out once per stroke on a grid fixed to the drawing.
 static ID3D11VertexShader*vsm;static ID3D11PixelShader*psm[2];static ID3D11ComputeShader*csB,*csM[2];static ID3D11BlendState*bMix;static ID3D11Buffer*cbS,*cbB;
@@ -240,7 +240,7 @@ static uint64_t hash(const void*p,size_t n,uint64_t h=1469598103934665603ull){co
 static uint64_t gens(uint32_t row){const DsShape*q=&shp[row&RM];auto g=[](std::vector<uint32_t>&v,float i){return i>=0&&i<v.size()?v[(size_t)i]:0u;};uint32_t k[6]={g(tipG,q[1].c0[0]),g(grG,q[1].c0[1]),g(tipG,q[3].c0[0]),g(grG,q[3].c0[1]),g(grG,q[1].seed),0};return hash(k,24);}
 static std::vector<uint32_t>poolG; // how often each picture of wet paint has changed: a stroke in it looks new each time
 static uint32_t poolGen(const DsShape&s){size_t i=(size_t)(s.follow+.5f);return s.mat<15.5f||s.mat>17.5f||i>=poolG.size()?0:poolG[i];}
-static uint64_t idOf(const DsDraw&x){uint32_t k[4]={x.kind,x.ver,x.count,x.ver?0:x.start};bool dab=x.kind==4||x.kind==5||x.kind==7;uint64_t h=hash(k,16);h=hash(&shp[x.row&RM],sizeof(DsShape)*6,h);return dab?h*31+gens(x.row):h+poolGen(shp[x.row&RM]);}
+static uint64_t idOf(const DsDraw&x){uint32_t k[4]={x.kind,x.ver,x.count,x.ver?0:x.start};bool dab=x.kind==4||x.kind==5||x.kind==7;uint64_t h=hash(k,16);if(x.kind==10)return h; /* a group has no look of its own: row 0 is the brush in hand */ h=hash(&shp[x.row&RM],sizeof(DsShape)*6,h);return dab?h*31+gens(x.row):h+poolGen(shp[x.row&RM]);}
 static uint64_t idAt(const DsDraw*d,size_t q){if(idStamp!=stamp||idFor!=d){idStamp=stamp;idFor=d;idv.clear();}if(idv.size()<=q)idv.resize(q+1,0);if(!idv[q])idv[q]=idOf(d[q])|1;return idv[q];}
 static bool touches(const DsDraw&a,const DsDraw&b,float pad){return a.x0-pad<b.x1&&a.x1+pad>b.x0&&a.y0-pad<b.y1&&a.y1+pad>b.y0;}
 static uint64_t keyOf(const DsDraw*d,size_t q){uint64_t h=idAt(d,q);for(size_t j=layerAt;j<q;j++)if(d[j].count&&touches(d[j],d[q],4)){uint64_t k=idAt(d,j);h=(h^k)*1099511628211ull;}return h;}
@@ -257,6 +257,7 @@ static void simulate(Sim&s,Carry&c,const std::vector<Step>&v,uint32_t row,float 
  ID3D11UnorderedAccessView*nu[6]={};C->CSSetUnorderedAccessViews(0,6,nu,0);C->CSSetShaderResources(0,7,nul);}
 /// What a frame may still do for what lies under a stroke, or nothing where it can not wait; and whether it has to be asked for again.
 static float*baseLeft;static bool baseWait;static bool carryAhead(const DsDraw*d,size_t q,float&left);static Carried carryOf(const DsDraw*d,size_t q);static size_t portion(const DsDraw*d,size_t q,size_t end,const float*m,float&left);
+static size_t pastGround(const DsDraw*d,size_t q,size_t end);
 /// The layer as it was before draw `q`, on a grid of `sg` cells per unit that holds at least the box `o`.
 static std::shared_ptr<Base>baseOf(const DsDraw*d,size_t q,float sg,const int*o,size_t end){std::shared_ptr<Base>b;size_t have=0;
  for(auto&x:bases){if(x->sg!=sg||o[0]<x->x||o[1]<x->y||o[2]>x->x+x->w||o[3]>x->y+x->h)continue;size_t n=x->ids.size();if(n>q-layerAt||(b&&n<have))continue;bool ok=true;for(size_t i=0;i<n&&ok;i++)ok=x->ids[i]==idAt(d,layerAt+i);if(ok){b=x;have=n;}}
@@ -271,7 +272,7 @@ static std::shared_ptr<Base>baseOf(const DsDraw*d,size_t q,float sg,const int*o,
   // Only the picture is worth keeping.
   if(to>=q)lean();swapset(b->set);ms=oms;b->busy=false;for(size_t i=from;i<to;i++)b->ids.push_back(idAt(d,i));};
  // What a smudge among them carries is worked out before this picture is taken in hand: it may stand on just this one.
- if(!baseLeft){while(b->ids.size()<q-layerAt){size_t i=layerAt+b->ids.size(),e=i;while(e<q&&d[e].kind==8)e++;if(e<q&&d[e].kind==7&&d[e].count){carryOf(d,e);b->used=++stampB;}if(e<q)e++;while(e<q){size_t y=e;while(y<q&&d[y].kind==8)y++;if(y<q&&d[y].kind==7)break;e=std::max(e+1,y);}if(layerAt+b->ids.size()<e)paint(e,0);}
+ if(!baseLeft){while(b->ids.size()<q-layerAt){size_t i=layerAt+b->ids.size(),e=i;while(e<q&&d[e].kind==8)e++;if(e<q&&d[e].kind==7&&d[e].count){carryOf(d,e);b->used=++stampB;}if(e<q)e=pastGround(d,e,q);while(e<q){size_t y=e;while(y<q&&d[y].kind==8)y++;if(y<q&&d[y].kind==7)break;e=y>e?y:pastGround(d,e,q);}if(layerAt+b->ids.size()<e)paint(e,0);}
   if(!b->set.lyT[0])paint(q,0);return b;}
  while(b->ids.size()<q-layerAt){size_t z=layerAt+b->ids.size();while(z<q&&d[z].kind==8)z++;if(*baseLeft<=0||(z<q&&d[z].kind==7&&!carryAhead(d,z,*baseLeft))){baseWait=true;return nullptr;}b->used=++stampB;if(b->ids.size()<q-layerAt)paint(q,baseLeft);}
  if(!b->set.lyT[0])paint(q,0);return b;}
@@ -299,10 +300,14 @@ static void liveMixes(const DsFrame*f,const DsDraw*d,size_t k,size_t b,const flo
  if(reset){std::vector<size_t>g;for(auto&a:lm)g.push_back(a->guard);bool kg=lm.size()==n&&key==lmKey;if(!sized_){lmA.drop();lmW=tw;lmH=th;}if(!fineTex(lmA))return;lm.clear();for(size_t i=0;i<n;i++){lm.emplace_back(new LiveMix);if(kg)lm[i]->guard=g[i];}lmKey=key;
   if(!memcmp(was,f->m,24))over(ly,lmA.r,all);else{float w[12]={};warp(was,f->m,w+4);comC(w,12);ID3D11ShaderResourceView*nul[8]={};C->PSSetShaderResources(0,8,nul);C->OMSetRenderTargets(1,&lmA.r,0);C->PSSetShaderResources(0,1,&ly);C->OMSetDepthStencilState(dOff,0);quad(pswp,lmA.r);C->PSSetShaderResources(0,1,nul);}std::fill(keep.begin(),keep.end(),0);}
  j=0;for(size_t q=k;q<b;q++)if(d[q].kind==7){LiveMix&a=*lm[j];const DsVtx*v=liveV.data()+d[q].start;size_t cnt=d[q].count;uint32_t row=d[q].row&RM;const DsShape&X=shp[row+4];a.row=row;a.look=hash(&shp[row],sizeof(DsShape)*6,gens(row));size_t i=keep[j];j++;
-  a.was.resize(i);a.was.insert(a.was.end(),v+i,v+cnt);size_t to=i>a.guard?i-a.guard:0;while(to>a.m&&to<cnt&&(int)v[to].t==(int)v[to-1].t)to--;if(to<=a.m)continue;
+  a.was.resize(i);a.was.insert(a.was.end(),v+i,v+cnt);size_t to=i>a.guard?i-a.guard:0;while(to>a.m&&to<cnt&&(int)v[to].t==(int)v[to-1].t)to--;
+  // Of a brush with thousands of dabs nothing may have settled yet. Then the first one counts as settled: the rest is shown with what that carries, and not at all without it.
+  if(!to&&!a.m&&cnt)for(to=1;to<cnt&&(int)v[to].t==(int)v[0].t;)to++;if(to<=a.m)continue;
   bool fresh=a.m==0;std::vector<Step>st;steps(v,to,a.m,st,parts(row));int o[4],N=(int)X.c1[2];DsDraw e={};e.x0=e.y0=1e9f;e.x1=e.y1=-1e9f;for(size_t z=0;z<to;z++){e.x0=std::min(e.x0,v[z].x);e.y0=std::min(e.y0,v[z].y);e.x1=std::max(e.x1,v[z].x);e.y1=std::max(e.y1,v[z].y);}
-  if(!a.base){a.c.f=1;a.sg=X.c1[3];}N=(int)(N*a.c.f);cellBox(e,a.sg,N*2,o);
-  if(!(a.base&&o[0]>=a.sim.x&&o[1]>=a.sim.y&&o[2]<=a.sim.x+a.sim.w&&o[3]<=a.sim.y+a.sim.h)){ // more canvas, then the stroke so far once more
+  if(!a.base){a.c.f=1;a.sg=X.c1[3];}N=(int)(N*a.c.f);
+  // What it carries at every step has to fit in one picture, as for a finished stroke: coarser when there are too many steps, or the end of the line is missing.
+  bool coarser=false;while(N>16&&((int)v[to-1].t/(4096/N)+1)*N>8192){N/=2;a.sg/=2;a.c.f/=2;coarser=true;}cellBox(e,a.sg,N*2,o);
+  if(coarser||!(a.base&&o[0]>=a.sim.x&&o[1]>=a.sim.y&&o[2]<=a.sim.x+a.sim.w&&o[3]<=a.sim.y+a.sim.h)){ // more canvas, then the stroke so far once more
    int pw=std::max(256,(o[2]-o[0])/2),ph=std::max(256,(o[3]-o[1])/2);int u[4]={o[0]-pw,o[1]-ph,o[2]+pw,o[3]+ph};while((size_t)(u[2]-u[0])*(u[3]-u[1])>CELLS*2&&N>16){N/=2;a.sg/=2;a.c.f/=2;for(int&z:u)z=(int)floorf(z*.5f);u[2]++;u[3]++;}
    a.base=underPen(d,k,a.sg,u,was,ly);again(f);if(!a.base||!a.sim.prep(u[0],u[1],std::min(8192,u[2]-u[0]),std::min(8192,u[3]-u[1])))continue;fresh=true;st.clear();steps(v,to,0,st,parts(row));a.c.last=-1;}
   a.c.N=N;a.c.cols=4096/N;int need=std::min(8192,(st.back().state/a.c.cols+1)*N);if(!a.c.t||a.c.h<need||a.c.w!=a.c.cols*N){Carry t;if(!t.make(a.c.cols*N,std::min(8192,need*2)))continue;if(a.c.t&&!fresh)C->CopySubresourceRegion(t.t,0,0,0,0,a.c.t,0,0);std::swap(t.t,a.c.t);std::swap(t.v,a.c.v);std::swap(t.u,a.c.u);std::swap(t.w,a.c.w);std::swap(t.h,a.c.h);}
@@ -322,7 +327,8 @@ static void outside(const Bef&o,const DsDraw&x,const D3D11_RECT&r){if(!dOut){D3D
  C->PSSetShaderResources(0,1,&o.v);C->OMSetBlendState(bNone,0,~0u);C->OMSetDepthStencilState(dOut,0);C->VSSetShader(vsq,0,0);C->PSSetShader(psld,0,0);C->Draw(3,0);C->PSSetShaderResources(0,1,nul);D3D11_RECT all={0,0,(LONG)tw,(LONG)th};C->RSSetScissorRects(1,&all);C->OMSetDepthStencilState(dOff,0);}
 static size_t maskAt(const DsDraw*d,size_t q){while(q>0&&d[q].kind!=8)q--;return q;}
 static void plain(const DsFrame*f,const DsDraw*d,size_t a,size_t b);
-static void run(const DsFrame*f,const DsDraw*d,size_t a,size_t b){size_t q=a;while(q<b){size_t e=q;if(d[q].kind==8){q++;continue;}bool in=d[q].more&2;while(e<b&&(in?d[e].kind!=8&&(d[e].more&2):!(d[e].more&2)))e++;if(!in){plain(f,d,q,e);q=e;continue;}
+#include "win/ground.h"
+static void run(const DsFrame*f,const DsDraw*d,size_t a,size_t b){size_t q=a;while(q<b){size_t e=q;if(d[q].kind==8){q++;continue;}if(d[q].kind==GROUND){size_t z=pastGround(d,q,b);ground(f,d,q,z);q=z;continue;}bool in=d[q].more&2;while(e<b&&d[e].kind!=GROUND&&(in?d[e].kind!=8&&(d[e].more&2):!(d[e].more&2)))e++;if(!in){plain(f,d,q,e);q=e;continue;}
   D3D11_RECT r={(LONG)tw,(LONG)th,0,0},v;for(size_t i=q;i<e;i++)if(d[i].count&&screenBox(f->m,d[i].x0,d[i].y0,d[i].x1,d[i].y1,v)){r.left=std::min(r.left,v.left);r.top=std::min(r.top,v.top);r.right=std::max(r.right,v.right);r.bottom=std::max(r.bottom,v.bottom);}
   if(r.right>r.left&&r.bottom>r.top){Bef*o=before();plain(f,d,q,e);if(o)outside(*o,d[maskAt(d,q)],r);}q=e;}}
 static void plain(const DsFrame*f,const DsDraw*d,size_t a,size_t b){D3D11_RECT all={0,0,(LONG)tw,(LONG)th};ID3D11ShaderResourceView*sv[2]={sbv,grainV};bool fresh=true;UINT ref=0,src=99,wrow=~0u,inl=0,zap=0;int pk=-1;

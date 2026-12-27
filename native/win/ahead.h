@@ -39,7 +39,7 @@ static void layingGone(){laying.f.drop();laying.key=0;laying.w=laying.h=0;}
 static bool lines(const DsDraw&x){return x.kind<4||x.kind==6;}
 /// Where a portion ends that begins at `q`: as many strokes as fit in `left`, one at least; lines next to each other stay together while they fit in twice that, as
 /// they are painted with four samples a dot and laid down as one; so do strokes with one mask. What smudges comes first in a portion of its own.
-static size_t portion(const DsDraw*d,size_t q,size_t end,const float*m,float&left){size_t e=q;const float most=left*2;float sum=0;while(e<end){size_t x=e;bool line=lines(d[e]);while(x<end&&d[x].kind==8)x++;if(x<end&&x>e&&(d[x].more&2)){while(x<end&&d[x].kind!=8&&(d[x].more&2))x++;}else if(x<end&&(x>e||!line)){x++;if(x<end&&d[x].kind==5)x++;}
+static size_t portion(const DsDraw*d,size_t q,size_t end,const float*m,float&left){size_t e=q;const float most=left*2;float sum=0;while(e<end){size_t x=e;bool line=lines(d[e]);while(x<end&&d[x].kind==8)x++;if(x<end&&x>e&&(d[x].more&2)){while(x<end&&d[x].kind!=8&&d[x].kind!=10&&(d[x].more&2))x++;}else if(x<end&&d[x].kind==10)x=pastGround(d,x,end); /* a group on its own ground is laid down in one go */else if(x<end&&(x>e||!line)){x++;if(x<end&&d[x].kind==5)x++;}
    else while(x<end&&lines(d[x])&&sum<most){sum+=drawCost(d[x],m);x++;}
   if(e>q){size_t y=e;while(y<end&&d[y].kind==8)y++;if(y<end&&d[y].kind==7)break;}
   for(size_t i=e;i<x;i++)left-=drawCost(d[i],m);e=x;if(left<=0)break;}

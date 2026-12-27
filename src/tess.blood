@@ -30,6 +30,8 @@ pub struct Shape {
     burn: Vec<f32> = []
     // Its own place in the grain, see scale.blood; empty in older files
     lie: Vec<f32> = []
+    // Its strokes were flipped, see mirror.blood
+    mir: u64 = 0
 }
 /// A run of vertices drawn one way. `sub` picks the fill (0) or stroke (1) look.
 @derive(Copy)
@@ -469,6 +471,9 @@ pub fn rings(s: Shape, tol: f32) -> Vec<Vec<P>> {
     }
     out
 }
+fn strokes_mesh(mut m: Mesh, s: Shape, id: u32, art: Vec<Art>) {
+    for q in s.paths { stroke_mesh(mut m, samples(q, (if s.brush.mode == 0 { 0.012 } else { 0.03 }) * clampf(s.brush.unit(), 0.1, 1.0), 8), drawn_brush(s.brush.dyed(s.sc), q), q.closed, id + 1, (s.seed * 1000.0).to_u64(), art) }
+}
 /// `id` is the shape's slot in the GPU table: the fill sits at `id`, the stroke at `id + 1`.
 pub fn shape_mesh(s: Shape, id: u32, art: Vec<Art>) -> Mesh {
     let m = Mesh {}
@@ -510,7 +515,11 @@ pub fn shape_mesh(s: Shape, id: u32, art: Vec<Art>) -> Mesh {
         }
     }
     if s.stroke {
-        for q in s.paths { stroke_mesh(mut m, samples(q, (if s.brush.mode == 0 { 0.012 } else { 0.03 }) * clampf(s.brush.unit(), 0.1, 1.0), 8), drawn_brush(s.brush.dyed(s.sc), q), q.closed, id + 1, (s.seed * 1000.0).to_u64(), art) }
+        if s.mir > 0 && has_sides(s) {
+            let first = m.v.len()
+            strokes_mesh(mut m, unmirrored(s), id, art)
+            mirror_mesh(mut m, first, s.brush, s.mir)
+        } else { strokes_mesh(mut m, s, id, art) }
         if s.atop { mark_atop(mut m.segs, 0) }
     }
     if s.wipe { for i in 0..m.segs.len() { if m.segs[i].kind < 4 { m.segs[i].row = m.segs[i].row | 0x40000000 } } }
