@@ -52,10 +52,11 @@ static uint32_t mods(){return(GetKeyState(VK_CONTROL)<0?8:0)|(GetKeyState(VK_SHI
 static void push(uint32_t k,uint32_t dev,uint32_t id,uint32_t fl,float x,float y,float p){DsEv e={};e.kind=k;e.dev=dev;e.id=id;e.flags=fl|mods();e.x=x;e.y=y;e.p=p;e.t=nowms();Q.push_back(e);}
 // A test copy can play pen input from a file without a window, as the Mac test host does: DS_SCRIPT names it, DS_DATA the data folder. See scripted() below.
 static FILE*script;static ID3D11Texture2D*shotT;static double gpuNow;static bool testCopy(){static int t=-1;if(t<0){wchar_t me[MAX_PATH]=L"";GetModuleFileNameW(0,me,MAX_PATH);t=wcsstr(me,L"-test")?1:0;}return t==1;}
-static uint32_t downFlags;static bool dark_=false,backTest=false; // the screen is off: Windows then holds back every picture for 0.23 s, and a test behind the scenes would only measure that
+static uint32_t downFlags;static bool opening=false,dark_=false,backTest=false; // the screen is off: Windows then holds back every picture for 0.23 s, and a test behind the scenes would only measure that
 /// A plain mouse message counts from when it happened, not from when it is read: several read at once had one time, and all but the first of them were passed over.
 static void mouse(uint32_t kind,LPARAM l){static uint32_t last;push(kind,0,1,0,(float)GET_X_LPARAM(l),(float)GET_Y_LPARAM(l),.5f);uint32_t&t=Q.back().t,ago=GetTickCount()-(uint32_t)GetMessageTime();if(ago<t&&ago<5000)t-=ago;if(kind!=10&&t<=last&&last-t<5000)t=last+1;last=t;}
 static bool scripted(DsEv*o,int64_t&got);
+static void boxOff();static bool leaving; // Windows is about to end the session, see win/crash.h
 #include "win/hands.h"
 static void pointer(UINT msg,WPARAM wp){
  UINT id=GET_POINTERID_WPARAM(wp);POINTER_INPUT_TYPE ty=PT_POINTER;GetPointerType(id,&ty);uint32_t dev=ty==PT_PEN?1:ty==PT_TOUCH?2:0;
@@ -89,6 +90,8 @@ static LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l){LRESULT done;if(ha
  case WM_SETCURSOR:if(LOWORD(l)==HTCLIENT){SetCursor(cur);return 1;}break;
  case 0x02CC:return 0x00000001|0x00000008|0x00010000|0x00080000; // no press-and-hold, no flicks
  case WM_POWERBROADCAST:if(w==PBT_POWERSETTINGCHANGE){auto*q=(POWERBROADCAST_SETTING*)l;if(!memcmp(&q->PowerSetting,&GUID_CONSOLE_DISPLAY_STATE,sizeof(GUID))){dark_=q->Data[0]==0;logf("screen %s",dark_?"off":q->Data[0]==1?"on":"dimmed");}}return 1;
+ // Shutting down or logging off: the app saves as when it is put away, before Windows asks again; being ended after that is no crash.
+ case WM_QUERYENDSESSION:leaving=true;push(12,0,0,0,0,0,0);return 1; case WM_ENDSESSION:if(w)boxOff();else leaving=false;return 0;
  case WM_ERASEBKGND:return 1; case WM_CLOSE:push(9,0,0,0,0,0,0);return 0;}
  return DefWindowProcW(h,m,w,l);}
 #include "win/shade.h"
@@ -119,8 +122,9 @@ static void texs(bool all=true){if(all)drop();else lean();for(auto&q:ls)q.ok=fal
 static bool resolved(ID3D11Texture2D*&o,ID3D11ShaderResourceView*&v){if(o)return false;D3D11_TEXTURE2D_DESC d={tw,th,0,1,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_RENDER_TARGET|D3D11_BIND_SHADER_RESOURCE,0,D3D11_RESOURCE_MISC_GENERATE_MIPS};D->CreateTexture2D(&d,0,&o);D->CreateShaderResourceView(o,0,&v);return true;}
 static bool layerTex(int i){return resolved(lyT[i],lyV[i]);}
 // The navigator renders the same layers into its own small set of targets.
-struct TS{ID3D11Texture2D*msT,*dsT,*acT[2],*lyT[MAXL];ID3D11RenderTargetView*msR,*acR[2];ID3D11DepthStencilView*dsV;ID3D11ShaderResourceView*acV[2],*lyV[MAXL];UINT tw,th;Paint pt;Extra ex;LState ls[MAXL];ID3D11Texture2D*udT;ID3D11ShaderResourceView*udV;Fine mx;};static TS nv;static int navI;static bool inNav;
-static void swapset(TS&nv){std::swap(nv.udT,udT);std::swap(nv.udV,udV);std::swap(nv.mx,mx);std::swap(nv.msT,msT);std::swap(nv.dsT,dsT);std::swap(nv.acT,acT);std::swap(nv.lyT,lyT);std::swap(nv.msR,msR);std::swap(nv.acR,acR);std::swap(nv.dsV,dsV);std::swap(nv.acV,acV);std::swap(nv.lyV,lyV);std::swap(nv.tw,tw);std::swap(nv.th,th);std::swap(nv.pt,pt);std::swap(nv.ex,ex);std::swap(nv.ls,ls);}
+struct TS{ID3D11Texture2D*msT,*dsT,*acT[2],*lyT[MAXL];ID3D11RenderTargetView*msR,*acR[2];ID3D11DepthStencilView*dsV;ID3D11ShaderResourceView*acV[2],*lyV[MAXL];UINT tw,th;Paint pt;Extra ex;LState ls[MAXL];ID3D11Texture2D*udT;ID3D11ShaderResourceView*udV;Fine mx;bool old=false;};static bool old_=false; // pencils in their old look, for what a smudge stands on and for exports: m0.w of the shader, see tone()
+static TS nv;static int navI;static bool inNav;
+static void swapset(TS&nv){std::swap(nv.old,old_);std::swap(nv.udT,udT);std::swap(nv.udV,udV);std::swap(nv.mx,mx);std::swap(nv.msT,msT);std::swap(nv.dsT,dsT);std::swap(nv.acT,acT);std::swap(nv.lyT,lyT);std::swap(nv.msR,msR);std::swap(nv.acR,acR);std::swap(nv.dsV,dsV);std::swap(nv.acV,acV);std::swap(nv.lyV,lyV);std::swap(nv.tw,tw);std::swap(nv.th,th);std::swap(nv.pt,pt);std::swap(nv.ex,ex);std::swap(nv.ls,ls);}
 static ID3D11Buffer*mkbuf(UINT bytes,UINT bind,bool dyn,UINT stride=0){D3D11_BUFFER_DESC d={bytes,dyn?D3D11_USAGE_DYNAMIC:D3D11_USAGE_DEFAULT,bind,(UINT)(dyn?D3D11_CPU_ACCESS_WRITE:0),(UINT)(stride?D3D11_RESOURCE_MISC_BUFFER_STRUCTURED:0),stride};ID3D11Buffer*b=0;HRESULT r=D->CreateBuffer(&d,0,&b);if(FAILED(r))logf("buffer %u failed %08x",bytes,r);return b;}
 static bool torn; // something this frame needs did not get through: it is not shown, the last good picture stays up
 static void put(ID3D11Buffer*b,const void*p,size_t n){if(!n)return;if(!b){torn=true;return;}D3D11_MAPPED_SUBRESOURCE m;HRESULT r=C->Map(b,0,D3D11_MAP_WRITE_DISCARD,0,&m);if(SUCCEEDED(r)){memcpy(m.pData,p,n);C->Unmap(b,0);}else{torn=true;logf("buffer map failed %08x",r);}}
@@ -141,10 +145,12 @@ static void setup(){DXGI_SWAP_CHAIN_DESC1 d={};d.Format=DXGI_FORMAT_R8G8B8A8_UNO
  s1->QueryInterface(&S);S->SetMaximumFrameLatency(1);waitObj=S->GetFrameLatencyWaitableObject();f->MakeWindowAssociation(W,DXGI_MWA_NO_ALT_ENTER);SAFE(s1);SAFE(f);SAFE(a);SAFE(x);}
 static void dabSetup();
 static ID3D11PixelShader*psr;
+API int64_t ds_datadir(uint8_t*,size_t);
 API int32_t ds_open(void){
  SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);CoInitializeEx(0,COINIT_APARTMENTTHREADED);QueryPerformanceFrequency(&qf);QueryPerformanceCounter(&q0);
  if(testCopy()){wchar_t b[MAX_PATH];if(GetEnvironmentVariableW(L"DS_SCRIPT",b,MAX_PATH))_wfopen_s(&script,b,L"r");}
  if(!firstOne())ExitProcess(0);
+ if(!GetEnvironmentVariableW(L"DS_SHADERS",0,0)){uint8_t b[1024];ds_datadir(b,sizeof b);} // the note about a crash begins here: a graphics driver may fail while it starts, see win/crash.h
  EnableMouseInPointer(TRUE);HINSTANCE I=GetModuleHandle(0);cur=LoadCursor(0,IDC_ARROW);WNDCLASSW c={};c.lpfnWndProc=proc;c.hInstance=I;c.lpszClassName=className();c.hbrBackground=CreateSolidBrush(RGB(30,30,32));c.hIcon=LoadIconW(I,MAKEINTRESOURCEW(1));RegisterClassW(&c);
  dpi=GetDpiForSystem()/96.f;W=CreateWindowExW(0,className(),L"Drawslop",WS_OVERLAPPEDWINDOW,CW_USEDEFAULT,CW_USEDEFAULT,(int)(1360*dpi),(int)(860*dpi),0,0,I,0);if(!W)return 0;dpi=GetDpiForWindow(W)/96.f;
  RegisterPowerSettingNotification(W,&GUID_CONSOLE_DISPLAY_STATE,DEVICE_NOTIFY_WINDOW_HANDLE); // only for the log
@@ -183,7 +189,7 @@ API int64_t ds_pump(DsEv*o,size_t n,uint32_t wait){
  {int64_t g;if(script&&scripted(o,g))return g;}
  if(shown&&dark_&&backTest){shown=false;C->Flush();Sleep(6);}if(waitObj&&shown){shown=false;LARGE_INTEGER a,b;QueryPerformanceCounter(&a);WaitForSingleObjectEx(waitObj,60,TRUE);QueryPerformanceCounter(&b);screenWait+=(b.QuadPart-a.QuadPart)*1000./qf.QuadPart;}
  if(Q.empty()&&wait)MsgWaitForMultipleObjectsEx(0,0,wait,QS_ALLINPUT,MWMO_INPUTAVAILABLE);
- MSG m;while(PeekMessageW(&m,0,0,0,PM_REMOVE)){if(m.message==WM_QUIT)return -1;TranslateMessage(&m);DispatchMessageW(&m);}
+ MSG m;bool was=leaving;while(PeekMessageW(&m,0,0,0,PM_REMOVE)){if(m.message==WM_QUIT)return -1;TranslateMessage(&m);DispatchMessageW(&m);if(leaving&&!was)break;}
  QueryPerformanceCounter(&woke);size_t k=std::min(n,Q.size());memcpy(o,Q.data(),k*sizeof(DsEv));Q.erase(Q.begin(),Q.begin()+k);return(int64_t)k;}
 /// What has happened by now, without ever waiting: for work that holds the app up, see listens() in exports.blood.
 API int64_t ds_peek(DsEv*o,size_t n){if(script)return 0;MSG m;while(PeekMessageW(&m,0,0,0,PM_REMOVE)){if(m.message==WM_QUIT){PostQuitMessage((int)m.wParam);break;}TranslateMessage(&m);DispatchMessageW(&m);}
@@ -199,7 +205,7 @@ static void bindV(ID3D11Buffer*b){UINT st=sizeof(DsVtx),o=0;C->IASetVertexBuffer
 static void outline(ID3D11Buffer*b,UINT start,UINT n,bool all=false){if(n<2)return;ID3D11Buffer*bs[2]={b,b};UINT st[2]={sizeof(DsVtx),sizeof(DsVtx)},o[2]={start*(UINT)sizeof(DsVtx),(start+1)*(UINT)sizeof(DsVtx)};C->IASetVertexBuffers(0,2,bs,st,o);C->IASetInputLayout(ilf);C->VSSetShader(vsf,0,0);C->PSSetShader(psn,0,0);C->OMSetBlendState(bNoCol,0,~0u);C->OMSetDepthStencilState(all?dUni:dWnd,0);C->DrawInstanced(3,n-1,0,0);bindV(b);C->IASetInputLayout(il);C->VSSetShader(vs,0,0);}
 static void quad(ID3D11PixelShader*p,ID3D11RenderTargetView*r){C->OMSetRenderTargets(1,&r,0);C->OMSetBlendState(bNone,0,~0u);C->VSSetShader(vsq,0,0);C->PSSetShader(p,0,0);C->Draw(3,0);}
 static void viewport(UINT w,UINT h){D3D11_VIEWPORT v={0,0,(float)w,(float)h,0,1};D3D11_RECT r={0,0,(LONG)w,(LONG)h};C->RSSetViewports(1,&v);C->RSSetScissorRects(1,&r);}
-static void cbuf(ID3D11Buffer*b,const DsFrame*f,bool ident){float k[28]={f->m[0],f->m[1],f->m[2],0,f->m[3],f->m[4],f->m[5],0,(float)tw,(float)th,1.f/tw,1.f/th};if(ident){float i[8]={1,0,0,0,0,1,0,0};memcpy(k,i,32);}memcpy(k+12,f->art,16);memcpy(k+16,f->bg,16);memcpy(k+20,f->desk,16);memcpy(k+24,&f->paper,16);put(b,k,sizeof k);}
+static void cbuf(ID3D11Buffer*b,const DsFrame*f,bool ident){float k[28]={f->m[0],f->m[1],f->m[2],old_?1.f:0.f,f->m[3],f->m[4],f->m[5],0,(float)tw,(float)th,1.f/tw,1.f/th};if(ident){float i[8]={1,0,0,0,0,1,0,0};memcpy(k,i,32);}memcpy(k+12,f->art,16);memcpy(k+16,f->bg,16);memcpy(k+20,f->desk,16);memcpy(k+24,&f->paper,16);put(b,k,sizeof k);}
 static bool toFile;static DsFrame lf;static std::vector<DsLayer>ll;static std::vector<DsDraw>ld;static int accI;
 static ID3D11VertexShader*vsd,*vscv;static ID3D11PixelShader*psd[2],*pscv[2],*pscb[2],*pswp,*psld,*psbn;static ID3D11InputLayout*ild;static ID3D11BlendState*bDab,*bAtop;static ID3D11DeviceContext1*C1;
 static void comC(const float*k,size_t n){float z[16]={};memcpy(z,k,n*4);put(cbC,z,64);}
@@ -213,7 +219,7 @@ static void paint(ID3D11Buffer*vb,UINT start,UINT n,int at,const D3D11_RECT&q,ui
 static void dabStroke(ID3D11Buffer*vb,UINT start,UINT n,UINT row,ID3D11Buffer*vb2,UINT start2,UINT n2,const D3D11_RECT&q,const D3D11_RECT&clip,ID3D11RenderTargetView*out,bool own=false){
  if(!paintTex(0)||(n2&&!paintTex(2)))return;D3D11_RECT all={0,0,(LONG)tw,(LONG)th};paint(vb,start,n,0,q,row&RM);if(n2)paint(vb2,start2,n2,2,q,(row&RM)+2);if(own&&!under())own=false;
  ID3D11ShaderResourceView*nul[8]={};C->OMSetRenderTargets(1,&out,0);C->PSSetShaderResources(0,8,nul);if(row>>31)C->GenerateMips(pt.v[0]);row&=RM;const DsShape*sr=&shp[row];bool psb=sr[1].c1[3]<-.5f;float k[8]={(float)q.left,(float)q.top,(float)q.right,(float)q.bottom,(float)row,n2?1.f:0.f};comC(k,8);
- ID3D11ShaderResourceView*sv[8]={sbv,own?udV:0,pt.v[0],pt.v[1],n2?pt.v[2]:0,0,grAt(psb?(sr[4].c0[0]>=0?sr[1].seed:-1):sr[2].c0[2]>0?0:sr[1].seed),n2?pt.v[3]:0};C->PSSetShaderResources(0,8,sv);C->OMSetBlendState(own?bNone:bOver,0,~0u);C->RSSetScissorRects(1,&clip);C->IASetInputLayout(0);C->VSSetShader(vscv,0,0);C->PSSetShader((own?pscb:pscv)[psb],0,0);C->Draw(4,0);
+ ID3D11ShaderResourceView*sv[8]={sbv,own?udV:0,pt.v[0],pt.v[1],n2?pt.v[2]:0,0,grAt(psb?(sr[2].c1[1]>0?sr[1].c0[1]:sr[4].c0[0]>=0?sr[1].seed:-1):sr[2].c0[2]>0?0:sr[1].seed),n2?pt.v[3]:0};C->PSSetShaderResources(0,8,sv);C->OMSetBlendState(own?bNone:bOver,0,~0u);C->RSSetScissorRects(1,&clip);C->IASetInputLayout(0);C->VSSetShader(vscv,0,0);C->PSSetShader((own?pscb:pscv)[psb],0,0);C->Draw(4,0);
  C->PSSetShaderResources(0,8,nul);C->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);C->RSSetScissorRects(1,&all);}
 static float drawCost(const DsDraw&x,const float*m){if(x.kind==8)return 0;if(x.kind==9)return tw*(float)th*4;if(x.kind<4)return x.count*20.f;float z=fabsf(m[0]*m[4]-m[1]*m[3]);D3D11_RECT r;if(!screenBox(m,x.x0,x.y0,x.x1,x.y1,r))return 0;float all=std::max(1.f,(x.x1-x.x0)*(x.y1-x.y0)*z),in=(float)(r.right-r.left)*(r.bottom-r.top);return x.cost*256.f*z*std::min(1.f,in/all)+x.count*40.f+in*2+60000+(x.kind==7?in+x.count*4000.f:0);}
 void warp(const float*was,const float*now,float*o);
@@ -242,7 +248,7 @@ static uint64_t keyOf(const DsDraw*d,size_t q){uint64_t h=idAt(d,q);for(size_t j
 static void steps(const DsVtx*v,size_t n,size_t from,std::vector<Step>&o,int most){for(size_t i=from;i<n;){int s=(int)v[i].t;size_t e=i;while(e<n&&(int)v[e].t==s)e++;size_t k=(e-i+most-1)/most;for(size_t j=i;j<e;j+=k)o.push_back({v[j],s,(int)std::min(k,e-j),j==i});i=e;}}
 static int parts(uint32_t row){return shp[row+4].c1[1]<1.5f?8:4;}
 static void cellBox(const DsDraw&x,float sg,int N,int*o){o[0]=(int)floorf(x.x0*sg)-N/2;o[1]=(int)floorf(x.y0*sg)-N/2;o[2]=(int)ceilf(x.x1*sg)+N/2;o[3]=(int)ceilf(x.y1*sg)+N/2;}
-static void simulate(Sim&s,Carry&c,const std::vector<Step>&v,uint32_t row,float sg,ID3D11ShaderResourceView*base,int bx,int by,bool fresh){DsFrame f={};f.m[0]=f.m[4]=sg;cbuf(cbS,&f,false);const DsShape*r=&shp[row];ID3D11ShaderResourceView*nul[8]={};C->OMSetRenderTargets(0,0,0);C->PSSetShaderResources(0,8,nul);
+static void simulate(Sim&s,Carry&c,const std::vector<Step>&v,uint32_t row,float sg,ID3D11ShaderResourceView*base,int bx,int by,bool fresh){DsFrame f={};f.m[0]=f.m[4]=sg;{const bool was=old_;old_=false;cbuf(cbS,&f,false);old_=was;}const DsShape*r=&shp[row];ID3D11ShaderResourceView*nul[8]={};C->OMSetRenderTargets(0,0,0);C->PSSetShaderResources(0,8,nul);
  ID3D11ShaderResourceView*sv[7]={sbv,base,0,0,0,tipAt(r[1].c0[0]),grAt(r[1].c0[1])};C->CSSetShaderResources(0,7,sv);ID3D11SamplerState*ss[2]={sW,sC};C->CSSetSamplers(0,2,ss);ID3D11Buffer*cb[3]={cbS,cbC,cbB};C->CSSetConstantBuffers(0,3,cb);
  float b[20]={};b[12]=(float)s.x;b[13]=(float)s.y;b[14]=(float)s.w;b[15]=(float)s.h;b[16]=(float)row;b[17]=(float)c.N;b[18]=sg;b[19]=(float)c.cols;
  auto bind=[&]{ID3D11UnorderedAccessView*u[6]={c.u,s.cv.u,s.un.u,s.seen.u,s.f[s.flip].u,s.f[1-s.flip].u};C->CSSetUnorderedAccessViews(0,6,u,0);};
@@ -257,7 +263,7 @@ static std::shared_ptr<Base>baseOf(const DsDraw*d,size_t q,float sg,const int*o,
  if(b&&b->busy)b=nullptr; // its place holds the pictures of whoever asked for it: to look into it now crashed (own1, turned; the same trap as 17e13b7 on the iPad)
  if(!b){int u[4]={o[0],o[1],o[2],o[3]};for(size_t j=q;j<end;j++)if(d[j].kind==7&&!d[j].src){const DsShape&X=shp[(d[j].row&RM)+4];if(X.c1[3]!=sg)continue;int e[4];cellBox(d[j],sg,(int)X.c1[2],e);int w[4]={std::min(u[0],e[0]),std::min(u[1],e[1]),std::max(u[2],e[2]),std::max(u[3],e[3])};if((size_t)(w[2]-w[0])*(w[3]-w[1])<=CELLS*2&&w[2]-w[0]<=8192&&w[3]-w[1]<=8192)memcpy(u,w,16);}
   for(;;){size_t n=0;for(auto&x:bases)n+=!x->busy;if(n<(size_t)BASES)break;size_t k=bases.size();for(size_t i=0;i<bases.size();i++)if(!bases[i]->busy&&(k==bases.size()||bases[i]->used<bases[k]->used))k=i;bases.erase(bases.begin()+k);}
-  b=std::make_shared<Base>();b->sg=sg;b->x=u[0];b->y=u[1];b->w=std::min(8192,u[2]-u[0]);b->h=std::min(8192,u[3]-u[1]);bases.push_back(b);}
+  b=std::make_shared<Base>();b->set.old=true;b->sg=sg;b->x=u[0];b->y=u[1];b->w=std::min(8192,u[2]-u[0]);b->h=std::min(8192,u[3]-u[1]);bases.push_back(b);}
  b->used=++stampB;size_t at=b->ids.size();if(b->set.lyT[0]&&at==q-layerAt)return b;
  // The next strokes of it, to `end` at most; without `left` all of them. Says where it got to.
  auto paint=[&](size_t end,float*left){size_t from=layerAt+b->ids.size(),to=end;b->busy=true;auto oj=job;UINT oms=ms;swapset(b->set);ms=std::min(ms,4u);tw=b->w;th=b->h;if(!msT)texs(false);job=oj;bool had=lyT[0]!=0;layerTex(0);DsFrame f={};f.m[0]=f.m[4]=sg;f.m[2]=(float)-b->x;f.m[5]=(float)-b->y;f.w=(float)tw;f.h=(float)th;
@@ -421,7 +427,7 @@ API void ds_frame(const DsFrame*f,const DsLayer*l,size_t nl,const DsDraw*d,size_
  if(sized||tw!=cw||th!=ch){sized=false;tw=cw;th=ch;C->ClearState();C->Flush();if(S)S->ResizeBuffers(0,cw,ch,DXGI_FORMAT_UNKNOWN,DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT);else{SAFE(shotT);D3D11_TEXTURE2D_DESC d={cw,ch,1,1,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_DEFAULT,D3D11_BIND_RENDER_TARGET};D->CreateTexture2D(&d,0,&shotT);}texs();force=true;}
  dyn(vbL,nL,lv,nlv);dyn(vbU,nU,u,nu);const size_t every=nl;const bool paints=[&]{static bool f=true;if(f){f=false;startStep("first frame asked");}return ready(script||nlv>0);}();if(!paints)nl=0;
  if(f->nav>=1&&f->art[2]>0){UINT nw=std::min(2048u,(UINT)f->nav),nh=std::max(1u,std::min(2048u,(UINT)(nw*f->art[3]/f->art[2]+.5f)));DsFrame g=*f;float m[6]={nw/f->art[2],0,-f->art[0]*nw/f->art[2],0,nh/f->art[3],-f->art[1]*nh/f->art[3]};memcpy(g.m,m,24);g.w=(float)nw;g.h=(float)nh;g.grid=0;swapset(nv);inNav=true;if(tw!=nw||th!=nh){tw=nw;th=nh;texs();}navI=scene(&g,l,nl,d,nd,true);swapset(nv);inNav=false;}
- int a=scene(f,l,nl,d,nd,force);accI=a;if(probe)probed=spent;lf=*f;ll.assign(l,l+every);ld.assign(d,d+nd);if(!paints)pending=true;
+ int a=scene(f,l,nl,d,nd,force);if(probe)probed=spent;accI=a;lf=*f;ll.assign(l,l+every);ld.assign(d,d+nd);if(!paints)pending=true;if(!every)opening=true;else if(!pending)opening=false;
  ID3D11ShaderResourceView*nul[4]={};C->OMSetRenderTargets(0,0,0);C->PSSetShaderResources(0,1,&acV[a]);quad(pscp,msR);C->PSSetShaderResources(0,4,nul);
  cbuf(cbI,f,true);bindV(vbU);C->OMSetBlendState(bOver,0,~0u);C->OMSetRenderTargets(1,&msR,dsV);C->ClearDepthStencilView(dsV,D3D11_CLEAR_STENCIL,0,0);UINT uref=0;bool uwnd=false;D3D11_RECT uclip={0,0,(LONG)tw,(LONG)th};
  for(size_t i=0;i<nuc;i++){const DsUi&x=uc[i];if(x.kind==3){D3D11_RECT r={(LONG)x.x,(LONG)x.y,(LONG)(x.x+x.w),(LONG)(x.y+x.h)};if(x.w<=0)r={0,0,(LONG)tw,(LONG)th};C->RSSetScissorRects(1,&r);uclip=r;continue;}if(!x.count||x.kind==7)continue;
@@ -447,7 +453,6 @@ API int32_t ds_export(const uint8_t*p,size_t n,uint32_t w,uint32_t h,const float
 // Pieces of the drawing for the vector export. The next ds_frame makes its own pictures again, because tw and th differ from the window or are 0.
 API int32_t ds_hands(void){return 0;} // what is selected moves as a picture the app makes, see src/lifted.blood
 #include "win/pieces.h"
-API uint32_t ds_left(void){return 0;}
 API void ds_exporting(uint32_t){}
 // Here a piece is painted in one go, smudges and all.
 API int32_t ds_region_ahead(const DsFrame*,const DsLayer*,size_t,const DsDraw*,size_t,int32_t,float){return -2;}
@@ -485,7 +490,9 @@ API int64_t ds_dialog(uint32_t k,uint8_t*o,size_t n){if(testCopy()){wchar_t e[MA
 API void ds_reveal(const uint8_t*p,size_t n){std::wstring a=L"\""+wide(p,n)+L"\"";ShellExecuteW(W,L"open",L"notepad.exe",a.c_str(),0,SW_SHOW);}
 API int32_t ds_share(const uint8_t*p,size_t n){if(!n)return 0;std::wstring a=wide(p,n);for(auto&c:a)if(c==L'/')c=L'\\';a=L"/select,\""+a+L"\"";ShellExecuteW(W,L"open",L"explorer.exe",a.c_str(),0,SW_SHOW);return 0;}
 API int64_t ds_opened(uint8_t*o,size_t n){while(!asked.empty()){std::wstring a=asked.front();asked.erase(asked.begin());if(int64_t r=narrow(a.c_str(),o,n))return r;}return 0;}
-API int64_t ds_datadir(uint8_t*o,size_t n){PWSTR p;if(FAILED(SHGetKnownFolderPath(FOLDERID_Documents,0,0,&p)))return 0;wchar_t me[MAX_PATH]=L"";GetModuleFileNameW(0,me,MAX_PATH);std::wstring s=std::wstring(p)+(wcsstr(me,L"-test")?L"\\Drawslop-test":L"\\Drawslop");CoTaskMemFree(p);if(testCopy()){wchar_t e[MAX_PATH];if(GetEnvironmentVariableW(L"DS_DATA",e,MAX_PATH))s=e;}CreateDirectoryW(s.c_str(),0);for(auto&c:s)if(c=='\\')c='/';return narrow(s.c_str(),o,n);}
+#include "win/crash.h"
+#include "win/left.h"
+API int64_t ds_datadir(uint8_t*o,size_t n){PWSTR p;if(FAILED(SHGetKnownFolderPath(FOLDERID_Documents,0,0,&p)))return 0;wchar_t me[MAX_PATH]=L"";GetModuleFileNameW(0,me,MAX_PATH);std::wstring s=std::wstring(p)+(wcsstr(me,L"-test")?L"\\Drawslop-test":L"\\Drawslop");CoTaskMemFree(p);if(testCopy()){wchar_t e[MAX_PATH];if(GetEnvironmentVariableW(L"DS_DATA",e,MAX_PATH))s=e;}CreateDirectoryW(s.c_str(),0);for(auto&c:s)if(c=='\\')c='/';boxStart(s);return narrow(s.c_str(),o,n);}
 API int64_t ds_files(const uint8_t*p,size_t n,uint8_t*o,size_t m){WIN32_FIND_DATAW f;HANDLE h=FindFirstFileW((wide(p,n)+L"\\*").c_str(),&f);if(h==INVALID_HANDLE_VALUE)return 0;std::vector<std::wstring>v;do{if(!(f.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY))v.push_back(f.cFileName);}while(FindNextFileW(h,&f));FindClose(h);std::sort(v.begin(),v.end());std::wstring s;for(auto&q:v){s+=q;s+=L"\n";}return narrow(s.c_str(),o,m);}
 API uint64_t ds_mtime(const uint8_t*p,size_t n){WIN32_FILE_ATTRIBUTE_DATA a;if(!GetFileAttributesExW(wide(p,n).c_str(),GetFileExInfoStandard,&a))return 0;return((uint64_t)a.ftLastWriteTime.dwHighDateTime<<32)|a.ftLastWriteTime.dwLowDateTime;}
 API void ds_cursor(uint32_t k){static uint32_t l=99;if(k==l)return;l=k;cur=k==1?0:LoadCursor(0,k==2?IDC_SIZEALL:k==3?IDC_HAND:k==4?IDC_CROSS:IDC_ARROW);SetCursor(cur);}
@@ -495,7 +502,6 @@ API void ds_typing(uint32_t on){static bool up;if(on&&lastDev)glassKeys(up=true)
 /// One line in the log for every export: what it was, how long it took, how large the file is. Without a name one begins.
 API void ds_export_log(const uint8_t*p,size_t n,const uint8_t*path,size_t m){static double from;LARGE_INTEGER q;QueryPerformanceCounter(&q);double now=(double)q.QuadPart/qf.QuadPart;if(!n){from=now;return;}WIN32_FILE_ATTRIBUTE_DATA a={};if(m)GetFileAttributesExW(wide(path,m).c_str(),GetFileExInfoStandard,&a);logf("export %.*s: %.2f s, %.2f MB file",(int)n,(const char*)p,now-from,(a.nFileSizeHigh*4294967296.+a.nFileSizeLow)/1e6);}
 API float ds_painted(void){return 1;}
-API void ds_doing(const uint8_t*,size_t){}
 API void ds_title(const uint8_t*p,size_t n){SetWindowTextW(W,wide(p,n).c_str());}
 // ---- Test script, one step per line, as in host_ios.mm: "kind dev id flags x y p [key [tilt x, tilt y in degrees]]", "wait MS", "snap FILE", "stat NAME"; and "size W H DPI" for a new window size, "lost" for a graphics card that went away.
 #include <psapi.h>
@@ -508,6 +514,8 @@ static void stat(const char*n){for(auto*v:{&cpuT,&gpuT,&wayT}){std::sort(v->begi
 static bool scripted(DsEv*o,int64_t&got){static double hold;static ID3D11Query*done;struct L{~L(){left_=tick();}}lv;got=0;
  if(shown){shown=false;cpuT.push_back(tick()-left_);if(!done){D3D11_QUERY_DESC q={D3D11_QUERY_EVENT,0};D->CreateQuery(&q,&done);}if(done){C->End(done);while(C->GetData(done,0,0,0)==S_FALSE)YieldProcessor();}wayT.push_back(tick()-left_-cpuT.back());if(gpuNow>0){gpuT.push_back(gpuNow);gpuNow=0;}}
  QueryPerformanceCounter(&woke);clock_+=8;q0.QuadPart=(LONGLONG)((tick()-clock_)/1000*qf.QuadPart);if(hold>clock_)return true;char b[512];
+ // The script begins once the drawing is open and painted, as in host_ios.mm: its clock runs ahead of that. DS_EARLY=1 begins at once.
+ {static bool go=GetEnvironmentVariableW(L"DS_EARLY",0,0)>0,came=false;static const double from=tick();if(!go){came|=opening;bool late=tick()-from>120000;if((!came||opening)&&!late){Sleep(1);return true;}go=true;logf(late?"SCRIPT begins although the drawing is NOT OPEN":"SCRIPT begins, the drawing is open and painted");}}
  while(fgets(b,sizeof b,script)){DsEv e={};char f[400];float t;UINT w,h;if(sscanf_s(b,"wait %f",&t)==1){hold=clock_+t;return true;}if(sscanf_s(b,"stat %399s",f,(unsigned)sizeof f)==1){stat(f);continue;}
   if(sscanf_s(b,"snap %399[^\r\n]",f,(unsigned)sizeof f)==1){if(!shotT||!savePng(wide((uint8_t*)f,strlen(f)),shotT,cw,ch))logf("snap failed");continue;}
   if(sscanf_s(b,"size %u %u %f",&w,&h,&t)==3){rescale(t);cw=w;ch=h;sized=true;e.kind=8;e.x=(float)w;e.y=(float)h;e.t=(uint32_t)clock_;o[0]=e;got=1;return true;}

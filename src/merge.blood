@@ -2,8 +2,10 @@
 namespace drawslop
 
 pub struct Merge {
-    on: bool = false, ids: Vec<u64> = [], at: u64 = 0, weld: Weld = Weld {}, cutting: bool = false, phase: u64 = 0
+    on: bool = false, ids: Vec<u64> = [], whole: Option<u64> = .None, at: u64 = 0, weld: Weld = Weld {}, cutting: bool = false, phase: u64 = 0
     rings: Vec<Vec<P>> = [], paths: Vec<Path> = [], stop: Zone = Zone {}
+    // Of several layers, see many.blood: where in ids each begins, what adds nothing, and the layers. done: the outlines of those that were gone through
+    from: Vec<u64> = [], mute: Vec<bool> = [], layers: Vec<u64> = [], done: Vec<Vec<P>> = []
 }
 fn erases(s: Shape) -> bool { s.wipe || !s.fill && s.brush.mode == MODE_DAB && s.brush.dab.tool == 3 }
 /// Smudging moves paint about and has no shape of its own.
@@ -40,6 +42,34 @@ pub fn App.merge_begin(mut a: App) {
     for l in a.doc.layers { for i in l.items { if on[i] { ids.push(i) } } }
     a.merge = Merge { on: true, ids: move ids }
 }
+/// Everything on the layer in use, sub-layers and all, as one shape. What is hidden or locked inside it stays as it is.
+pub fn App.join_layer(mut a: App) {
+    let l = a.cur
+    if l >= a.doc.layers.len() || a.merge.on { return }
+    if a.doc.layers[l].locked || !a.doc.layers[l].visible { return a.say("This layer is locked or hidden") }
+    let v = a.free_items(l)
+    let paint = false
+    for i in v {
+        if !a.pool[i].sh.tex.is_empty() { return a.say("Texture shapes stay whole: use Erase or Clip to layer below") }
+        if !erases(a.pool[i].sh) && !smears(a.pool[i].sh) { paint = true }
+    }
+    if !paint { return a.say("There is nothing on this layer to make a shape of") }
+    if v.len() == 1 && a.pool[v[0]].sh.fill && !a.pool[v[0]].sh.stroke { return a.say("This layer is one shape already") }
+    let was = a.sel.clone()
+    a.sel = move v
+    // Said once; a second tap means it.
+    if a.merge_loses() && a.now - a.warned > 6000.0 {
+        a.warned = a.now
+        a.sel = move was
+        return a.say("One flat colour: textures and other colours go. Tap again to make one shape")
+    }
+    a.warned = -100000.0
+    a.within = .None
+    a.nodes.clear()
+    a.bend = Bend {}
+    // Only of this layer: a copy of it can hold the very same strokes.
+    a.merge = Merge { on: true, ids: a.sel.clone(), whole: .Some(l) }
+}
 pub fn App.merge_part(a: App) -> f32 {
     let n = fmax(a.merge.ids.len().to_f32(), 1.0)
     if a.merge.phase == 0 { return a.merge.at.to_f32() / n * 0.5 }
@@ -60,6 +90,18 @@ pub fn App.merge_step(mut a: App) needs { Host } {
 }
 pub fn App.merge_bit(mut a: App) needs { Host } {
     if a.merge.phase == 0 {
+        // What was rubbed out on one layer leaves the others alone: each is worked out by itself.
+        if a.merge.from.len() > 0 && a.merge.weld.e.len() > 0 && (a.merge.at >= a.merge.ids.len() || a.merge.from.contains(a.merge.at)) {
+            if !a.merge.weld.step(20000) { return }
+            for r in a.merge.weld.out { a.merge.done.push(r.clone()) }
+            a.merge.weld = Weld {}
+            a.merge.cutting = false
+        }
+        if a.merge.at >= a.merge.ids.len() && a.merge.done.len() > 0 {
+            let all = std.mem.replace(mut a.merge.done, [])
+            a.merge.weld.add(all, false)
+            a.merge.from.clear()
+        }
         if a.merge.at >= a.merge.ids.len() {
             a.merge.phase = 1
             return
@@ -74,8 +116,9 @@ pub fn App.merge_bit(mut a: App) needs { Host } {
             a.merge.weld.add(r, false)
             a.merge.cutting = false
         }
+        let mute = a.merge.whole.is_some() && s.atop || a.merge.mute.len() > 0 && a.merge.mute[a.merge.ids[a.merge.at]]
         a.merge.at += 1
-        if smears(s) { return }
+        if smears(s) || mute { return }
         if rub {
             if a.merge.weld.e.len() == 0 { return }
             a.merge.cutting = true
@@ -103,10 +146,13 @@ pub fn App.merge_bit(mut a: App) needs { Host } {
     }
     let ids = a.merge.ids.clone()
     let paths = a.merge.paths.clone()
+    let whole = a.merge.whole
+    let mute = a.merge.mute.clone()
+    let layers = a.merge.layers.clone()
     a.merge = Merge {}
     if paths.len() == 0 { return a.say("Nothing to unite") }
     let k: u64 = 0
-    while k + 1 < ids.len() && (erases(a.pool[ids[k]].sh) || smears(a.pool[ids[k]].sh)) { k += 1 }
+    while k + 1 < ids.len() && (erases(a.pool[ids[k]].sh) || smears(a.pool[ids[k]].sh) || mute.len() > 0 && mute[ids[k]] || whole.is_some() && a.pool[ids[k]].sh.atop) { k += 1 }
     let was = a.pool[ids[k]].sh.clone()
     let c = if was.fill { was.fc } else { was.sc }
     a.mark()
@@ -115,6 +161,29 @@ pub fn App.merge_bit(mut a: App) needs { Host } {
     by[k] = [n]
     a.swap_all(ids, by)
     a.sel = [n]
+    if whole is .Some(l) {
+        // It lies on the layer itself, in none of the sub-layers it was made of.
+        let left: Vec<Group> = []
+        for g in a.doc.layers[l].groups { if !g.items.contains(n) { left.push(g.clone()) } }
+        a.doc.layers[l].groups = move left
+        a.tool = .Select
+        a.touch()
+        return a.say("${a.doc.layers[l].name} is one shape now")
+    }
+    if layers.len() > 0 {
+        // In no group, and the layers that have nothing left go.
+        for g in mut a.doc.layers { g.groups.retain { q => !q.items.contains(n) } }
+        let at = a.layer_of(n) ?? a.cur
+        let t = a.doc.layers[at].tex
+        if a.book.many.len() > 0 { a.doc.layers.retain { q => q.items.len() > 0 || !layers.contains(q.tex) } }
+        for z in 0..a.doc.layers.len() { if a.doc.layers[z].tex == t { a.cur = z } }
+        a.chosen_done(a.cur)
+        a.sel = [n]
+        a.book.own = true
+        a.tool = .Select
+        a.touch()
+        return a.say("All of it is one shape now, on ${a.doc.layers[a.cur].name}")
+    }
     a.say("${ids.len()} shapes are one now")
 }
 /// While it works everything else waits, except Cancel.

@@ -5,7 +5,7 @@ struct Going{UINT w,h;ID3D11Texture2D*t;};static std::map<int32_t,Going>going;st
 /// A picture the processor can read, one used before when there is one of this size.
 static ID3D11Texture2D*readable(UINT w,UINT h){for(size_t i=0;i<idle_.size();i++)if(idle_[i].w==w&&idle_[i].h==h){ID3D11Texture2D*t=idle_[i].t;idle_.erase(idle_.begin()+i);return t;}D3D11_TEXTURE2D_DESC d={w,h,1,1,DXGI_FORMAT_R8G8B8A8_UNORM,{1,0},D3D11_USAGE_STAGING,0,D3D11_CPU_ACCESS_READ};ID3D11Texture2D*t=0;D->CreateTexture2D(&d,0,&t);return t;}
 static void readDone(UINT w,UINT h,ID3D11Texture2D*t){if(idle_.size()>=6){SAFE(idle_[0].t);idle_.erase(idle_.begin());}idle_.push_back({w,h,t});}
-static TS rg;
+static TS rg=[]{TS t={};t.old=true;return t;}();
 static void piecesGone(){for(auto&g:going)SAFE(g.second.t);going.clear();for(auto&g:idle_)SAFE(g.t);idle_.clear();}
 /// Paints it and has it copied to where the processor can read it. Nobody has waited yet.
 static ID3D11Texture2D*piece(const DsFrame*f,const DsLayer*l,size_t nl,const DsDraw*d,size_t nd){UINT w=(UINT)f->w,h=(UINT)f->h;if(!w||!h||w>4096||h>4096||!vbS)return 0;stamp++;auto oj=job;swapset(rg);inNav=true;struct Back{decltype(oj)&j;~Back(){swapset(rg);inNav=false;job=j;}}back{oj};if(tw!=w||th!=h){tw=w;th=h;texs();}

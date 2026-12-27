@@ -847,6 +847,8 @@ pub fn App.press_canvas(mut a: App, e: Ev, real: bool) needs { Host, std.tasks.T
     a.last = p
     a.moved = false
     if a.pop != .None && a.pop != .Layers { a.pop = .None }
+    // Picking in the drawing begins anew.
+    if a.tool == .Select { a.book.many.clear() }
     if (e.flags & 6) != 0 && !real || a.space {
         a.drag = .Pan
         a.last = sp

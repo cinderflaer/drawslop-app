@@ -8,7 +8,7 @@ fn said(name: str, text: str) -> (str, str) { (name.clone(), text.clone()) }
 pub fn explain(id: u64, label: str, tool: Tool) -> (str, str) {
     if id < 100 { return bar_words(id, tool) }
     if id >= 300 && id < 344 { return colour_words(id) }
-    if id >= 398 && id < 590 || id >= 1650 && id < 1663 || id >= 3700 && id < 3711 || id >= 7200 && id < 7300 { return layer_words(id, label) }
+    if id >= 398 && id < 590 || id >= 1650 && id < 1663 || id >= 3700 && id < 3800 || id >= 7200 && id < 7300 { return layer_words(id, label) }
     if id >= 590 && id < 613 || id >= 3600 && id < 3700 { return file_words(id) }
     if id >= 620 && id < 700 || id >= 4700 && id < 5000 || id >= 4250 && id < 4600 { return panel_words(id, label) }
     if id >= 700 && id < 900 || id >= 1000 && id < 1650 || id >= T_PAGES && id < T_PAGES + 13 { return studio_words(id, label) }
@@ -105,6 +105,11 @@ fn layer_words(id: u64, label: str) -> (str, str) {
         3704 => return said("Shift right", "Moves what you picked, or else the whole layer, a tiny step to the right. Hold it to keep moving.")
         3705 => return said("Opacity", "Fades only what you picked inside the layer. Lines that differ keep their differences.")
         3706 => return said("Hide", "Hides what you picked. Tap its eye in the list to show it again.")
+        3711 => return said("Make one shape", "Turns everything on this layer, with all its sub-layers, or everything you picked, into a single shape in one flat colour. Undo brings the lines back.")
+        3712 => return said("", "Picks several layers. A round mark comes before every row: tap the ones you want, then a button below. Tap Done to stop.")
+        3713 => return said("Opacity", "Fades everything you picked. Layers that differ keep their differences.")
+        3714 => return said("", "Makes one layer of the layers you picked, in the place of the lowest. Groups and lines you picked inside layers become one group.")
+        3715 => return said("", "Puts the layers you picked together in one layer. Each stays a group in it, with its own name, eye and lock.")
         3710 => return said("", "Hides the paint of this layer, while the layers clipped to it keep its shape.")
         7200 => return said("Rename layer", "Gives this layer another name. A double tap on the layer does the same.")
         _ => {}

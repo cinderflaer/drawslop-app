@@ -1,5 +1,5 @@
 // Plays the hands of somebody at one window of a test copy, by messages to that window alone: the mouse, keyboard and pen of the computer are not touched.
-// handtest.exe PROGRAM STEP.. : start [file], wait MS, again FILE (a second start: how it ends), drop FILE, down X Y, move X Y, up X Y, key VK, press VK, let VK, type TEXT, blur, min, back, size W H, close, title
+// handtest.exe PROGRAM STEP.. : start [file], wait MS, again FILE (a second start: how it ends), drop FILE, down X Y, move X Y, up X Y, key VK, press VK, let VK, type TEXT, blur, min, back, size W H, close, leave (log off, as told to this window), stay (log off called off), kill, title
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <shlobj.h>
@@ -23,6 +23,8 @@ int wmain(int n,wchar_t**v){exe=v[1];setvbuf(stdout,0,_IONBF,0);for(int i=2;i<n;
  else if(s==L"type"){for(const wchar_t*q=v[++i];*q;q++)PostMessageW(W,WM_CHAR,*q,1);}
  else if(s==L"blur")SendMessageW(W,WM_KILLFOCUS,0,0);else if(s==L"min")ShowWindow(W,SW_SHOWMINNOACTIVE);else if(s==L"back")ShowWindow(W,SW_SHOWNOACTIVATE);
  else if(s==L"size"){int w=num(),h=num();ShowWindow(W,SW_SHOWNOACTIVATE);SetWindowPos(W,0,0,0,w,h,SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOMOVE);}
+ else if(s==L"leave"||s==L"stay"){DWORD_PTR r=0,q=0;LRESULT a=SendMessageTimeoutW(W,WM_QUERYENDSESSION,0,0,SMTO_NORMAL,5000,&r),b=SendMessageTimeoutW(W,WM_ENDSESSION,s==L"leave",0,SMTO_NORMAL,5000,&q);printf("Windows ends the session%s: asked %s, may %s, told %s\n",s==L"leave"?"":", then does not",a?"heard":"NO ANSWER",r?"yes":"no",b?"heard":"NO ANSWER");} // as Windows does it, to this window alone
+ else if(s==L"kill"){TerminateProcess(P.hProcess,1);WaitForSingleObject(P.hProcess,5000);printf("ended at once, from outside\n");return 0;}
  else if(s==L"title"){wchar_t b[300]=L"";GetWindowTextW(W,b,300);printf("title: %ls, %s\n",b,IsIconic(W)?"put away":"open");}
  else if(s==L"close"){PostMessageW(W,WM_CLOSE,0,0);DWORD r=WaitForSingleObject(P.hProcess,15000);printf("close: %s\n",r==WAIT_OBJECT_0?"ended":"DID NOT END");}
  if(P.hProcess&&!alive()&&s!=L"close"){DWORD c=0;GetExitCodeProcess(P.hProcess,&c);printf("the program ended by itself at step %ls, code %lu\n",s.c_str(),c);return 1;}}

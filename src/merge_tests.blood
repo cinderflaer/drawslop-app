@@ -61,3 +61,76 @@ test "a pencil drawn lightly unites as thin as it was drawn" {
         assert covers(r, pt(100.0, 53.0)) && !covers(r, pt(100.0, 58.0))
     }
 }
+fn one_layer(mut a: App) needs { Host } {
+    a.join_layer()
+    let n: u64 = 0
+    while a.merge.on && n < 100000 {
+        a.merge_bit()
+        n += 1
+    }
+}
+test "a layer with sub-layers becomes one shape, and undo gives all of it back" {
+    provide { Host, std.sys.Host } {
+        let a = App {}
+        a.doc = Doc { w: 400.0, h: 400.0 }
+        a.new_layer("Layer 1")
+        for y in [50.0f32, 60.0, 120.0, 180.0, 185.0] { a.doc.layers[0].items.push(a.alloc(beam(y))) }
+        let was = a.doc.layers[0].items.clone()
+        a.sel = [was[0], was[1]]
+        a.group_sel()
+        a.sel = [was[3], was[4]]
+        a.group_sel()
+        a.sel.clear()
+        assert a.doc.layers[0].groups.len() == 2
+        a.undo.clear()
+        one_layer(mut a)
+        assert a.doc.layers[0].items.len() == 1 && a.doc.layers[0].groups.len() == 0 && a.undo.len() == 1
+        assert a.sel == a.doc.layers[0].items && a.tool == .Select
+        let r = rings(a.pool[a.sel[0]].sh, 0.03)
+        for y in [50.0f32, 60.0, 120.0, 180.0] { assert covers(r, pt(100.0, y)) }
+        assert !covers(r, pt(100.0, 90.0)) && !covers(r, pt(100.0, 150.0))
+        a.do_undo()
+        assert a.doc.layers[0].items == was && a.doc.layers[0].groups.len() == 2
+    }
+}
+test "making one shape of a copied layer leaves the first one alone, and what is hidden in a layer stays" {
+    provide { Host, std.sys.Host } {
+        let a = App {}
+        a.doc = Doc { w: 400.0, h: 400.0 }
+        a.new_layer("Layer 1")
+        for y in [50.0f32, 60.0, 120.0] { a.doc.layers[0].items.push(a.alloc(beam(y))) }
+        let was = a.doc.layers[0].items.clone()
+        a.new_layer("Copy")
+        a.doc.layers[1].items = was.clone()
+        a.cur = 1
+        one_layer(mut a)
+        assert a.doc.layers[0].items == was && a.doc.layers[1].items.len() == 1
+        a.cur = 0
+        a.sel = [was[1], was[2]]
+        a.group_sel()
+        let g = a.doc.layers[0].groups[0].id
+        a.hide_group(g, true)
+        a.sel.clear()
+        one_layer(mut a)
+        assert a.doc.layers[0].groups.len() == 1 && a.doc.layers[0].groups[0].hide && a.sel.len() == 1
+        a.doc.layers[0].locked = true
+        let n = a.undo.len()
+        one_layer(mut a)
+        assert a.undo.len() == n && !a.merge.on
+    }
+}
+test "colours and textures that would go are asked about first" {
+    provide { Host, std.sys.Host } {
+        let a = App {}
+        a.doc = Doc { w: 400.0, h: 400.0 }
+        a.new_layer("Layer 1")
+        a.now = 10000.0
+        a.warned = -100000.0
+        a.doc.layers[0].items.push(a.alloc(beam(50.0)))
+        a.doc.layers[0].items.push(a.alloc(Shape { sc: Col { r: 1.0 }, ..beam(120.0) }))
+        one_layer(mut a)
+        assert a.doc.layers[0].items.len() == 2 && a.sel.len() == 0
+        one_layer(mut a)
+        assert a.doc.layers[0].items.len() == 1
+    }
+}

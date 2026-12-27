@@ -55,10 +55,11 @@ pub fn App.paste_sel(mut a: App) needs { Host, std.tasks.Tasks } {
     a.tool = .Select
 }
 /// Moves the selection on top of another layer, everything exactly where it is.
-pub fn App.sel_to(mut a: App, l: u64) {
+pub fn App.sel_to(mut a: App, l: u64) needs { Host } {
     if l >= a.doc.layers.len() || a.sel.len() == 0 { return }
     if a.doc.layers[l].locked { return a.say("${a.doc.layers[l].name} is locked") }
     a.mark()
+    let was = a.doc.layers.clone()
     let ids = a.sel_in_order()
     let gs = a.groups_among(ids)
     a.swap_all(ids, Vec.filled(ids.len(), []))
@@ -68,6 +69,7 @@ pub fn App.sel_to(mut a: App, l: u64) {
     a.soil(l)
     a.cur = l
     a.sel = move ids
+    a.keep_inside_of(was, [])
     a.say("Moved to ${a.doc.layers[l].name}")
 }
 pub fn App.sel_to_new(mut a: App) needs { Host } {

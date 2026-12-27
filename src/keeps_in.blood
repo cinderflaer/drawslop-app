@@ -1,0 +1,97 @@
+/// Paint that shows only on other paint of its layer (Inside: Layer, `atop`) and is brought elsewhere: into another layer, over or under other paint.
+/// There it would show on whatever it finds. So that the picture stays the same it is held within the outline of what it lay on.
+namespace drawslop
+
+/// Lets a shape show only within these outlines from now on.
+fn hold_in(mut s: Shape, rings: Vec<Vec<P>>) {
+    if s.tied > 0 {
+        // The mask it is held by works its area out again, from this.
+        let q = Shape { area: s.own.clone(), grow: 0.0 }
+        hold_in(mut q, rings)
+        s.own = q.area.clone()
+        s.own_bit = false
+    }
+    let was = if s.grow > 0.0 { wider(s.area, s.grow) } else { s.area.clone() }
+    s.area = under(Shape { own: move was }, rings)
+    s.grow = 0.0
+    s.bit = false
+}
+/// What gives shape `i` something to lie on: paint before it in the list, and what was rubbed out there.
+fn App.lies_over(a: App, i: u64, items: [u64]) -> Vec<u64> {
+    let v: Vec<u64> = []
+    for j in items {
+        if j == i { break }
+        let s: view Shape = a.pool[j].sh
+        if s.atop || is_gap(s) || smears(s) || s.burn.len() > 0 || !a.boxes_meet(i, j) { continue }
+        v.push(j)
+    }
+    v
+}
+/// The outline of all paint among these, without what was rubbed out of it.
+fn App.paint_rings(a: App, ids: [u64]) -> Vec<Vec<P>> {
+    let out: Vec<Vec<P>> = []
+    let run: Vec<u64> = []
+    for i in ids {
+        let s: view Shape = a.pool[i].sh
+        if s.atop || is_gap(s) || smears(s) || s.burn.len() > 0 { continue }
+        if !erases(s) {
+            run.push(i)
+            continue
+        }
+        if s.stroke && s.brush.opacity <= 0.5 { continue }
+        if run.len() > 0 { for r in a.rings_of(run) { out.push(r.clone()) } }
+        run.clear()
+        if out.len() == 0 { continue }
+        let cut = if s.stroke { ink_rings_by(s, 0.0, 0.08, 2) } else { if s.tex.is_empty() { tidy(rings(s, 0.05)) } else { tidy(stamp_rings(s)) } }
+        out = weld_rings(out, cut).0
+    }
+    if run.len() > 0 { for r in a.rings_of(run) { out.push(r.clone()) } }
+    if out.len() == 0 { out } else { weld_rings(out, []).0 }
+}
+/// Many strokes lie on the same paint: its outline is worked out once.
+struct Grounds { keys: Vec<Vec<u64>> = [], v: Vec<Vec<Vec<P>>> = [] }
+fn Grounds.of(mut g: Grounds, a: App, ids: Vec<u64>) -> Vec<Vec<P>> {
+    for k in 0..g.keys.len() { if g.keys[k] == ids { return g.v[k].clone() } }
+    g.keys.push(ids.clone())
+    g.v.push(a.paint_rings(ids))
+    g.v[g.v.len() - 1].clone()
+}
+/// After shapes changed places, keeping their numbers: `was` is how the layers were, `done` those that are seen to already. Whatever would show on other paint than before is held.
+fn App.keep_inside_of(mut a: App, was: Vec<Layer>, done: Vec<u64>) needs { Host } {
+    let g = Grounds {}
+    let old: Vec<u64> = []
+    let new: Vec<Shape> = []
+    let where_: Vec<u64> = []
+    for l in 0..a.doc.layers.len() {
+        let k: view Layer = a.doc.layers[l]
+        let same = false
+        for q in was { if q.tex == k.tex && same_ids(q.items, k.items) { same = true } }
+        if same { continue }
+        // Where each of them was: in this very layer rather than in a copy of it.
+        let from: Vec<u32> = Vec.filled(a.pool.len(), 0u32)
+        for z in 0..was.len() { for i in was[z].items { if from[i] == 0 || was[z].tex == k.tex { from[i] = (z + 1).to_u32() } } }
+        for i in k.items {
+            if !a.pool[i].sh.atop || from[i] == 0 || done.contains(i) { continue }
+            let then = a.lies_over(i, was[from[i].to_u64() - 1].items)
+            let now = a.lies_over(i, k.items)
+            if then == now { continue }
+            let all = true
+            for j in then { if !now.contains(j) { all = false } }
+            let c = a.pool[i].sh.clone()
+            hold_in(mut c, g.of(a, then))
+            // Away from what it lay on it shows by itself, within that outline.
+            c.atop = all && then.len() > 0
+            old.push(i)
+            new.push(move c)
+            where_.push(l)
+        }
+    }
+    let cur = a.cur
+    for k in 0..old.len() {
+        let n = a.alloc(new[k].clone())
+        a.cur = where_[k]
+        a.swap_in(old[k], [n])
+        for z in 0..a.sel.len() { if a.sel[z] == old[k] { a.sel[z] = n } }
+    }
+    a.cur = cur
+}

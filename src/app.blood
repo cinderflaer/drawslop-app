@@ -792,6 +792,7 @@ pub fn App.new_layer(mut a: App, name: str) {
         t += 1
     }
     a.book.layers.retain { q => q != t }
+    a.book.many.retain { q => q != t }
     let at = if a.doc.layers.len() == 0 { 0 } else { a.cur + 1 }
     let l = Layer { name: name.clone(), tex: t }
     a.doc.layers.insert(at, move l) ?? ()

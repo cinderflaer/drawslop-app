@@ -480,7 +480,7 @@ fn App.like_paper(a: App, l: u64) -> bool {
     k.blend == 0 && k.opacity > 0.999 && !k.clip && k.grain == 0 && !k.locked && !(l + 1 < a.doc.layers.len() && a.doc.layers[l + 1].clip)
 }
 /// What is selected becomes one group, on the layer of the topmost shape.
-pub fn App.group_sel(mut a: App) {
+pub fn App.group_sel(mut a: App) needs { Host } {
     let ids = a.sel_in_order()
     if ids.len() < 2 { return a.say("Select two or more lines first") }
     if a.sel_group().is_some() { return a.say("This is one group already") }
@@ -535,6 +535,7 @@ pub fn App.group_sel(mut a: App) {
         return a.say("Other paint lies in between, so this would look different. Tap again to group")
     }
     a.warned = -100000.0
+    let was = a.doc.layers.clone()
     a.mark()
     a.swap_all(far, Vec.filled(far.len(), []))
     // They leave the groups they were in.
@@ -550,6 +551,7 @@ pub fn App.group_sel(mut a: App) {
     a.cur = l
     a.nodes.clear()
     a.sel = ids.clone()
+    a.keep_inside_of(was, [])
     a.nav_new = true
     a.say(if from.len() > 0 { "$name, on ${a.doc.layers[l].name}" } else { "$name. Double tap it to change one line" })
 }

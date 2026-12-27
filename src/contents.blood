@@ -26,6 +26,8 @@ pub struct Book {
     grab: Vec<u64> = [], group: u64 = 0, title: str = "", moving: bool = false, at: f32 = 0.0, drop: Drop = Drop {}
     // The list on the screen, and a second finger on it
     z: Zone = Zone {}, more: Option<P> = .None, adding: bool = false
+    // Several layers picked, see many.blood: while `choose` every tap adds or takes away. fades: how strong they were when the slider was taken; warn: what was asked last
+    choose: bool = false, many: Vec<u64> = [], fades: Vec<(u64, f32)> = [], warn: str = ""
 }
 pub const ROW_ID: u64 = 40000
 /// Pictures of groups come after those of the home screen.
@@ -41,6 +43,8 @@ pub fn Book.shut(mut b: Book) {
     b.layers.clear()
     b.groups.clear()
     b.runs.clear()
+    b.many.clear()
+    b.choose = false
     b.peek = .None
     b.rows.clear()
     b.sig = 0
@@ -199,7 +203,9 @@ fn App.book_sel(mut a: App) {
     let l = a.layer_of(top) ?? return
     if !a.is_open(l) {
         // A whole layer taken at once needs no list.
-        if a.sel.len() == a.doc.layers[l].items.len() && a.sel.len() > 1 { return }
+        let all = a.sel.len() > 1
+        for i in a.doc.layers[l].items { if !a.book.lit[i] { all = false } }
+        if all { return }
         a.book.layers.push(a.doc.layers[l].tex)
         a.book.turn += 1
     }
@@ -273,7 +279,7 @@ fn how_many(n: u64, what: str) -> str {
     "$n ${if one { "shape" } else { "line" }}${if n == 1 { "" } else { "s" }}"
 }
 /// A row inside a layer.
-pub fn App.book_row(mut a: App, i: u64, x: f32, y: f32, w: f32) needs { Host, std.sys.Fs } {
+pub fn App.book_row(mut a: App, i: u64, x: f32, y: f32, w: f32) needs { Host, std.sys.Fs, std.tasks.Tasks } {
     let r = a.book.rows[i]
     let d = a.dpi
     let t = a.theme()
@@ -281,7 +287,9 @@ pub fn App.book_row(mut a: App, i: u64, x: f32, y: f32, w: f32) needs { Host, st
     let id = ROW_ID + i * 8
     let n = a.line_lit(r)
     let all = n > 0 && n == r.to - r.from
-    let lx = x + 10.0 * d + r.deep * 14.0 * d
+    // With several in hand a round mark stands before every row.
+    let marks = a.book.choose
+    let lx = x + 10.0 * d + r.deep * 14.0 * d + (if marks { 26.0 * d } else { 0.0 })
     let rx = x + w - 10.0 * d
     let lifted = a.book.moving && a.book.grab.len() > 0 && r.from < a.doc.layers[r.l].items.len() && a.book.grab.contains(a.doc.layers[r.l].items[r.from])
     a.box(lx, y + 1.5 * d, rx - lx, h - 3.0 * d, 8.0 * d, if all { t.on.fade(if lifted { 0.4 } else { 0.9 }) } else { if a.over(x, y, w, h) && !a.scrolling && !a.book.moving { t.field } else { t.panel.mix(t.ink, if r.deep > 1.5 { 0.06 } else { 0.03 }) } })
@@ -291,6 +299,12 @@ pub fn App.book_row(mut a: App, i: u64, x: f32, y: f32, w: f32) needs { Host, st
     let shut = r.kind == 1 && a.doc.layers[r.l].groups[r.g - 1].lock
     if gone || lifted { ink = ink.fade(0.5) }
     let mid = y + h * 0.5
+    let ticked = false
+    if marks {
+        a.tick(x + 22.0 * d, mid, all || a.has_picked(r.l), n > 0, false)
+        ticked = a.tap(id + 5, x, y, lx - x, h)
+        a.bare(id + 5)
+    }
     // The handle, the lock and the eye, from the right.
     let ex = rx - 34.0 * d
     for k in 0..3u64 { a.box(ex + 10.0 * d, mid + (k.to_f32() - 1.0) * 5.0 * d - 0.8 * d, 14.0 * d, 1.6 * d, 0.8 * d, ink.fade(0.55)) }
@@ -376,10 +390,11 @@ pub fn App.book_row(mut a: App, i: u64, x: f32, y: f32, w: f32) needs { Host, st
         a.take_row(r, true)
         return
     } }
+    if marks && (hit || ticked) { return a.take_row(r, true) }
     if hit {
         let g = if r.kind == 1 { a.doc.layers[r.l].groups[r.g - 1].id } else { 0 }
         if r.kind == 1 && a.twice(id) { return a.name_it(4, g) }
-        a.take_row(r, a.book.adding || a.shift || a.circle)
+        a.take_row(r, a.book.adding || a.shift || a.ctrl || a.circle)
     }
 }
 /// The run of a line, small.
@@ -425,14 +440,15 @@ fn App.tiny(mut a: App, id: u64, x: f32, y: f32, w: f32, h: f32, c: Col) {
     for e in v { a.line(e.0, e.1, 1.3 * a.dpi, c) }
 }
 /// Selects what a row stands for.
-fn App.take_row(mut a: App, r: Line, add: bool) {
-    let l: view Layer = a.doc.layers[r.l]
+fn App.take_row(mut a: App, r: Line, add: bool) needs { Host, std.tasks.Tasks } {
+    let l = a.doc.layers[r.l].clone()
     if l.locked { return a.say("This layer is locked") }
     if !l.visible || l.ghost { return a.say("This layer is hidden") }
     if r.g > 0 {
         if l.groups[r.g - 1].hide { return a.say("Hidden. Tap its eye to show it") }
         if l.groups[r.g - 1].lock { return a.say("Locked. Tap its lock first") }
     }
+    if add { a.part_of(r.l) } else { a.book.many.clear() }
     let ids = a.line_ids(r)
     if a.tying && a.sel.len() > 0 {
         a.tie_for = ids.clone()
@@ -460,6 +476,7 @@ fn App.take_row(mut a: App, r: Line, add: bool) {
     let had = true
     for i in ids { if !a.sel.contains(i) { had = false } }
     if had { a.sel.retain { i => !ids.contains(i) } } else { for i in ids { if !a.sel.contains(i) { a.sel.push(i) } } }
+    a.follow_pick()
 }
 /// Whether something is picked inside the open layer in hand: the copy and bin buttons are about that then, not about the layer.
 pub fn App.picked_inside(a: App) -> bool {
@@ -551,7 +568,7 @@ fn App.drop_at(a: App, my: f32) -> Drop {
     Drop { on: true, l: r.l, by: .Some(l.items[if up { r.to - 1 } else { r.from }]), over: up, into: if r.g > 0 { l.groups[r.g - 1].id } else { 0 }, y: if up { r.y } else { r.y + h }, x: x }
 }
 /// Puts shapes just over or under another one, or on top of a layer, as one step. Whole groups stay groups.
-pub fn App.move_to(mut a: App, ids: Vec<u64>, l: u64, by: Option<u64>, above: bool, into: u64) -> bool {
+pub fn App.move_to(mut a: App, ids: Vec<u64>, l: u64, by: Option<u64>, above: bool, into: u64) -> bool needs { Host } {
     let over = above
     if ids.len() == 0 || l >= a.doc.layers.len() { return false }
     if a.doc.layers[l].locked {
@@ -618,10 +635,11 @@ pub fn App.move_to(mut a: App, ids: Vec<u64>, l: u64, by: Option<u64>, above: bo
         return false
     }
     a.cur = l
+    a.keep_inside_of(before, [])
     true
 }
 /// The row in the hand, while it is dragged and when it lands. `y` is where the list starts on the screen, less how far it is scrolled.
-pub fn App.book_drag(mut a: App, x: f32, y: f32, w: f32, z: Zone) {
+pub fn App.book_drag(mut a: App, x: f32, y: f32, w: f32, z: Zone) needs { Host } {
     if a.book.grab.len() == 0 { return }
     let d = a.dpi
     let t = a.theme()
@@ -662,10 +680,8 @@ pub fn App.book_drag(mut a: App, x: f32, y: f32, w: f32, z: Zone) {
     let ids = std.mem.replace(mut a.book.grab, [])
     let q = a.book.drop
     if a.book.moving && q.on {
-        let was = a.sel.clone()
         if a.move_to(ids, q.l, q.by, q.over, q.into) {
             if q.into == 0 && a.within.is_some() { a.within = .None }
-            a.sel = move was
             a.book.own = true
             a.book.sel = 0
         }
