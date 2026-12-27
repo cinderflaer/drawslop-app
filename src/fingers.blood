@@ -55,6 +55,7 @@ pub fn App.call_back(mut a: App, e: Ev) {
         a.gest_t = q.seen
         a.gest_at = q.t
         a.gest_moved = false
+        a.palm = false
         a.was_pan = a.pan
         a.was_zoom = a.zoom
         a.was_rot = a.rot

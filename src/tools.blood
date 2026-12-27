@@ -900,6 +900,7 @@ pub fn App.press_canvas(mut a: App, e: Ev, real: bool) needs { Host, std.tasks.T
         }
         .Select => {
             if a.tying && a.sel.len() > 0 { return a.tie_at(p) }
+            if a.book.space > 0 && a.sel.len() > 0 { return a.space_tap(p) }
             if a.grad.on && a.grad_press(p) { return }
             if a.grab_bend(p, grab * 1.3) {
                 a.drag = .Bend
@@ -1462,6 +1463,7 @@ pub fn App.hands_off(mut a: App) needs { Host, std.tasks.Tasks } {
     if a.circ_on { a.circ_used = true }
     if a.pad_on { pad_done(mut a) }
     a.touches.clear()
+    a.palm = false
     a.gest = 0
     if a.drag == .Ui || a.drag == .Pan {
         a.drag = .None
@@ -1594,6 +1596,7 @@ pub fn App.event(mut a: App, e: Ev) -> bool needs { Host, std.sys.Fs, std.tasks.
                     a.was_zoom = a.zoom
                     a.was_rot = a.rot
                     a.gest_moved = false
+                    a.palm = false
                 }
                 if n > a.gest { a.gest = n }
                 a.leave_hand(e)
@@ -1612,7 +1615,7 @@ pub fn App.event(mut a: App, e: Ev) -> bool needs { Host, std.sys.Fs, std.tasks.
                 cancel(mut a)
                 if a.drag != .None { a.release_canvas(Ev { x: a.screen(a.last).x, y: a.screen(a.last).y, ..e }, false) }
             }
-            if pen && a.touches.len() > 0 {
+            if pen && (a.touches.len() > 0 || a.palm) {
                 // The hand came down just before the pen: put the page back where it was, and leave the hand out of it until it lifts.
                 if a.now - a.gest_t < 600.0 && a.pen_seen {
                     a.pan = a.was_pan
@@ -1621,6 +1624,7 @@ pub fn App.event(mut a: App, e: Ev) -> bool needs { Host, std.sys.Fs, std.tasks.
                     a.view_new = true
                 }
                 a.touches.clear()
+                a.palm = false
                 a.gest = 0
             }
             a.own_dev = e.dev
@@ -1710,9 +1714,17 @@ pub fn App.event(mut a: App, e: Ev) -> bool needs { Host, std.sys.Fs, std.tasks.
             }
             if a.ctrl || !a.shift { a.zoom_at(p, std.f32.pow(1.18, e.p)) } else {
                 // Steps of the wheel are 5 degrees; with stops they are 15, and land on them.
-                let k: f32 = if a.turn_snap > 0 { 0.2617994 } else { 0.0872665 }
-                let to = a.rot + e.p * k
-                a.turn_view(p, (if a.turn_snap > 0 { std.f32.round(to / k) * k } else { to }) - a.rot)
+                if a.turn_snap == 0 { a.turn_view(p, e.p * 0.0872665) } else {
+                    let k: f32 = 0.2617994
+                    // The other way round begins anew.
+                    if a.wheel_turn * e.p < 0.0 { a.wheel_turn = 0.0 }
+                    a.wheel_turn += e.p
+                    if std.f32.abs(a.wheel_turn) > 0.999 {
+                        let n = std.f32.floor(std.f32.abs(a.wheel_turn) + 0.001) * (if a.wheel_turn < 0.0 { -1.0 } else { 1.0 })
+                        a.wheel_turn -= n
+                        a.turn_view(p, (std.f32.round(a.rot / k) + n) * k - a.rot)
+                    }
+                }
             }
         }
         5 => {
@@ -1744,6 +1756,10 @@ pub fn App.event(mut a: App, e: Ev) -> bool needs { Host, std.sys.Fs, std.tasks.
             a.look_take()
         }
         11 => {
+            // 128: the host says that hands are taken back as soon as a pen comes near, before it is down. What this one moved is put back when it lands.
+            if (e.flags & 128) != 0 && e.dev == 2 && (a.pan.dist(a.was_pan) > 0.0 || a.zoom != a.was_zoom || a.rot != a.was_rot) {
+                for t in a.touches { if t.id == e.id { a.palm = true } }
+            }
             a.touches.retain { t => t.id != e.id }
             if a.touches.len() == 0 { a.gest = 0 }
             // The system took the pointer away and it will never lift. A pen line stays as far as it came; a touch taken back was a palm and leaves nothing.

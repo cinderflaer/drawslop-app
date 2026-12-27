@@ -43,6 +43,12 @@ test "a file from outside goes where its kind belongs" {
         let _ = try std.sys.Fs.write_atomic(ai, "nothing")
         a.take_file(ai, false)
         assert strokes(a) == 2 && a.presets.len() == brushes && !a.toast.is_empty()
+        // A picture is taken for a picture, also one from a phone or the web. This host reads none.
+        for e in ["png", "TIFF", "gif", "webp", "HEIC", "heif"] {
+            a.toast = ""
+            a.take_file("${a.data}/Seen.$e", false)
+            assert strokes(a) == 2 && a.toast == "Could not read that photo"
+        }
         // A drawing is opened in place of the one that was there.
         let b = desk_of("handed-other")
         daub(mut b, 40.0)

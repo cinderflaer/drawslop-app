@@ -105,6 +105,28 @@ pub fn App.resized(mut a: App, w: f32, h: f32) needs { Host, std.tasks.Tasks } {
     a.view_new = true
     a.frames = 3
 }
+/// The window moved to a screen with another scale. The page goes along with the interface: the same part of it is seen, as large as before beside the buttons.
+pub fn App.rescaled(mut a: App, scale: f32, w: f32, h: f32) needs { Host, std.tasks.Tasks } {
+    if scale <= 0.0 || a.dpi <= 0.0 || scale == a.dpi { return }
+    a.hands_off()
+    let r = scale / a.dpi
+    a.dpi = scale
+    a.w = a.w * r
+    a.h = a.h * r
+    a.zoom = a.zoom * r
+    a.pan = a.pan.mul(r)
+    let k = a.keep_view
+    k.w = k.w * r
+    k.h = k.h * r
+    k.zoom = k.zoom * r
+    k.zoom1 = k.zoom1 * r
+    k.pan1 = k.pan1.mul(r)
+    a.keep_view = k
+    a.view_new = true
+    a.frames = 3
+    // The window seldom grows by exactly as much.
+    a.resized(w, h)
+}
 /// Shows only the drawing, or everything again. Real full screen where the host has that.
 pub fn App.full_screen(mut a: App) needs { Host } {
     if a.zen {

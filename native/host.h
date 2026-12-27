@@ -3,7 +3,7 @@
 #include <stdint.h>
 #include <stddef.h>
 // kind 13: a typed character, in key (8 rubs out, 13 is return, 27 when the keyboard was put away). ds_typing(1) says the app wants text: show a keyboard where there is none; 2 is the same for a name, with Done in place of Search.
-// kind 1 down 2 move 3 up 4 wheel 5 key down 6 key up 8 size 9 close 10 hover 11 cancel 12 app goes to the background 14 nothing hovers any more (a pen or mouse out of reach). Kind 10 brings the pen's tilt along as well.
+// kind 1 down 2 move 3 up 4 wheel 5 key down 6 key up 8 size 9 close 10 hover 11 cancel 12 app goes to the background 14 nothing hovers any more (a pen or mouse out of reach). Kind 10 brings the pen's tilt along as well. Flag 128 with kind 11: this system takes a hand back before the pen is down.
 typedef struct { uint32_t kind, dev, id, flags, key, t; float x, y, p, tx, ty, tw; } DsEv;
 // int32_t ds_fullscreen(void): a real full screen where windows exist, and 1; 0 where the app has the whole screen anyway: it then hides its interface.
 typedef struct { float x, y, u, v, a, w, t; uint32_t s; } DsVtx;
@@ -12,6 +12,7 @@ typedef struct { float c0[4], c1[4]; float mat, scale, amount, angle, soft, roug
 // 9 everything before it in the layer turns into grain, row = how: see burn_row() in src/layer_grain.blood
 // 7 dabs of a mixing or smudging brush: t is the state it carries, see native/shaders.hlsl.h
 // 6 outline edges, nonzero winding: instance i is the triangle (uv of i, pos of i, pos of i+1), skipped where w = 0; the kind 2 after it paints the inside.
+// 10 begins a group that keeps its own ground: the next `count` draws are painted on an empty sheet, and that is laid over what is there.
 // src 2 = part of what is live, but its vertices are the kept ones. src 1 = live vertices, always after the layer's committed draws. row = shape row of a dab stroke (top bit: its finish needs mips, next bit: it blends with what is under it), ver tells rebuilt shapes apart, more = 1: only where the layer has paint already, 2: only within the outline before it (kind 8, edges as in kind 6, always kept vertices), cost = dab area / 256, x0..y1 = world bounds.
 // src 1 with ver above 0: the dabs are run ver - 1, handed over by ds_run, and start counts for nothing.
 // void ds_run(uint32_t slot, uint32_t from, const DsVtx *v, size_t n): what run `slot` holds from dab `from` on; the ones before it stay and never change any more.

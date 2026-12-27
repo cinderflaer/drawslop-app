@@ -81,6 +81,7 @@ fn draw(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
     if a.out_go > 0 || a.job.on { a.export_run() }
     a.sync_photo()
     a.sync_skin()
+    a.space_step()
     a.fence_idle()
     a.pour_idle()
     a.sync_sheet(false)
@@ -612,6 +613,7 @@ priv fn rounds(mut a: App, mut info: GInfo, out: std.sync.Channel<Job>, slow: st
             // The window moved to a screen with another scale: its letters come in another size.
             Host.glyphs(mut a.font)
             a.frames = 3
+            a.rescaled(info.scale, info.w, info.h)
         }
         a.dpi = info.scale
         a.cpu = info.cpu

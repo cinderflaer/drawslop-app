@@ -293,3 +293,40 @@ test "paint that leaves its soft ground behind is asked about, and nothing chang
         assert a.undo.len() == 1 && a.doc.layers[1].items == [base] && a.pool[a.doc.layers[0].items[1]].sh.area.len() > 0
     }
 }
+test "copied Inside paint shows inside its own ground where it is pasted, and next to the first" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        for way in 0..3u64 {
+            let (a, base, top) = soft_inside()
+            a.doc.layers[1].items = [base, top]
+            a.sel = [base, top]
+            if way == 0 { a.copy_sel() }
+            if way == 1 { a.cut_sel() }
+            // Near by, so that the copy lies on the first one too.
+            if way == 2 {
+                a.zoom = 8.0
+                a.duplicate_sel()
+            } else {
+                a.cur = 0
+                a.paste_sel()
+            }
+            let l: u64 = if way == 2 { 1 } else { 0 }
+            let g = a.doc.layers[l].group_with(a.sel[1]) ?? 99
+            assert a.doc.layers[l].groups[g].own && a.doc.layers[l].groups[g].items == a.sel && a.pool[a.sel[1]].sh.atop && a.undo.len() == (if way == 1 { 2 } else { 1 }) && sound(a)
+        }
+        // Without its ground it is asked about, and the second time held by the outline.
+        let (a, base, top) = soft_inside()
+        a.sel = [top]
+        a.copy_sel()
+        a.cur = 0
+        a.paste_sel()
+        assert a.undo.len() == 0 && a.doc.layers[0].items.len() == 1 && a.sel == [top]
+        a.cur = 0
+        a.paste_sel()
+        assert a.undo.len() == 1 && !a.pool[a.sel[0]].sh.atop && a.pool[a.sel[0]].sh.area.len() > 0
+        // On its own layer it stays what it is.
+        a.cur = 1
+        a.paste_sel()
+        assert a.pool[a.sel[0]].sh.atop || a.pool[a.sel[0]].sh.area.len() > 0
+        let _ = base
+    }
+}

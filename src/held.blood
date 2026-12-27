@@ -108,51 +108,255 @@ fn App.held_sign(mut a: App, i: u64, x: f32, y: f32, h: f32, left: f32) -> bool 
 }
 
 // ---- Changing it
-/// The small list that a tap on the sign opens, for what is picked.
+/// The button Show inside: the same list for what is picked, or else for the whole layer, or several.
+fn App.ask_held(mut a: App, y: f32) {
+    a.book.ask_all = a.many_layers().len() > 0 || !a.wide() && !a.picked_inside()
+    if !a.book.ask_all && a.sel.len() == 0 { return a.say("Tap the layers you want first") }
+    a.book.ask = .Some(y)
+}
+/// The layers the list is about, when it is about whole ones.
+fn App.asked_layers(a: App) -> Vec<u64> { if a.wide() { a.many_layers() } else { [a.cur] } }
+/// How all of these are held; 9 when they are not alike.
+fn App.all_held(a: App, ids: [u64]) -> u64 {
+    let how: u64 = 9
+    for k in 0..ids.len() {
+        let q = hold_of(a.pool[ids[k]].sh)
+        if k > 0 && q != how { return 9 }
+        how = q
+    }
+    how
+}
+/// The small list that says how something is held, for what is picked or whole layers.
 fn App.held_menu(mut a: App, x: f32, own: f32) needs { Host, std.tasks.Tasks } {
     let .Some(y0) = a.book.ask else { return }
-    let how: u64 = 0
-    let n: u64 = 0
-    for i in a.sel {
-        let q = hold_of(a.pool[i].sh)
-        if n > 0 && q != how { how = 9 } else { if n == 0 { how = q } }
-        n += 1
-    }
-    if n == 0 {
+    let all = a.book.ask_all
+    let ls = if all { a.asked_layers() } else { [] }
+    if all && ls.len() == 0 || !all && a.sel.len() == 0 {
         a.book.ask = .None
         return
     }
+    let how: u64 = 9
+    if all {
+        let clips = true
+        let ids: Vec<u64> = []
+        for l in ls {
+            if !a.doc.layers[l].clip { clips = false }
+            ids.append_copy(a.free_items(l))
+        }
+        // What shows on paint in the layer is an affair of the layer itself.
+        let q = a.all_held(ids)
+        how = if clips { HELD_LAYER } else { if q == HELD_MASK || q == HELD_AREA { q } else { 0 } }
+    } else { how = a.all_held(a.sel) }
     let d = a.dpi
     let t = a.theme()
     let w = 236.0 * d
     let rh = 46.0 * d
-    let rows: u64 = if how == HELD_AREA { 4 } else { 3 }
-    let h = rh * rows.to_f32() + 12.0 * d
+    let h = rh * 4.0 + 12.0 * d
     let bx = a.beside(x, w, own)
     let y = clampf(y0 - 20.0 * d, a.top() + 10.0 * d, fmax(a.h - h - 12.0 * d, a.top() + 10.0 * d))
     a.level = 6
     a.panel(bx, y, w, h)
-    let names: [str; 4] = ["Free", "Inside the layer", "Mask", "Inside an area"]
-    let says: [str; 4] = ["Shows everywhere", "Only on the paint below it", "Only inside one shape: tap that next", "Stays in the space it was painted in"]
+    let names: [str; 4] = ["Free", if all { "Clipped to the layer below" } else { "Inside the layer" }, "Mask", "Inside an area"]
+    let says: [str; 4] = ["Shows everywhere", if all { "Only where that has paint" } else { "Only on the paint below it" }, "Only inside one shape: tap that next", "Only in a closed space: tap that next"]
     let is: [u64; 4] = [0, HELD_LAYER, HELD_MASK, HELD_AREA]
-    for k in 0..rows {
+    for k in 0..4u64 {
         let ry = y + 6.0 * d + rh * k.to_f32()
         let on = is[k] == how
         if on || a.over(bx, ry, w, rh) { a.box(bx + 6.0 * d, ry + 1.0 * d, w - 12.0 * d, rh - 2.0 * d, 8.0 * d, if on { t.on } else { t.field }) }
         let ink = if on { rgb(0xffffff) } else { t.ink }
         a.text(1, bx + 16.0 * d, ry + 16.0 * d, names[k], ink)
         a.text(3, bx + 16.0 * d, ry + 32.0 * d, says[k], ink.fade(0.75))
-        let hit = a.tap(3721 + k, bx, ry, w, rh)
-        a.reads(3721 + k, names[k])
+        let id = if k == 1 && all { 3725 } else { 3721 + k }
+        let hit = a.tap(id, bx, ry, w, rh)
+        a.reads(id, names[k])
         if hit {
             a.book.ask = .None
-            if k == 0 { a.hold_by(0) }
-            if k == 1 { a.hold_by(HELD_LAYER) }
-            if k == 2 && !a.tying { a.tie_ask() }
+            if all && k < 2 { a.hold_layers(ls, k == 1) } else { if !all || a.take_held(ls) {
+                a.tying = false
+                a.book.space = 0
+                if k == 0 { a.hold_by(0) }
+                if k == 1 { a.hold_by(HELD_LAYER) }
+                if k == 2 { a.tie_ask() }
+                if k == 3 {
+                    a.book.space = 1
+                    a.say("Now tap the closed space it should stay in")
+                }
+            } }
         }
     }
     // A tap anywhere else closes it.
     if a.press && !a.over(bx, y, w, h) { a.book.ask = .None }
+}
+/// Everything that can be picked on these layers, to be masked or kept in a space. False when that can't be.
+fn App.take_held(mut a: App, ls: Vec<u64>) -> bool needs { Host, std.tasks.Tasks } {
+    let v: Vec<Chosen> = [Chosen { l: ls[0], whole: true }]
+    if a.wide() { v = a.parts() }
+    if a.cannot(v) { return false }
+    let ids: Vec<u64> = []
+    for p in v {
+        if !a.doc.layers[p.l].visible || a.doc.layers[p.l].ghost {
+            a.say("${a.doc.layers[p.l].name} is hidden. Show it first")
+            return false
+        }
+        ids.append_copy(if p.whole { a.free_items(p.l) } else { p.ids.clone() })
+    }
+    if ids.len() == 0 {
+        a.say("There is nothing on this layer yet")
+        return false
+    }
+    a.chosen_done(a.layer_of(ids[ids.len() - 1]) ?? a.cur)
+    a.sel = move ids
+    a.bend = Bend {}
+    a.tool = .Select
+    a.book.own = true
+    true
+}
+/// Clips whole layers to the one below, or lets them go: of that, of a mask on all of it, and of a space all of it was put in.
+fn App.hold_layers(mut a: App, ls: Vec<u64>, clip: bool) needs { Host, std.tasks.Tasks } {
+    for l in ls { if a.doc.layers[l].locked { return a.say("${a.doc.layers[l].name} is locked. Tap the lock below first") } }
+    if clip && ls[0] == 0 { return a.say("There is no layer below ${a.doc.layers[0].name}") }
+    let before = a.undo.len()
+    a.mark()
+    for l in ls { a.doc.layers[l].clip = clip }
+    a.touch()
+    if clip { return a.say("Shows only where the layer below has paint") }
+    let was = a.sel.clone()
+    let cur = a.cur
+    for l in ls {
+        a.cur = l
+        let ids = a.free_items(l)
+        let q = a.all_held(ids)
+        if q != HELD_MASK && q != HELD_AREA { continue }
+        a.sel = move ids
+        a.hold_by(0)
+    }
+    a.one_step(before)
+    a.cur = cur
+    a.sel = []
+    for i in was { if a.layer_of(i) is .Some(_) { a.sel.push(i) } }
+    a.say("Shows everywhere now")
+}
+
+// ---- A closed space, afterwards
+/// The tap that says which space is meant.
+fn App.space_tap(mut a: App, p: P) {
+    a.book.space = 2
+    a.fence.skip.clear()
+    a.book.space_at = p
+    a.frames = 3
+}
+/// The picked shapes that close a space in themselves: a layer can hold its outline and what belongs in it.
+fn App.loops(a: App) -> Vec<u64> {
+    let v: Vec<u64> = []
+    for i in a.sel {
+        let s: view Shape = a.pool[i].sh
+        if s.fill {
+            v.push(i)
+            continue
+        }
+        if erases(s) || !s.stroke || s.paths.len() == 0 { continue }
+        let n = s.paths[0].a.len()
+        if n < 3 { continue }
+        if s.paths[0].closed || s.paths[0].a[0].p.dist(s.paths[0].a[n - 1].p) < s.brush.size * 1.5 { v.push(i) }
+    }
+    v
+}
+/// Looks for that space, a few milliseconds a frame, and puts what is picked in it.
+pub fn App.space_step(mut a: App) needs { Host, std.tasks.Tasks } {
+    if a.book.space < 2 { return }
+    if a.sel.len() == 0 {
+        a.book.space = 0
+        a.fence.skip.clear()
+        return
+    }
+    a.frames = 3
+    let last = a.book.space == 3
+    let loops = if last { a.loops() } else { [] }
+    if a.fence.skip.len() == 0 {
+        // What is picked closes nothing in: it is to be inside.
+        a.fence.skip = a.ticked(a.sel)
+        for i in loops { a.fence.skip[i] = false }
+    }
+    if !a.fence_step(8.0) { return }
+    let cur = a.cur
+    a.cur = a.layer_of(a.sel[a.sel.len() - 1]) ?? cur
+    let r = a.area_at(a.book.space_at)
+    a.cur = cur
+    a.fence.skip.clear()
+    if r.0.len() == 0 {
+        if !last { if a.loops().len() > 0 && a.loops().len() < a.sel.len() {
+            a.book.space = 3
+            return
+        } }
+        a.book.space = 0
+        return a.say("Nothing closes this spot in, so everything stays as it was")
+    }
+    a.book.space = 0
+    a.hold_space(r.0, r.1, loops)
+}
+/// Keeps what is picked within these outlines, but for `stay`, which makes them. One hold at a time: a mask goes. But in a whole layer what is held inside it keeps its look.
+fn App.hold_space(mut a: App, rings: Vec<Vec<P>>, grow: f32, stay: Vec<u64>) needs { Host, std.tasks.Tasks } {
+    let whole = a.only_whole()
+    let one = a.all_held(a.sel)
+    let old: Vec<u64> = []
+    let new: Vec<Shape> = []
+    let wet = false
+    let wide = if grow > 0.0 { wider(rings, grow) } else { rings.clone() }
+    for i in a.sel {
+        let s = a.pool[i].sh.clone()
+        if erases(s) || is_gap(s) || s.burn.len() > 0 || stay.contains(i) { continue }
+        if s.stroke && !can_area(s.brush) {
+            wet = true
+            continue
+        }
+        let inner = whole && one == 9
+        if s.tied > 0 {
+            // Its mask goes, or stays as it looks now.
+            if !inner {
+                s.area = s.own.clone()
+                s.bit = s.own_bit
+            }
+            s.own = []
+            s.own_bit = false
+            s.tied = 0
+            s.grow = 0.0
+        }
+        if !inner {
+            s.atop = false
+            if !s.bit { s.area = [] }
+        }
+        if s.area.len() == 0 {
+            s.area = rings.clone()
+            s.grow = grow
+            s.bit = false
+        } else { hold_in(mut s, wide) }
+        old.push(i)
+        new.push(move s)
+    }
+    if old.len() == 0 { return a.say(if wet { "Live water can't be kept in a space" } else { "There is nothing here to keep in a space" }) }
+    a.mark()
+    let out = a.alloc_all(move new)
+    a.swap_ones(old, out)
+    let to: Map<u64, u64> = Map.new()
+    for k in 0..old.len() { to.insert(old[k], out[k]) }
+    for z in 0..a.sel.len() { if to.lookup(a.sel[z]) is .Some(n) { a.sel[z] = n } }
+    a.book.own = true
+    a.nav_new = true
+    a.say(if a.nothing_shows(out) { "Nothing of it lies in that space. Move it there, or take it back with Undo" } else { if wet { "Stays in this space now, but for the live water: that can't be kept" } else { "Stays in this space, also when the lines around it move" } })
+}
+/// Whether nothing at all is left to see of these, after what they are kept in.
+fn App.nothing_shows(a: App, ids: [u64]) -> bool {
+    let any = false
+    for i in ids {
+        let s: view Shape = a.pool[i].sh
+        if erases(s) || smears(s) || is_gap(s) || s.burn.len() > 0 { continue }
+        if s.area.len() == 0 { return false }
+        any = true
+        let b = bounds(s.area)
+        if b.0.x > a.pool[i].hi.x || b.1.x < a.pool[i].lo.x || b.0.y > a.pool[i].hi.y || b.1.y < a.pool[i].lo.y { continue }
+        for r in a.rings_of([i]) { if std.f32.abs(area(r)) > 0.5 { return false } }
+    }
+    any
 }
 /// Lets what is picked show everywhere, or only on the paint of its layer. One step to undo.
 fn App.hold_by(mut a: App, how: u64) needs { Host, std.tasks.Tasks } {

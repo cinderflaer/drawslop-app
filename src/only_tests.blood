@@ -123,6 +123,25 @@ test "the page stops at quarter and half quarter turns" {
         assert stops > 12 && stops < 19 && near(a.rot, 3.1415927, 0.001)
     }
 }
+test "the wheel turns the page by stops, also in the small parts a touchpad sends" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = App { w: 1200.0, h: 800.0, turn_snap: 45 }
+        a.doc = Doc { w: 400.0, h: 400.0 }
+        a.new_layer("One")
+        a.fit_view()
+        let _ = a.event(Ev { kind: 4, flags: 16, x: 600.0, y: 420.0, p: 1.0 })
+        assert near(a.rot, 0.2617994, 0.0001)
+        for i in 0..9u64 { let _ = a.event(Ev { kind: 4, flags: 16, x: 600.0, y: 420.0, p: 0.1 }) }
+        assert near(a.rot, 0.2617994, 0.0001)
+        let _ = a.event(Ev { kind: 4, flags: 16, x: 600.0, y: 420.0, p: 0.1 })
+        assert near(a.rot, 0.5235988, 0.0001)
+        for i in 0..20u64 { let _ = a.event(Ev { kind: 4, flags: 16, x: 600.0, y: 420.0, p: -0.1 }) }
+        assert near(a.rot, 0.0, 0.0001)
+        a.turn_snap = 0
+        let _ = a.event(Ev { kind: 4, flags: 16, x: 600.0, y: 420.0, p: 0.1 })
+        assert near(a.rot, 0.0087266, 0.0001)
+    }
+}
 test "two fingers that turn on the spot turn the page" {
     provide { Host, std.sys.Host, std.tasks.PoolTasks } {
         let a = App { w: 1200.0, h: 800.0, turn_snap: 90 }
