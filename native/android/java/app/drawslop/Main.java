@@ -13,51 +13,69 @@ import android.view.inputmethod.*;
 import android.widget.*;
 import java.io.*;
 import java.nio.ByteBuffer;
+import java.security.MessageDigest;
 import java.util.*;
 
 /** The one screen of Drawslop. Everything seen is drawn by native code; this passes on pen, fingers and keys, and asks Android for files, pictures and letters. */
 public class Main extends Activity implements SurfaceHolder.Callback {
     static { System.loadLibrary("drawslop"); }
     native void start(String dir, float scale, String script, boolean keep);
-    native void window(Surface s, int w, int h);
-    native void away(boolean y);
+    native void window(Surface s, int w, int h, float scale);
+    native void away(int how);
+    native void ended(String list, String version, String crash);
+    native void floor(float mb, float test);
     native void points(int kind, int dev, int id, int flags, float[] v, long[] t, int n);
     native void key(int kind, int k, int flags);
     native void answer(String path);
     native void hand(String path);
+    /** From now on this is the screen that is asked for files and letters. */
+    native void takeOver();
     /** Everything written so far reaches the disk. */
     static native void settle();
 
-    static boolean started;
+    /** started: a screen was made in this process. begun: native code runs. now: the newest screen. */
+    static boolean started, begun;
+    static Main now;
     static final String[] EXT = {"slop", "slop", "svg", "png", "svg", "png", "slopbrush", "slopbrush", "pdf", "jpg", "ai"};
     Canvas_ view;
     File docs;
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
-        // Native code runs once per process: a second screen in the same process starts it afresh.
-        if (started) { finish(); startActivity(new Intent(this, Main.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); android.os.Process.killProcess(android.os.Process.myPid()); return; }
-        started = true;
+        // Native code runs once per process. When Android throws the screen away behind a picker or another app and makes a new one, that one takes over, as
+        // a scene does on the iPad: the drawing stays as it is, and what was picked still arrives. Only after lost graphics everything starts afresh.
+        Main was = now;
+        if (started && (lost > 0 || !begun)) { finish(); startActivity(afresh()); android.os.Process.killProcess(android.os.Process.myPid()); return; }
+        started = true; now = this;
         getWindow().setDecorFitsSystemWindows(false);
-        getWindow().getAttributes().layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        getWindow().getAttributes().layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER; // no button under a camera
         view = new Canvas_(this);
         view.getHolder().addCallback(this);
-        FrameLayout all = new FrameLayout(this); all.addView(view); setContentView(all);
+        FrameLayout all = new FrameLayout(this); all.addView(view); all.setBackgroundColor(0xff1c1c1c); setContentView(all);
+        // With another app beside it Android keeps its bars on the screen: the drawing and its buttons then lie between them.
+        all.setOnApplyWindowInsetsListener((v, w) -> { Insets i = isInMultiWindowMode() ? w.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout()) : Insets.NONE; all.setPadding(i.left, i.top, i.right, i.bottom); return w; });
         // As on the iPad: it stays on while one looks at the drawing.
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         view.requestFocus();
         docs = new File(getFilesDir(), "Drawslop");
         docs.mkdirs();
-        DisplayMetrics m = new DisplayMetrics();
-        getWindowManager().getDefaultDisplay().getRealMetrics(m);
-        // As large to the eye as on the iPad, where a point is 1/132 of an inch.
-        float ppi = m.xdpi > 60 && m.xdpi < 700 ? m.xdpi : m.densityDpi;
-        float scale = Math.max(1f, Math.round(ppi / 132f * 20) / 20f);
-        files = new Files(this, docs);
-        watchAgain();
+        if (was == null) { files = new Files(getApplicationContext(), docs); watchAgain(); }
+        else {
+            files = was.files; takeOver(); view.next = was.view.next; // touches go on being counted: no number comes twice
+            if (was.view.typing) key(13, 27, 0); // the keyboard went with the old screen
+            // A question of our own went with it too, a picker did not: its answer comes to this screen.
+            if (asking && (b == null || !picking)) reply(null);
+        }
         // Not again when Android brings the app back: that file was taken in the first time.
         if (b == null && (getIntent().getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) opened(getIntent());
-        Runnable go = () -> start(docs.getPath(), scale, getIntent().getStringExtra("script"), getIntent().getBooleanExtra("keep", false));
+        if (was != null) return;
+        Runnable go = () -> {
+            begun = true;
+            ended(Ends.list(this), Ends.version(this), getIntent().getStringExtra("script") == null ? null : getIntent().getStringExtra("crash"));
+            lostBefore(getIntent().getIntExtra("lost", 0));
+            floor(Ends.floor(this), getIntent().getFloatExtra("left", 0));
+            start(docs.getPath(), scale(0, 0), getIntent().getStringExtra("script"), getIntent().getBooleanExtra("keep", false));
+        };
         List<String> todo = files.packed();
         if (todo.isEmpty()) { go.run(); return; }
         // The app reads its brushes when it starts, so it starts once they are there.
@@ -67,26 +85,69 @@ public class Main extends Activity implements SurfaceHolder.Callback {
             runOnUiThread(() -> { all.removeView(t); view.requestFocus(); go.run(); if (!ok) Toast.makeText(this, "Not all brushes could be unpacked. Is the tablet full? The rest follows at the next start.", Toast.LENGTH_LONG).show(); });
         }).start();
     }
+    /** The same screen in a new process. After lost graphics it also says how often that was in a row; a test then goes on with its second script. */
+    static int lost;
+    Intent afresh() {
+        Intent i = new Intent(this, Main.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); if (lost == 0) return i;
+        String after = getIntent().getStringExtra("after"); if (after != null) i.putExtra("script", after).putExtra("keep", true);
+        return i.putExtra("lost", lost);
+    }
+    void again(int n) { lost = n; runOnUiThread(this::recreate); }
+    native void lostBefore(int n);
     Files files;
     @Override public void onWindowFocusChanged(boolean on) {
         super.onWindowFocusChanged(on);
         WindowInsetsController c = getWindow().getInsetsController();
         if (on && c != null) { c.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE); c.hide(WindowInsets.Type.systemBars()); }
     }
-    @Override protected void onPause() { super.onPause(); away(true); }
-    @Override protected void onResume() { super.onResume(); away(false); }
-    @Override public void onBackPressed() { if (view.typing) typing(0); else key(5, 27, 0); }
+    // See native/android/leave.h.
+    @Override protected void onStart() { super.onStart(); away(3); }
+    @Override protected void onResume() { super.onResume(); away(1); }
+    @Override protected void onPause() { super.onPause(); if (now == this) away(2); }
+    @Override protected void onStop() { super.onStop(); if (now == this) away(4); }
+    @Override public void onLowMemory() { super.onLowMemory(); away(5); }
+    /** Higher levels are for apps that are off the screen: this one saved when it left. */
+    @Override public void onTrimMemory(int level) { super.onTrimMemory(level); if (level >= TRIM_MEMORY_RUNNING_LOW && level < TRIM_MEMORY_UI_HIDDEN) away(5); }
+    @Override public void onBackPressed() { if (view.typing) { typing(0); key(13, 27, 0); } else key(5, 27, 0); }
     @Override public void surfaceCreated(SurfaceHolder h) {}
-    @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int t) { window(h.getSurface(), w, t); }
-    @Override public void surfaceDestroyed(SurfaceHolder h) { window(null, 0, 0); }
+    @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int t) { fastest(h.getSurface()); window(h.getSurface(), w, t, scale(w, t)); }
+    @Override public void surfaceDestroyed(SurfaceHolder h) { if (now == this) window(null, 0, 0, 0); }
+    @Override public void onConfigurationChanged(android.content.res.Configuration c) { super.onConfigurationChanged(c); if (view != null) view.requestApplyInsets(); }
+    /** Dots per point: as large to the eye as on the iPad, where a point is 1/132 of an inch. The panels need 600 points each way, as on Windows: in a window with less everything gets smaller, down to about half. */
+    float scale(int w, int h) {
+        DisplayMetrics m = new DisplayMetrics(); getWindowManager().getDefaultDisplay().getRealMetrics(m);
+        float ppi = (float) Math.sqrt(m.xdpi * m.ydpi); // the same however it is turned
+        if (!(ppi > 60 && ppi < 700)) ppi = m.densityDpi;
+        float z = Math.round(ppi / 132f * 20) / 20f, least = (float) Math.floor(Math.min(w, h) / 600f * 20) / 20f; // in steps: new letters are made for each
+        return Math.max(1f, least > 0 && least < z ? Math.max(least, z * .55f) : z);
+    }
+    /** Asks for all the pictures a second this screen can show, as on the iPad; Android may otherwise stay at 60. */
+    void fastest(Surface s) {
+        Display d = getWindowManager().getDefaultDisplay(); Display.Mode now = d.getMode(); float hz = now.getRefreshRate();
+        for (Display.Mode m : d.getSupportedModes()) if (m.getPhysicalWidth() == now.getPhysicalWidth() && m.getPhysicalHeight() == now.getPhysicalHeight()) hz = Math.max(hz, m.getRefreshRate());
+        if (s.isValid()) s.setFrameRate(hz, Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+    }
 
+    /** With its side button held, an S Pen on a Samsung tablet can send actions of its own, 211 to 214: down, up, move and cancel, in the order of the usual 0 to 3.
+     *  They are made usual ones here, before any view sees them: a view gets nothing of a touch that does not begin with the usual down. */
+    boolean side;
+    @Override public boolean dispatchTouchEvent(MotionEvent e) {
+        int a = e.getAction(); side = a >= 211 && a <= 214; if (side) e.setAction(a - 211);
+        try { return super.dispatchTouchEvent(e); } finally { side = false; }
+    }
     class Canvas_ extends SurfaceView {
-        boolean typing, done;
-        final int[] ids = new int[64];
+        boolean typing, done, up; // up: the keyboard on the screen was seen
+        int accent; // of a key that waits for its letter
+        String mid = ""; // the word a keyboard is still working on, as far as the app has it
+        final int[] ids = new int[96]; // 32 each for mouse, pen and fingers: a pen and a finger can both be number 0
+        final boolean[] down = new boolean[96];
         int next;
+        long touchAt;
         final float[] v = new float[5 * 256];
         final long[] t = new long[256];
-        Canvas_(Context c) { super(c); setFocusable(true); setFocusableInTouchMode(true); setKeepScreenOn(false); setPointerIcon(PointerIcon.getSystemIcon(c, PointerIcon.TYPE_CROSSHAIR)); }
+        Canvas_(Context c) { super(c); setFocusable(true); setFocusableInTouchMode(true); setKeepScreenOn(false); setPointerIcon(PointerIcon.getSystemIcon(c, PointerIcon.TYPE_CROSSHAIR));
+            // While a name or a search is typed the whole screen counts as a text field: Android would take every drag of the pen for handwriting and cancel it here.
+            if (Build.VERSION.SDK_INT >= 33) setAutoHandwritingEnabled(false); }
         int mods(int meta) { return ((meta & (KeyEvent.META_CTRL_ON | KeyEvent.META_META_ON)) != 0 ? 8 : 0) | ((meta & KeyEvent.META_SHIFT_ON) != 0 ? 16 : 0) | ((meta & KeyEvent.META_ALT_ON) != 0 ? 32 : 0); }
         void put(MotionEvent e, int p, int at, int n) { // at: which earlier point, -1 for the newest
             boolean pen = e.getToolType(p) == MotionEvent.TOOL_TYPE_STYLUS || e.getToolType(p) == MotionEvent.TOOL_TYPE_ERASER;
@@ -100,18 +161,32 @@ public class Main extends Activity implements SurfaceHolder.Callback {
             t[n] = at < 0 ? e.getEventTime() : e.getHistoricalEventTime(at);
         }
         void send(MotionEvent e, int kind, int p) {
-            int tool = e.getToolType(p), dev = tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER ? 1 : tool == MotionEvent.TOOL_TYPE_MOUSE ? 0 : 2, i = e.getPointerId(p) & 63;
+            int tool = e.getToolType(p), dev = tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER ? 1 : tool == MotionEvent.TOOL_TYPE_MOUSE ? 0 : 2, i = dev * 32 + (e.getPointerId(p) & 31);
+            // The first of its kind on the glass: one that is still counted from before was lifted without a word.
+            if (kind == 1 && e.getActionMasked() == MotionEvent.ACTION_DOWN) { put(e, p, -1, 0); for (int k = dev * 32; k < dev * 32 + 32; k++) if (down[k]) { down[k] = false; points(11, dev, ids[k], 0, v, t, 1); } }
+            if (kind == 11 && !down[i]) return; // Android takes back a touch it never told of: with pen and finger together it does that for the new one
+            if (kind != 10) touchAt = e.getEventTime();
             if (kind == 1 || ids[i] == 0) ids[i] = ++next;
-            int f = mods(e.getMetaState()) | (tool == MotionEvent.TOOL_TYPE_ERASER ? 1 : 0) | ((e.getButtonState() & (MotionEvent.BUTTON_STYLUS_PRIMARY | MotionEvent.BUTTON_SECONDARY)) != 0 ? 2 : 0) | ((e.getButtonState() & MotionEvent.BUTTON_TERTIARY) != 0 ? 4 : 0);
+            int f = mods(e.getMetaState()) | (tool == MotionEvent.TOOL_TYPE_ERASER ? 1 : 0) | ((e.getButtonState() & (MotionEvent.BUTTON_STYLUS_PRIMARY | MotionEvent.BUTTON_SECONDARY)) != 0 || side ? 2 : 0) | ((e.getButtonState() & MotionEvent.BUTTON_TERTIARY) != 0 ? 4 : 0);
+            // Android takes fingers back as soon as a pen comes near, before it is down: 128 tells the app, which then still puts back what the hand moved.
+            if (kind == 11 && dev == 2) f |= 128;
             int n = 0, h = kind == 2 || kind == 10 ? Math.min(255, e.getHistorySize()) : 0;
             for (int k = 0; k < h; k++) put(e, p, k, n++);
             put(e, p, -1, n++);
             points(kind, dev, ids[i], f, v, t, n);
             if (kind == 3 || kind == 11) ids[i] = 0;
+            if (kind != 2 && kind != 10) down[i] = kind == 1;
         }
+        /** Whether anything touches the glass. Silent for a second does not count: Android can forget to tell that a finger was lifted. */
+        boolean touched(long now) { if (now - touchAt < 1000) for (boolean b : down) if (b) return true; return false; }
+        /** As on the iPad the sides are for drawing: Android would show its bars for a line that begins there, and take the next one for its back gesture. Not while typing: that gesture puts the keyboard away. */
+        void sides() { setSystemGestureExclusionRects(typing ? Collections.emptyList() : Collections.singletonList(new Rect(0, 0, getWidth(), getHeight()))); }
+        @Override protected void onLayout(boolean c, int l, int t, int r, int b) { super.onLayout(c, l, t, r, b); sides(); }
         @Override public boolean onTouchEvent(MotionEvent e) {
             int a = e.getActionMasked(), p = e.getActionIndex();
             if (a == MotionEvent.ACTION_DOWN) requestUnbufferedDispatch(e);
+            // The caret may move: what was typed so far stands.
+            if (a == MotionEvent.ACTION_DOWN) stands();
             if (a == MotionEvent.ACTION_DOWN || a == MotionEvent.ACTION_POINTER_DOWN) send(e, 1, p);
             else if (a == MotionEvent.ACTION_MOVE) for (int i = 0; i < e.getPointerCount(); i++) send(e, 2, i);
             // A palm that Android took for a finger is taken back.
@@ -119,7 +194,7 @@ public class Main extends Activity implements SurfaceHolder.Callback {
             else if (a == MotionEvent.ACTION_CANCEL) for (int i = 0; i < e.getPointerCount(); i++) send(e, 11, i);
             return true;
         }
-        @Override public boolean onHoverEvent(MotionEvent e) { if (e.getActionMasked() == MotionEvent.ACTION_HOVER_EXIT) points(14, 0, 1, 0, v, t, 1); else send(e, 10, 0); return true; }
+        @Override public boolean onHoverEvent(MotionEvent e) { if (e.getActionMasked() == MotionEvent.ACTION_HOVER_EXIT) points(14, 0, 1, 0, v, t, 1); else if (!touched(e.getEventTime())) send(e, 10, 0); /* else the touches tell where it is */ return true; }
         @Override public boolean onGenericMotionEvent(MotionEvent e) {
             if (e.getActionMasked() != MotionEvent.ACTION_SCROLL) return super.onGenericMotionEvent(e);
             v[0] = e.getX(); v[1] = e.getY(); v[2] = e.getAxisValue(MotionEvent.AXIS_VSCROLL); v[3] = v[4] = 0; t[0] = e.getEventTime(); points(4, 0, 1, mods(e.getMetaState()), v, t, 1); return true;
@@ -136,64 +211,131 @@ public class Main extends Activity implements SurfaceHolder.Callback {
             }
             return 0;
         }
+        /** An accent with no letter to sit on, as the sign on its key: ' then a space writes '. */
+        int alone(int u) { switch (u) { case 0xb4: return '\''; case 0xa8: return '"'; case 0x2cb: return '`'; case 0x2c6: return '^'; case 0x2dc: return '~'; } return u; }
+        /** A letter from a real keyboard. An accent of its own (^ on a French one, ' on an international one) waits for the letter it belongs to. */
+        void letter(KeyEvent e) {
+            int u = e.getUnicodeChar();
+            if ((u & KeyCharacterMap.COMBINING_ACCENT) != 0) { accent = u & KeyCharacterMap.COMBINING_ACCENT_MASK; return; }
+            if (u < 32) return;
+            if (accent != 0) { int d = KeyCharacterMap.getDeadChar(accent, u); if (d != 0) u = d; else Main.this.key(13, alone(accent), 0); if (d == accent) u = alone(u); accent = 0; }
+            Main.this.key(13, u, 0);
+        }
         @Override public boolean onKeyDown(int c, KeyEvent e) {
-            int k = vk(c); if (k == 0) return super.onKeyDown(c, e);
+            int k = vk(c); boolean sign = typing && (mods(e.getMetaState()) & 8) == 0 && e.getUnicodeChar() != 0;
+            // ; ' / and the numbers at the side are no shortcuts, but they do write.
+            if (k == 0) { if (!sign) return super.onKeyDown(c, e); stands(); letter(e); return true; }
             Main.this.key(5, k, mods(e.getMetaState()) | (e.getRepeatCount() > 0 ? 64 : 0));
-            if (typing) { int u = e.getUnicodeChar(); if (k == 8 || k == 13) Main.this.key(13, k, 0); else if (u >= 32 && (mods(e.getMetaState()) & 8) == 0) Main.this.key(13, u, 0); }
+            if (!typing || k >= 16 && k <= 18) return true;
+            if (k != 8) stands(); else if (accent == 0 && !mid.isEmpty()) mid = mid.substring(0, mid.length() - 1);
+            if (k == 8 && accent != 0) accent = 0; else if (k == 8 || k == 13) { accent = 0; Main.this.key(13, k, 0); } else if (sign) letter(e);
             return true;
         }
         @Override public boolean onKeyUp(int c, KeyEvent e) { int k = vk(c); if (k == 0) return super.onKeyUp(c, e); Main.this.key(6, k, mods(e.getMetaState())); return true; }
         @Override public boolean onKeyPreIme(int c, KeyEvent e) { if (c == KeyEvent.KEYCODE_BACK && typing) { if (e.getAction() == KeyEvent.ACTION_UP) { typing(0); Main.this.key(13, 27, 0); } return true; } return super.onKeyPreIme(c, e); }
+        /** The keyboard starts on a new word; what it wrote stays. */
+        void stands() { if (!mid.isEmpty()) { mid = ""; getSystemService(InputMethodManager.class).restartInput(this); } }
+        /** Puts this in the place of the word being typed. Letters that no field takes are left out, so that as many are taken back as were written. */
+        void write(CharSequence s) {
+            StringBuilder b = new StringBuilder();
+            for (int i = 0; i < s.length(); i++) {
+                char c = s.charAt(i); if (c == '\u2018' || c == '\u2019') c = '\''; else if (c == '\u201c' || c == '\u201d') c = '"'; else if (c == '\u2013' || c == '\u2014') c = '-';
+                if (c == '\n' || c >= 32 && c < 127 || c >= 192 && c < 384) b.append(c);
+            }
+            String to = b.toString(); int same = 0; while (same < mid.length() && same < to.length() && mid.charAt(same) == to.charAt(same)) same++;
+            for (int i = same; i < mid.length(); i++) Main.this.key(13, 8, 0);
+            for (int i = same; i < to.length(); i++) Main.this.key(13, to.charAt(i) == '\n' ? 13 : to.charAt(i), 0);
+            mid = to;
+        }
+        // Keyboards have a key of their own to put them away, which is not the back key. A look a little later: from one field to the next it goes and comes back.
+        @Override public WindowInsets onApplyWindowInsets(WindowInsets w) {
+            if (w.isVisible(WindowInsets.Type.ime())) up = true; else if (!typing) up = false; else if (up) postDelayed(this::gone, 500);
+            return super.onApplyWindowInsets(w);
+        }
+        void gone() {
+            WindowInsets w = getRootWindowInsets(); if (!typing || !up || w == null || w.isVisible(WindowInsets.Type.ime())) return;
+            up = false; typing(0); Main.this.key(13, 27, 0);
+        }
         @Override public boolean onCheckIsTextEditor() { return typing; }
         @Override public InputConnection onCreateInputConnection(EditorInfo o) {
             if (!typing) return null;
             o.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
             o.imeOptions = (done ? EditorInfo.IME_ACTION_DONE : EditorInfo.IME_ACTION_SEARCH) | EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN;
             return new BaseInputConnection(this, false) {
-                @Override public boolean commitText(CharSequence s, int p) { for (int i = 0; i < s.length(); i++) Main.this.key(13, s.charAt(i) == '\n' ? 13 : s.charAt(i), 0); return true; }
-                @Override public boolean setComposingText(CharSequence s, int p) { return commitText(s, p); }
-                @Override public boolean deleteSurroundingText(int a, int b) { for (int i = 0; i < a; i++) Main.this.key(13, 8, 0); return true; }
-                @Override public boolean performEditorAction(int a) { Main.this.key(13, 13, 0); return true; }
+                // Some keyboards send a word again with every letter, and once more when it is done: only what is different goes to the app.
+                @Override public boolean commitText(CharSequence s, int p) { write(s); mid = ""; return true; }
+                @Override public boolean setComposingText(CharSequence s, int p) { write(s); return true; }
+                @Override public boolean finishComposingText() { mid = ""; return super.finishComposingText(); }
+                @Override public boolean deleteSurroundingText(int a, int b) { for (int i = 0; i < a; i++) Main.this.key(13, 8, 0); mid = mid.substring(0, Math.max(0, mid.length() - Math.max(0, a))); return true; }
+                @Override public boolean deleteSurroundingTextInCodePoints(int a, int b) { return deleteSurroundingText(a, b); }
+                @Override public boolean performEditorAction(int a) { stands(); Main.this.key(13, 13, 0); return true; }
             };
         }
     }
 
     // ---- called by native code, on its own thread
     void typing(int on) {
-        runOnUiThread(() -> { InputMethodManager m = getSystemService(InputMethodManager.class); view.typing = on != 0; view.done = on == 2;
+        runOnUiThread(() -> { InputMethodManager m = getSystemService(InputMethodManager.class); view.typing = on != 0; view.done = on == 2; view.mid = ""; view.accent = 0; view.sides();
             if (on != 0) { view.requestFocus(); m.restartInput(view); m.showSoftInput(view, 0); } else m.hideSoftInputFromWindow(view.getWindowToken(), 0); });
     }
+    void say(String what) { runOnUiThread(() -> Toast.makeText(this, what, Toast.LENGTH_LONG).show()); }
+    /** The words of the iPad. The empty view goes, or it would lie over them as a black hole. On the newest screen: another may have taken over meanwhile. */
+    void noGraphics() {
+        runOnUiThread(() -> { begun = false; /* closed and opened again it must try afresh, also when Android kept the process: see onCreate */ TextView t = new TextView(now); t.setText("Drawslop could not start its graphics.\n\nClose the app and open it again. If that does not help, restart the tablet.\nYour drawings are safe."); t.setTextColor(0xffffffff); t.setBackgroundColor(0xff1c1c1c); t.setGravity(Gravity.CENTER); t.setTextSize(20); now.setContentView(t); });
+    }
     /** Whether native code waits for the name of a file. Not after Android ended the app behind a picker: then nobody does. */
-    volatile boolean asking;
-    void reply(String path) { asking = false; answer(path); }
-    void ask(int kind, String name) { asking = true; runOnUiThread(() -> { if (kind == 0 || kind == 2 || kind == 3 || kind == 6 || kind >= 8) save(EXT[kind], name.isEmpty() ? "Untitled" : name); else open(kind); }); }
+    static volatile boolean asking, picking; // picking: in a screen of Android's, which outlives ours
+    void reply(String path) { if (!asking) return; asking = picking = false; answer(path); }
+    void ask(int kind, String name) { asking = true; runOnUiThread(() -> { if (!asking) return; if (now.isDestroyed()) reply(null); else now.asked(kind, name); }); }
+    void asked(int kind, String name) { if (kind == 0 || kind == 2 || kind == 3 || kind == 6 || kind >= 8) save(EXT[kind], name.isEmpty() ? "Untitled" : name); else open(kind); }
     void save(String ext, String was) {
         EditText f = new EditText(this); f.setText(was); f.setSingleLine(); f.setSelectAllOnFocus(true);
         FrameLayout box = new FrameLayout(this); int q = (int) (20 * getResources().getDisplayMetrics().density); box.setPadding(q, q / 2, q, 0); box.addView(f);
-        new AlertDialog.Builder(this).setTitle("Save as").setView(box).setOnCancelListener(d -> reply(null)).setNegativeButton("Cancel", (d, i) -> reply(null)).setPositiveButton("Save", (d, i) -> {
+        AlertDialog w = new AlertDialog.Builder(this).setTitle("Save as").setView(box).setOnCancelListener(d -> reply(null)).setNegativeButton("Cancel", (d, i) -> reply(null)).setPositiveButton("Save", (d, i) -> {
             String s = f.getText().toString().replace('/', '-').trim(); while (s.startsWith(".")) s = s.substring(1); if (s.isEmpty()) s = "Untitled";
+            if (ext.equals("slop") && (s.equals("autosave") || s.equals("autosave.slop"))) s = "autosave 1"; // that file is the app's own: the next drawing would be written over this one
             String n = s; File p = new File(docs, s.endsWith("." + ext) ? s : s + "." + ext);
             if (!p.exists()) { chose(p); return; }
             new AlertDialog.Builder(this).setTitle("Replace “" + p.getName() + "”?").setCancelable(false).setNegativeButton("Rename", (e, j) -> save(ext, n)).setPositiveButton("Replace", (e, j) -> chose(p)).show();
-        }).show();
+        }).create();
+        // The keyboard comes with it, as on the iPad.
+        w.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE); w.show(); f.requestFocus();
     }
     /** Drawings and brushes: those in the app's own folder first, and a way to all other files. */
     void open(int kind) {
+        if (kind == 5) { // as on the iPad: the photos, or any file
+            new AlertDialog.Builder(this).setTitle("Choose a picture").setItems(new String[]{"Photos", "Files"}, (d, i) -> { if (i == 0) pick(kind, PHOTOS); else pick(kind); }).setOnCancelListener(d -> reply(null)).setNegativeButton("Cancel", (d, i) -> reply(null)).show();
+            return;
+        }
         File[] mine = kind == 1 || kind == 7 ? docs.listFiles(f -> f.getName().endsWith("." + EXT[kind]) && !f.getName().equals("autosave.slop")) : null; // that one is the app's own, and saving to it would damage it
         if (mine == null || mine.length == 0) { pick(kind); return; }
         Arrays.sort(mine, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
         String[] names = new String[mine.length]; for (int i = 0; i < names.length; i++) names[i] = mine[i].getName();
         new AlertDialog.Builder(this).setTitle("Open").setItems(names, (d, i) -> reply(mine[i].getPath())).setOnCancelListener(d -> reply(null)).setNegativeButton("Cancel", (d, i) -> reply(null)).setNeutralButton("Other files…", (d, i) -> pick(kind)).show();
     }
-    void pick(int kind) {
+    /** Android's own photo picker (MediaStore.ACTION_PICK_IMAGES), which also has the photos that are only in the cloud; on older tablets the gallery app. */
+    static final Intent[] PHOTOS = {new Intent("android.provider.action.PICK_IMAGES").setType("image/*"), new Intent(Intent.ACTION_PICK).setDataAndType(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image/*")};
+    /** Any file, or what `first` opens where the tablet has that. */
+    void pick(int kind, Intent... first) {
         Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(kind == 5 ? "image/*" : "*/*");
         if (kind == 4) i.putExtra(Intent.EXTRA_MIME_TYPES, new String[]{"image/svg+xml", "image/svg", "text/xml", "application/xml"});
+        picking = true;
+        for (Intent f : first) try { startActivityForResult(f, 1 + kind); return; } catch (ActivityNotFoundException e) { Log.w("drawslop", "no " + f.getAction()); }
         try { startActivityForResult(i, 1 + kind); } catch (ActivityNotFoundException e) { reply(null); }
     }
     @Override protected void onActivityResult(int req, int res, Intent d) {
         Uri u = res == RESULT_OK && d != null ? d.getData() : null; boolean waits = asking;
-        if (!waits && (u == null || req != 2)) return;
-        new Thread(() -> { String p = u == null ? null : req == 2 && waits ? files.reach(u) : files.fetch(u); if (waits) reply(p); else if (p != null) hand(p); }).start();
+        if (!waits) { if (u != null) late(req - 1, u); return; }
+        new Thread(() -> reply(u == null ? null : req == 2 ? files.reach(u) : files.fetch(u))).start();
+    }
+    /** Android ended the app behind the picker. What can only be meant in one way is still done; a picture could be for the page or for a brush, so that is asked again. */
+    void late(int kind, Uri u) {
+        new Thread(() -> {
+            String n = files.name(u).toLowerCase(Locale.ROOT);
+            boolean sure = kind == 1 || kind == 4 && n.endsWith(".svg") || kind == 7 && (n.endsWith(".slopbrush") || n.endsWith(".abr") || n.endsWith(".ai"));
+            String p = sure ? files.fetch(u) : null; if (p != null) { hand(p); return; }
+            runOnUiThread(() -> Toast.makeText(this, sure ? "Could not read that file" : "Android closed Drawslop while you were choosing. Your drawing is still here; please choose the file again.", Toast.LENGTH_LONG).show());
+        }).start();
     }
     /** Called by native code: writes a drawing back to where it was picked, see Files. */
     int put(String path, ByteBuffer data) { return files.put(path, data); }
@@ -203,49 +345,113 @@ public class Main extends Activity implements SurfaceHolder.Callback {
         Uri u = Intent.ACTION_VIEW.equals(i.getAction()) ? i.getData() : Intent.ACTION_SEND.equals(i.getAction()) ? (Uri) i.getParcelableExtra(Intent.EXTRA_STREAM) : null;
         if (u != null) new Thread(() -> { String p = files.fetch(u); if (p != null) hand(p); else runOnUiThread(() -> Toast.makeText(this, "Could not read that file", Toast.LENGTH_LONG).show()); }).start();
     }
-    /** A finished export goes to Download/Drawslop, and the share menu opens for it. */
+    /** What is to be shared goes to Download/Drawslop/Shared, and the share menu opens for it. */
     void share(String path) {
-        File f = new File(path); String type = type(path);
+        File f = new File(path);
         try {
-            Uri u = publish(f, type);
-            runOnUiThread(() -> startActivity(Intent.createChooser(new Intent(Intent.ACTION_SEND).setType(type).putExtra(Intent.EXTRA_STREAM, u).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), null)));
-        } catch (Exception e) { Log.w("drawslop", e); }
+            Uri u = publish(f);
+            runOnUiThread(() -> startActivity(Intent.createChooser(new Intent(Intent.ACTION_SEND).setType(type(path)).putExtra(Intent.EXTRA_STREAM, u).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), null)));
+        } catch (Exception e) { failed(f.getName() + " could not be shared. Is the tablet full?", e); }
     }
-    /** Puts a copy where other apps and the Files app find it: Download, Drawslop. The same name replaces the copy made before. */
-    synchronized Uri publish(File f, String type) throws IOException {
-        SharedPreferences had = getSharedPreferences("copies", 0); String was = had.getString(f.getName(), null); Uri u = was == null ? null : Uri.parse(was); OutputStream o = null;
-        if (u != null) try { o = getContentResolver().openOutputStream(u, "wt"); } catch (Exception e) { u = null; } // thrown away since
-        if (o == null) {
-            ContentValues v = new ContentValues(); v.put(MediaStore.MediaColumns.DISPLAY_NAME, f.getName()); v.put(MediaStore.MediaColumns.MIME_TYPE, type); v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Drawslop");
-            u = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v); o = getContentResolver().openOutputStream(u); had.edit().putString(f.getName(), u.toString()).apply();
+    void failed(String s, Exception e) { Log.w("drawslop", e); runOnUiThread(() -> Toast.makeText(this, s, Toast.LENGTH_LONG).show()); }
+    /** Puts a copy where other apps and the Files app find it: Download, Drawslop. The same name replaces the copy made before, unless that was renamed,
+        moved or thrown away since. What is only shared has a folder of its own, so it never replaces something that was saved. */
+    synchronized Uri publish(File f) throws IOException {
+        // Remembered are where it is, the name it got there and what was written, or nothing for that while it is being written.
+        boolean shared = "Shared".equals(f.getParentFile().getName()); String key = (shared ? "Shared/" : "") + f.getName(), place = Environment.DIRECTORY_DOWNLOADS + "/Drawslop/" + (shared ? "Shared/" : "");
+        ContentResolver r = getContentResolver(); SharedPreferences had = getSharedPreferences("copies", 0); String[] was = had.getString(key, "").split("\n", -1);
+        if (!f.canRead()) throw new FileNotFoundException(f.getPath());
+        if (!was[0].isEmpty() && there(Uri.parse(was[0]), was.length > 1 ? was[1] : f.getName(), place)) {
+            if (docs.getUsableSpace() < f.length()) throw new IOException("no room"); // the copy that is there stays whole
+            Uri u = Uri.parse(was[0]);
+            // A drawing that somebody else wrote there since stays, and this one gets a copy beside it.
+            if (!key.endsWith(".slop") || was.length < 3 || was[2].isEmpty() || was[2].equals(mark(u))) {
+                String at = u + "\n" + (was.length > 1 ? was[1] : f.getName()) + "\n"; had.edit().putString(key, at).commit();
+                try { String m = fill(u, f); had.edit().putString(key, at + m).commit(); return u; } catch (IOException | RuntimeException e) { Log.w("drawslop", e); drop(u); }
+            }
         }
-        try (OutputStream q = o; InputStream i = new FileInputStream(f)) { byte[] b = new byte[1 << 16]; for (int n; (n = i.read(b)) > 0; ) q.write(b, 0, n); }
-        return u;
+        // Other apps see it once it is whole.
+        String type = android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(f.getName().substring(f.getName().lastIndexOf('.') + 1)); // Android's own idea of it, or a second one is called "a.ai (1)"
+        ContentValues v = new ContentValues(); v.put(MediaStore.MediaColumns.DISPLAY_NAME, f.getName()); v.put(MediaStore.MediaColumns.MIME_TYPE, type == null ? "application/octet-stream" : type); v.put(MediaStore.MediaColumns.RELATIVE_PATH, place); v.put(MediaStore.MediaColumns.IS_PENDING, 1);
+        Uri u = r.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v); if (u == null) throw new IOException("no place in Download");
+        String m; try { m = fill(u, f); v.clear(); v.put(MediaStore.MediaColumns.IS_PENDING, 0); r.update(u, v, null, null); } catch (IOException | RuntimeException e) { drop(u); throw e; }
+        had.edit().putString(key, u + "\n" + files.name(u) + "\n" + m).commit(); return u;
     }
+    boolean there(Uri u, String name, String place) {
+        try (android.database.Cursor q = getContentResolver().query(u, new String[]{MediaStore.MediaColumns.DISPLAY_NAME, MediaStore.MediaColumns.RELATIVE_PATH, MediaStore.MediaColumns.IS_TRASHED}, null, null, null)) {
+            return q != null && q.moveToFirst() && name.equals(q.getString(0)) && place.equalsIgnoreCase(q.getString(1)) && q.getInt(2) == 0;
+        } catch (RuntimeException e) { Log.w("drawslop", e); return false; }
+    }
+    /** Copies it there and tells its mark, the same as mark() makes of the file afterwards. */
+    String fill(Uri u, File f) throws IOException {
+        MessageDigest d = digest();
+        try (InputStream i = new FileInputStream(f); OutputStream o = getContentResolver().openOutputStream(u, "wt")) { if (o == null) throw new IOException("not to be opened"); byte[] b = new byte[1 << 16]; for (int n; (n = i.read(b)) > 0; ) { o.write(b, 0, n); d.update(b, 0, n); } }
+        return hex(d);
+    }
+    /** What is there now, null when it can not be read. */
+    String mark(Uri u) {
+        try (InputStream i = getContentResolver().openInputStream(u)) { MessageDigest d = digest(); byte[] b = new byte[1 << 16]; for (int n; (n = i.read(b)) > 0; ) d.update(b, 0, n); return hex(d); } catch (IOException | RuntimeException e) { Log.w("drawslop", e); return null; }
+    }
+    static MessageDigest digest() { try { return MessageDigest.getInstance("SHA-256"); } catch (java.security.NoSuchAlgorithmException e) { throw new IllegalStateException(e); } }
+    static String hex(MessageDigest d) { StringBuilder h = new StringBuilder(); for (byte b : d.digest()) h.append(String.format("%02x", b)); return h.toString(); }
+    void drop(Uri u) { try { getContentResolver().delete(u, null, null); } catch (RuntimeException e) { Log.w("drawslop", e); } }
     static String type(String path) { return path.endsWith(".png") ? "image/png" : path.endsWith(".jpg") ? "image/jpeg" : path.endsWith(".pdf") ? "application/pdf" : path.endsWith(".svg") ? "image/svg+xml" : "application/octet-stream"; }
     /** Files saved under a name of the user's choice are copied out as soon as they are complete. */
-    final Set<String> chosen = Collections.synchronizedSet(new HashSet<>());
-    FileObserver watch;
+    static final Set<String> chosen = Collections.synchronizedSet(new HashSet<>());
+    static FileObserver watch;
     void chose(File p) { chosen.add(p.getName()); watch(); reply(p.getPath()); }
     void watch() {
         if (watch != null) return;
-        watch = new FileObserver(docs, FileObserver.CLOSE_WRITE | FileObserver.MOVED_TO) { @Override public void onEvent(int e, String n) { if (n != null && chosen.contains(n)) try { publish(new File(docs, n), type(n)); runOnUiThread(() -> Toast.makeText(Main.this, "Also in Download, Drawslop: " + n, Toast.LENGTH_LONG).show()); } catch (Exception x) { Log.w("drawslop", x); } } };
+        // Every file is written under another name first and gets its own when it is whole: only that counts.
+        watch = new FileObserver(docs, FileObserver.MOVED_TO) { @Override public void onEvent(int e, String n) { if (n != null && chosen.contains(n)) try { String s = files.name(publish(new File(docs, n))); runOnUiThread(() -> Toast.makeText(Main.this, "Also in Download, Drawslop: " + s, Toast.LENGTH_LONG).show()); } catch (Exception x) { failed(n + " could not be put in Download. Is the tablet full?", x); } } };
         watch.startWatching();
     }
-    /** Drawings that have a copy in Download keep it up to date after a restart too. */
-    void watchAgain() { for (String n : getSharedPreferences("copies", 0).getAll().keySet()) if (n.endsWith(".slop") && new File(docs, n).exists()) { chosen.add(n); watch(); } }
+    /** Drawings that have a copy in Download keep it up to date after a restart too. A copy that was being written when the app was closed may be half: that one is made again. */
+    void watchAgain() {
+        List<File> half = new ArrayList<>();
+        getSharedPreferences("copies", 0).getAll().forEach((n, was) -> { File f = new File(docs, n); if (n.contains("/") || n.equals("autosave.slop") || !f.exists()) return; if (n.endsWith(".slop")) { chosen.add(n); watch(); } if (was.toString().endsWith("\n")) half.add(f); });
+        if (!half.isEmpty()) new Thread(() -> { for (File f : half) try { publish(f); } catch (Exception e) { Log.w("drawslop", e); } }).start();
+    }
     static byte[] decode(String path, int most, int how, int[] size) throws IOException {
         Bitmap b = ImageDecoder.decodeBitmap(ImageDecoder.createSource(new File(path)), (d, info, s) -> {
             int w = info.getSize().getWidth(), h = info.getSize().getHeight(); float k = how == 3 ? (float) most / Math.min(w, h) : (float) most / Math.max(w, h); if (how == 0) k = Math.min(1, k);
+            d.setOnPartialImageListener(e -> true); // a photo that was cut short shows what there is of it, as on the iPad
             d.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE); d.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB));
-            if (how == 1) d.setTargetSize(most, most); else d.setTargetSize(Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k)));
+            if (how == 1) d.setTargetSize(most, most); else {
+                int tw = Math.max(1, Math.round(w * k)), th = Math.max(1, Math.round(h * k)); d.setTargetSize(tw, th);
+                // Of a very narrow picture only the middle, all that is looked at: the whole of it would not fit in memory.
+                if (how == 3 && Math.max(tw, th) > 8 * most) { int cw = Math.min(tw, most), ch = Math.min(th, most), x = (tw - cw) / 2, y = (th - ch) / 2; d.setCrop(new Rect(x, y, x + cw, y + ch)); }
+            }
         });
         if (b.getConfig() != Bitmap.Config.ARGB_8888) b = b.copy(Bitmap.Config.ARGB_8888, false);
         size[0] = b.getWidth(); size[1] = b.getHeight(); byte[] o = new byte[size[0] * size[1] * 4]; b.copyPixelsToBuffer(ByteBuffer.wrap(o)); return o;
     }
     static boolean encode(String path, ByteBuffer px, int w, int h, float dpi, float quality) throws IOException {
-        Bitmap b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888); b.copyPixelsFromBuffer(px);
-        try (OutputStream o = new Dots(new BufferedOutputStream(new FileOutputStream(path)), dpi, quality > 0)) { return b.compress(quality > 0 ? Bitmap.CompressFormat.JPEG : Bitmap.CompressFormat.PNG, quality > 0 ? Math.round(quality * 100) : 100, o); }
+        return pack(path, bitmap(px, w, h), dpi, quality, new Packing());
+    }
+    static Bitmap bitmap(ByteBuffer px, int w, int h) { Bitmap b = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888); b.copyPixelsFromBuffer(px); return b; }
+    /** A picture on its way to a file. how: 101 under way, 1 the file is there, 0 it failed. */
+    static class Packing { volatile boolean no; volatile int how = 101; Thread by; }
+    static Packing packing; // only of the app's own thread
+    /** The same on a thread of its own: a large picture takes many seconds, and meanwhile the app goes on listening and Cancel works. */
+    static boolean encodeSoon(String path, ByteBuffer px, int w, int h, float dpi, float quality) {
+        Bitmap b = bitmap(px, w, h); Packing q = new Packing();
+        q.by = new Thread(() -> { boolean ok = false; try { ok = pack(path, b, dpi, quality, q); } catch (Throwable e) { Log.w("drawslop", e); } q.how = ok ? 1 : 0; });
+        q.by.start(); packing = q; return true;
+    }
+    /** How it stands, -1: nothing is being written. With stop it ends, and what was there under that name stays. */
+    static int encoded(boolean stop) {
+        Packing q = packing; if (q == null) return -1;
+        if (stop) { q.no = true; try { q.by.join(); } catch (InterruptedException e) { Log.w("drawslop", e); } }
+        int r = q.how; if (r != 101) packing = null; return r;
+    }
+    static boolean pack(String path, Bitmap b, float dpi, float quality, Packing q) {
+        File to = new File(path), part = new File(path + ".new"); boolean ok = false; // whole or not at all: with a full disk the picture that was there stays
+        try {
+            try (OutputStream o = new Dots(new BufferedOutputStream(new FileOutputStream(part) { @Override public void write(byte[] d, int at, int n) throws IOException { if (q.no) throw new IOException("stopped"); super.write(d, at, n); } }), dpi, quality > 0)) { ok = b.compress(quality > 0 ? Bitmap.CompressFormat.JPEG : Bitmap.CompressFormat.PNG, quality > 0 ? Math.round(quality * 100) : 100, o); }
+            ok = ok && !q.no && part.renameTo(to);
+        } catch (IOException x) { ok = false; Log.w("drawslop", x); } finally { b.recycle(); if (!ok) part.delete(); }
+        return ok;
     }
     /** Four sets of letters in one picture; cells and baseline follow the Windows font, so the interface lays out the same. */
     static byte[] letters(int at, float dpi, float[] g) {

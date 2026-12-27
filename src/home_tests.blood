@@ -103,6 +103,31 @@ test "renaming and copying never write over another drawing" {
         assert safe_name("..") == "Drawing" && stem_of("C:\\My_art\\Tree.v2.slop") == "Tree.v2"
     }
 }
+test "a name that differs only in capitals never writes over another drawing" {
+    // What the disk of a tablet can hold, and what one of Windows or a Mac does.
+    assert !only_capitals(["cat", "Cat"], "Cat", "cat") && !only_capitals(["Cat", "cat"], "Cat", "cat")
+    assert only_capitals(["Cat", "Dog"], "Cat", "cat") && !only_capitals(["Cat", "Dog"], "Cat", "dog") && !only_capitals([], "Cat", "cat")
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = desk_of("capitals")
+        daub(mut a, 20.0)
+        let _ = a.set_aside()
+        assert a.rename_past("Drawing 1", "Cat") == "Cat" && a.rename_past("Cat", "cat") == "cat"
+        assert a.names_in(false).len() == 1 && a.names_in(false)[0] == "cat" && a.kept_as == "cat"
+        a.start_new()
+        daub(mut a, 20.0)
+        daub(mut a, 50.0)
+        let _ = a.set_aside()
+        let other = a.kept_as.clone()
+        // "Cat" where the disk tells capitals apart, "Cat 2" where it does not. Both drawings stay either way.
+        let got = a.rename_past(other, "Cat")
+        let last = a.rename_past(got, "cat")
+        assert last != "cat" && a.names_in(false).len() == 2
+        a.open_past("cat")
+        assert strokes(a) == 1
+        a.open_past(last)
+        assert strokes(a) == 2
+    }
+}
 test "saving writes back to the opened file and keeps what somebody else wrote there" {
     provide { Host, std.sys.Host, std.tasks.PoolTasks } {
         let a = desk_of("back")
@@ -212,5 +237,26 @@ test "brush, size and colours are back after a restart" {
         let was = a.kit_was.clone()
         a.keep_kit()
         assert a.kit_was == was
+    }
+}
+test "the title of the home page never runs under the buttons" {
+    // A whole window, half an iPad, a third of one; "Your drawings" is about 130 wide.
+    assert home_fits(1194.0, 130.0, HOME_BAR) && !home_fits(600.0, 130.0, HOME_BAR)
+    assert home_fits(507.0, 130.0, HOME_BAR_SMALL) && !home_fits(320.0, 130.0, HOME_BAR_SMALL)
+    // Even there the buttons stay clear of the arrow back, which ends at 54.
+    assert 320.0 - 32.0 - HOME_BAR_SMALL[0] - HOME_BAR_SMALL[1] - HOME_BAR_SMALL[2] >= 54.0
+}
+test "a set renamed only in capitals leaves no second file where the disk tells them apart" {
+    // This disk does, as on tablets; that of a Mac or a PC does not.
+    provide { Host, std.sys.MemFs } {
+        let a = desk_of("capitals")
+        a.sets = ["ink"]
+        a.presets.push(Preset { name: "Pen", group: 6 })
+        a.keep_group(6)
+        a.name_it(3, 6)
+        for c in letters("Ink") { let _ = a.type_in(c) }
+        a.name_done(true)
+        let v = (try std.sys.Fs.list("${a.data}/Brushes")).ok() ?? []
+        assert a.sets[0] == "Ink" && v.len() == 1 && v[0].name == "Ink.slopbrush"
     }
 }

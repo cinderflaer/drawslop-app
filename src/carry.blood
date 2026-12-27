@@ -15,6 +15,7 @@ pub fn App.copy_sel(mut a: App) {
     if v.len() == 0 { return }
     a.clips = move v
     a.clip_groups = a.groups_among(ids)
+    a.clip_feet = a.footings(ids, true)
     a.pasted = 0
     a.say(if a.clips.len() == 1 { "Copied" } else { "${a.clips.len()} shapes copied" })
 }
@@ -34,6 +35,7 @@ pub fn App.cut_sel(mut a: App) {
 pub fn App.paste_sel(mut a: App) needs { Host, std.tasks.Tasks } {
     if a.clips.len() == 0 { return }
     if a.doc.layers[a.cur].locked { return a.say("This layer is locked") }
+    let (sel, was_cut, times) = (a.sel.clone(), a.was_cut, a.pasted)
     a.mark()
     let here = !a.was_cut && a.clip_layer == a.cur
     if here { a.pasted += 1 }
@@ -48,6 +50,16 @@ pub fn App.paste_sel(mut a: App) needs { Host, std.tasks.Tasks } {
     if a.inside_of() is .Some(q) { in_it = q.0 == a.cur }
     if in_it { a.keep_in_group(out) } else { a.regroup(a.cur, a.clip_groups.clone(), out, false) }
     if !in_it { a.within = .None }
+    // On its own layer paint without its ground shows on what is there, as it did.
+    let feet = a.clip_feet.clone()
+    if here { for f in mut feet { f.rings = [] } } else { if far > 0.0 { for f in mut feet { for r in mut f.rings { for p in mut r { p = p.add(pt(far, far)) } } } } }
+    a.sel = out.clone()
+    a.land_inside(out, feet)
+    if a.wider_no(sel, a.cur) {
+        a.was_cut = was_cut
+        a.pasted = times
+        return
+    }
     a.was_cut = false
     a.clip_layer = a.cur
     a.nodes.clear()
@@ -58,6 +70,7 @@ pub fn App.paste_sel(mut a: App) needs { Host, std.tasks.Tasks } {
 pub fn App.sel_to(mut a: App, l: u64) needs { Host } {
     if l >= a.doc.layers.len() || a.sel.len() == 0 { return }
     if a.doc.layers[l].locked { return a.say("${a.doc.layers[l].name} is locked") }
+    let (sel, cur) = (a.sel.clone(), a.cur)
     a.mark()
     let was = a.doc.layers.clone()
     let ids = a.sel_in_order()
@@ -69,7 +82,8 @@ pub fn App.sel_to(mut a: App, l: u64) needs { Host } {
     a.soil(l)
     a.cur = l
     a.sel = move ids
-    a.keep_inside_of(was, [])
+    a.keep_inside_of(was, [], [Group { items: a.sel.clone() }])
+    if a.wider_no(sel, cur) { return }
     a.say("Moved to ${a.doc.layers[l].name}")
 }
 pub fn App.sel_to_new(mut a: App) needs { Host } {

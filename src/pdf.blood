@@ -181,7 +181,7 @@ fn blend_in(b: Vec<u8>, from: u64, to: u64) -> u64 {
 }
 /// Things in the file for each layer.
 const EACH: u64 = 6
-struct PdfLayer { name: str = "", state: u64 = 0, tiles: Vec<u64> = [], body: std.bytes.Bytes = std.bytes.Bytes.new(), base: std.bytes.Bytes = std.bytes.Bytes.new(), whole: bool = false, clip: std.bytes.Bytes = std.bytes.Bytes.new(), n: u64 = 0 }
+struct PdfLayer { name: str = "", state: u64 = 0, tiles: Vec<u64> = [], body: std.bytes.Bytes = std.bytes.Bytes.new(), base: std.bytes.Bytes = std.bytes.Bytes.new(), whole: bool = false, worn: bool = false, clip: std.bytes.Bytes = std.bytes.Bytes.new(), n: u64 = 0 }
 /// What paints one kind of paint of a square: its mesh /M`n`, and over it mesh /M`n + 1` where the outlines of the crisp edges are.
 fn put_skin(mut o: std.bytes.Bytes, z: Skin, n: u64) {
     if z.even.len() > 0 {
@@ -232,6 +232,28 @@ fn cm_of(k: f64, x: f64, y: f64) -> str {
     o.push_str("cm\n")
     o.to_str() ?? ""
 }
+/// A shape that says url(#..) for a colour: with the gradient that comes right after it.
+fn put_dressed(mut o: std.bytes.Bytes, mut gs: Vec<PdfGrad>, mut st: Vec<(u64, u64)>, b: Vec<u8>, i: u64, e: u64, own: (u64, u64), m: [f64; 6], op: f64, onto: str, back: str, even: bool) {
+    let .Some(way) = pdf_attr(b, i, e, "d") else { return }
+    let .Some(g) = grad_after(b, e, own, m) else { return }
+    let flat = g.is_flat()
+    let last = g.c[g.c.len() - 1]
+    let full = if flat { op * last[3] } else { op }
+    o.push_str("q\n")
+    if full < 0.9985 { o.push_str("/G${state_of(mut st, full, 0)} gs\n") }
+    if flat {
+        for k in 0..3u64 { put_n(mut o, last[k]) }
+        o.push_str("rg\n")
+        put_way(mut o, b, way)
+        o.push_str(if even { "f*\n" } else { "f\n" })
+    } else {
+        let n = gs.len()
+        for k in 0..gs.len() { if gs[k].key == g.key { n = k } }
+        if n == gs.len() { gs.push(g.clone()) }
+        g.put_worn(mut o, n, m, onto, back, b, way, even)
+    }
+    o.push_str("Q\n")
+}
 pub fn pdf_with(svg: Vec<u8>, ts: Vec<PdfTile>, how: PdfHow) -> Vec<u8> {
     let b = svg
     let names = how.names.clone()
@@ -251,6 +273,9 @@ pub fn pdf_with(svg: Vec<u8>, ts: Vec<PdfTile>, how: PdfHow) -> Vec<u8> {
     let depth: u64 = 0
     // The colour a group gives to what is in it.
     let ink: Vec<(u64, u64)> = []
+    // Where what is in a group lies in its layer, and the gradients that are worn.
+    let lie: Vec<[f64; 6]> = [[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]]
+    let gs: Vec<PdfGrad> = []
     let in_base = false
     let in_clip = false
     let i: u64 = 0
@@ -282,6 +307,7 @@ pub fn pdf_with(svg: Vec<u8>, ts: Vec<PdfTile>, how: PdfHow) -> Vec<u8> {
             }
             ls[k].body.push_str("Q\n")
             let _ = ink.pop() ?? (0, 0)
+            if lie.len() > 1 { lie.truncate(lie.len() - 1) }
             depth -= 1
         }
         if t == 'r' { if pdf_attr(b, i, e, "fill") is .Some(q) {
@@ -316,11 +342,14 @@ pub fn pdf_with(svg: Vec<u8>, ts: Vec<PdfTile>, how: PdfHow) -> Vec<u8> {
             let k = ls.len() - 1
             ls[k].body.push_str("q\n")
             if depth > 0 && blend > 0 { ls[k].body.push_str("/G${state_of(mut st, 1.0, blend)} gs\n") }
+            let here = lie[lie.len() - 1]
             if pdf_attr(b, i, e, "transform") is .Some(q) {
+                here = mat_then(mat_in(b, q), here)
                 let z = q.0
                 for _ in 0..6u64 { put_n(mut ls[k].body, next_num(b, mut z, q.1)) }
                 ls[k].body.push_str("cm\n")
             }
+            lie.push(here)
             ink.push(pdf_attr(b, i, e, "fill") ?? (0, 0))
             depth += 1
         }
@@ -344,11 +373,18 @@ pub fn pdf_with(svg: Vec<u8>, ts: Vec<PdfTile>, how: PdfHow) -> Vec<u8> {
         if t == 'p' && ls.len() > 0 {
             let k = ls.len() - 1
             let op = pdf_num(b, i, e, "fill-opacity", 1.0)
-            if op < 0.9985 { ls[k].body.push_str("q /G${state_of(mut st, op, 0)} gs\n") }
             let own = pdf_attr(b, i, e, "fill") ?? ink[ink.len() - 1]
+            let even = finds(b, i, if i + 40 < e { i + 40 } else { e }, "evenodd") is .Some(_)
+            if own.1 > own.0 && b[own.0] == 'u' {
+                ls[k].worn = true
+                put_dressed(mut ls[k].body, mut gs, mut st, b, i, e, own, lie[lie.len() - 1], op, onto, back, even)
+                i = e + 1
+                continue
+            }
+            if op < 0.9985 { ls[k].body.push_str("q /G${state_of(mut st, op, 0)} gs\n") }
             if own.1 > own.0 { put_fill(mut ls[k].body, b, own) } else { ls[k].body.push_str("0 g\n") }
             if pdf_attr(b, i, e, "d") is .Some(q) { put_way(mut ls[k].body, b, q) }
-            ls[k].body.push_str(if finds(b, i, if i + 40 < e { i + 40 } else { e }, "evenodd") is .Some(_) { "f*\n" } else { "f\n" })
+            ls[k].body.push_str(if even { "f*\n" } else { "f\n" })
             if op < 0.9985 { ls[k].body.push_str("Q\n") }
         }
         if t == 't' && ls.len() > 0 {
@@ -368,6 +404,8 @@ pub fn pdf_with(svg: Vec<u8>, ts: Vec<PdfTile>, how: PdfHow) -> Vec<u8> {
     let pap = meshes + ts.len() * 6
     let sheets = how.pap.tones.len() > 0
     let own = pap + 3
+    // Last of all the gradients.
+    let worn = own + 3 + how.ai.len()
     let ocs = "6 0 R"
     let up = "6 0 R"
     let off = ""
@@ -397,7 +435,7 @@ pub fn pdf_with(svg: Vec<u8>, ts: Vec<PdfTile>, how: PdfHow) -> Vec<u8> {
     page.push_str("/OC /L0 BDC\n")
     page.push_bytes(paper.view_of())
     page.push_str("EMC\n")
-    for k in 0..ls.len() { page.push_str("/OC /L${k + 1} BDC q /G${ls[k].state} gs /F$k Do Q EMC\n") }
+    for k in 0..ls.len() { page.push_str("/OC /L${k + 1} BDC q ${if ls[k].worn { back } else { "" }}/G${ls[k].state} gs /F$k Do Q EMC\n") }
     if sheets { page.push_str("/OC /LP BDC q /GP gs /FP Do Q EMC\n") }
     page.push_str("Q\n")
     f.stream(4, "/Filter /FlateDecode", std.compress.deflate.deflate_zlib(std.bytes.Bytes.into_vec(move page)))
@@ -417,12 +455,25 @@ pub fn pdf_with(svg: Vec<u8>, ts: Vec<PdfTile>, how: PdfHow) -> Vec<u8> {
     }
     for k in 0..ls.len() { if ls[k].tiles.len() > 0 { need.push_str(" /S$k << /SMask << /S /Luminosity /G ${first + k * EACH + 3} 0 R >> >>") } }
     for k in 0..ls.len() { if ls[k].whole { need.push_str(" /N$k << /SMask << /S /Luminosity /G ${first + k * EACH + 5} 0 R >> >>") } }
+    for k in 0..gs.len() { if gs[k].is_soft() { need.push_str(" /Z$k << /SMask << /S /Luminosity /G ${worn + k * EACH_GRAD + 4} 0 R >> >>") } }
+    if gs.len() > 0 {
+        need.push_str(" >> /Pattern <<")
+        for k in 0..gs.len() { need.push_str(" /P$k ${worn + k * EACH_GRAD + 1} 0 R") }
+    }
     need.push_str(" >> >>")
     f.whole(5, need.to_str() ?? "<< >>")
     f.whole(6, "<< /Type /OCG /Name (Paper) >>")
     for k in 0..ls.len() {
         f.whole(first + k * EACH, "<< /Type /OCG /Name ${ls[k].name} >>")
         let body = std.mem.replace(mut ls[k].body, std.bytes.Bytes.new())
+        // Where a gradient lies is counted from the corner of the layer's drawing, but Apple counts from that of the page. So a layer with gradients is drawn in
+        // the steps of the page, where both are the same.
+        if ls[k].worn {
+            let all = std.bytes.Bytes.new()
+            all.push_str(onto)
+            all.push_bytes(body.view_of())
+            body = move all
+        }
         f.stream(first + k * EACH + 1, "/Type /XObject /Subtype /Form /BBox [-10000 -10000 30000 30000] /Group << /S /Transparency /CS /DeviceRGB /I true >> /Resources 5 0 R /Filter /FlateDecode", std.compress.deflate.deflate_zlib(std.bytes.Bytes.into_vec(move body)))
         let all = std.bytes.Bytes.new()
         // Meshes end at the edge of what is exported, or their squares would stick out of it.
@@ -493,10 +544,11 @@ pub fn pdf_with(svg: Vec<u8>, ts: Vec<PdfTile>, how: PdfHow) -> Vec<u8> {
         f.stream(own + 2, "", ai_card(how.pw, how.ph))
         for k in 0..how.ai.len() { f.stream(own + 3 + k, "/Filter /FlateDecode", how.ai[k]) }
     }
+    for k in 0..gs.len() { f.grad(worn + k * EACH_GRAD, gs[k], [fit, 0.0, 0.0, 0.0 - fit, dx, dy]) }
     let start = f.o.len()
     f.o.push_str("xref\n0 ${f.at.len()}\n0000000000 65535 f \n")
     for k in 1..f.at.len() {
-        // A number that is not used, when there is no paper on top.
+        // A number that is not used, when there is no paper on top or nothing for Illustrator.
         if f.at[k] == 0 {
             f.o.push_str("0000000000 65535 f \n")
             continue

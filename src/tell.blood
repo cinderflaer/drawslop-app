@@ -109,7 +109,7 @@ pub fn App.tell_end(mut a: App) {
     a.text_mid(3, p.x + w * 0.5, p.y + h * 0.5, s, t.ink)
 }
 fn App.show_name(mut a: App, id: u64) {
-    let s = explain(id, a.tell.label, a.tool).0
+    let s = explain_on(system_of(a.data), id, a.tell.label, a.tool).0
     if s.is_empty() { return }
     a.tell.shown = id
     a.tell.name = s
@@ -165,7 +165,7 @@ fn App.help_card(mut a: App) {
     let t = a.theme()
     if a.scrolling { a.tell.ask = T_CLOSE }
     let id = if a.tell.ask == 0 { T_HELP } else { a.tell.ask }
-    let q = explain(id, a.tell.about, a.tool)
+    let q = explain_on(system_of(a.data), id, a.tell.about, a.tool)
     let w = fmin(310.0 * d, a.w - 16.0 * d)
     let lines = a.lines_of(0, q.1, w - 36.0 * d)
     let more = opens(id)

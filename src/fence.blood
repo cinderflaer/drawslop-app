@@ -13,6 +13,8 @@ pub struct Kept { ver: u32 = 0, rings: Vec<Vec<P>> = [], own: Vec<Vec<P>> = [] }
 pub struct Fence {
     ids: Vec<u64> = [], rubs: Vec<(u64, u64, u64)> = [], vers: Vec<u32> = [], at: u64 = 0, laid: bool = false, ready: bool = false, weld: Weld = Weld {}, rings: Vec<Vec<P>> = [], sizes: Vec<f32> = []
     kept: Vec<Kept> = []
+    // Shapes that close nothing in for now: those that are to be put in the space
+    skip: Vec<bool> = []
     // The stroke under the pen: where it began, whether its area is still to be found, and that area
     asked: bool = false, from: P = P {}, area: Vec<Vec<P>> = [], grow: f32 = 0.0, mask: Option<u64> = .None
 }
@@ -24,11 +26,12 @@ priv fn fence_gap(a: App) -> f32 { 2.0 * clampf(a.doc.long() / 2400.0, 0.02, 4.0
 
 // ---- Steps
 /// What closes a space in: painted lines, but not paint that was itself kept inside something.
+fn Fence.skips(f: Fence, id: u64) -> bool { id < f.skip.len() && f.skip[id] }
 priv fn App.walls(a: App) -> Vec<u64> {
     let v: Vec<u64> = []
     for l in a.doc.layers {
         if !l.visible || l.ghost { continue }
-        for id in l.items { if a.pool[id].sh.stroke && !a.pool[id].sh.atop && !a.pool[id].sh.penned() && a.pool[id].sh.tex.is_empty() && !a.pool[id].sh.wipe && (a.pool[id].sh.fill || !erases(a.pool[id].sh) && !smears(a.pool[id].sh)) { v.push(id) } }
+        for id in l.items { if !a.fence.skips(id) && a.pool[id].sh.stroke && !a.pool[id].sh.atop && !a.pool[id].sh.penned() && a.pool[id].sh.tex.is_empty() && !a.pool[id].sh.wipe && (a.pool[id].sh.fill || !erases(a.pool[id].sh) && !smears(a.pool[id].sh)) { v.push(id) } }
     }
     v
 }
@@ -177,6 +180,7 @@ pub fn App.area_at(mut a: App, p: P) -> (Vec<Vec<P>>, f32) {
     for l in 0..a.doc.layers.len() {
         if !a.doc.layers[l].visible || a.doc.layers[l].ghost { continue }
         for id in a.doc.layers[l].items.clone() {
+            if a.fence.skips(id) { continue }
             if top.is_some() && erases(a.pool[id].sh) && hits(a, id, p, 0.0) {
                 // Rubbed out here again.
                 if a.layer_of(top ?? 0) == .Some(l) { top = .None }
@@ -245,7 +249,7 @@ priv fn App.less_fills(a: App, move v: Vec<Vec<P>>, p: P, on: u64) -> Vec<Vec<P>
                 past = true
                 continue
             }
-            if !past || !a.pool[id].sh.fill || a.pool[id].sh.wipe || a.pool[id].sh.atop || a.pool[id].sh.area.len() > 0 || !a.pool[id].sh.tex.is_empty() { continue }
+            if a.fence.skips(id) || !past || !a.pool[id].sh.fill || a.pool[id].sh.wipe || a.pool[id].sh.atop || a.pool[id].sh.area.len() > 0 || !a.pool[id].sh.tex.is_empty() { continue }
             if a.pool[id].lo.x > bb.1.x || a.pool[id].hi.x < bb.0.x || a.pool[id].lo.y > bb.1.y || a.pool[id].hi.y < bb.0.y { continue }
             for r in tidy(rings(a.pool[id].sh, 0.12)) {
                 n += r.len()

@@ -274,6 +274,11 @@ fn swap_kit(mut a: App, mut b: App) {
 }
 
 // ---- What it looks like
+/// How wide the buttons beside the title are: New drawing, Open a file, Recently deleted.
+const HOME_BAR: [f32; 3] = [138.0, 114.0, 148.0]
+const HOME_BAR_SMALL: [f32; 3] = [64.0, 64.0, 84.0]
+/// Whether a title of this width stays clear of buttons this wide.
+fn home_fits(w: f32, title: f32, bar: [f32; 3]) -> bool { 62.0 + title + 16.0 <= w - 32.0 - bar[0] - bar[1] - bar[2] }
 pub fn App.home_screen(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
     let d = a.dpi
     let t = a.theme()
@@ -291,20 +296,24 @@ pub fn App.home_screen(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
     let y = top * 0.5
     if a.tap(1800, 0.0, 0.0, a.w, top) {}
     if a.icon_btn(1801, I_BACKWARD, 32.0 * d, y, 44.0 * d, false, true) { if a.home.bin { return a.show_bin(false) } else { return a.leave_home() } }
-    a.text(2, 62.0 * d, y, if a.home.bin { "Recently deleted" } else { "Your drawings" }, t.ink)
+    // In a narrow window the buttons say less, and in a very narrow one the title makes room for them.
+    let title = if a.home.bin { "Recently deleted" } else { "Your drawings" }
+    let small = !home_fits(a.w / d, a.text_w(2, title) / d, HOME_BAR)
+    let bar = if small { HOME_BAR_SMALL } else { HOME_BAR }
+    if a.home.bin || home_fits(a.w / d, a.text_w(2, title) / d, bar) { a.text(2, 62.0 * d, y, title, t.ink) }
     if !a.home.bin {
         let bh = 44.0 * d
         let x = a.w - 16.0 * d
-        x -= 138.0 * d
-        if a.btn(1802, x, y - bh * 0.5, 138.0 * d, bh, "New drawing", true) {
+        x -= bar[0] * d
+        if a.btn(1802, x, y - bh * 0.5, bar[0] * d, bh, if small { "New" } else { "New drawing" }, true) {
             a.home.menu = ""
             a.form = a.home.size.clone()
             a.home.asks = 3
         }
-        x -= 122.0 * d
-        if a.btn(1803, x, y - bh * 0.5, 114.0 * d, bh, "Open a file", false) { return a.open() }
-        x -= 156.0 * d
-        if a.btn(1804, x, y - bh * 0.5, 148.0 * d, bh, "Recently deleted", false) { return a.show_bin(true) }
+        x -= (bar[1] + 8.0) * d
+        if a.btn(1803, x, y - bh * 0.5, bar[1] * d, bh, if small { "Open" } else { "Open a file" }, false) { return a.open() }
+        x -= (bar[2] + 8.0) * d
+        if a.btn(1804, x, y - bh * 0.5, bar[2] * d, bh, if small { "Deleted" } else { "Recently deleted" }, false) { return a.show_bin(true) }
     }
     if !a.home.menu.is_empty() { a.card_menu() }
     if a.home.asks > 0 {

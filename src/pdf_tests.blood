@@ -50,3 +50,45 @@ fn forms_in(f: Vec<u8>) -> Vec<str> {
     }
     out
 }
+/// One layer with one shape that wears this gradient, as a file. `around`: what stands before the shape and after it.
+fn worn_pdf(g: Grad, op: f32, before: str, after: str, page: Doc) -> Vec<u8> {
+    let v = std.bytes.Bytes.new()
+    v.push_str("<svg>\n<g id=\"Layer-1\" opacity=\"1\">\n$before")
+    let box: Vec<Anchor> = [corner_at(pt(10.0, 10.0)), corner_at(pt(90.0, 10.0)), corner_at(pt(90.0, 60.0))]
+    for _ in 0..2u64 { put_shape(mut v, Shape { paths: [Path { a: box.clone(), closed: true }], fill: true, stroke: false, fc: Col { a: op }, grad: g.clone() }) }
+    v.push_str("$after</g>\n</svg>\n")
+    pdf_on(std.bytes.Bytes.into_vec(move v), [], ["L"], page)
+}
+fn pdf_has(f: Vec<u8>, s: str) -> bool { finds(f, 0, f.len(), s) is .Some(_) }
+/// All that is packed in a file, in one.
+fn pdf_text(f: Vec<u8>) -> str {
+    let o = ""
+    for s in forms_in(f) { o = "$o$s\n" }
+    o
+}
+test "a gradient is one on the page too: straight with all its colours, round and turned, and written once" {
+    let red = Col { r: 1.0, g: 0.0, b: 0.0 }
+    let blue = Col { r: 0.0, g: 0.0, b: 1.0 }
+    let page = Doc { w: 100.0, h: 80.0 }
+    let f = worn_pdf(Grad { kind: G_LINE, a: pt(10.0, 20.0), b: pt(90.0, 50.0), stops: [Shade { at: 0.2, c: red }, Shade { at: 0.5, c: Col { r: 1.0, g: 1.0, b: 1.0 } }, Shade { at: 0.5, c: red }, Shade { at: 1.0, c: blue }] }, 1.0, "", "", page)
+    assert pdf_has(f, "/ShadingType 2 /ColorSpace /DeviceRGB /Extend [true true] /Coords [10 20 90 50 ]")
+    // Before the first colour there is only that one; two at one place are an edge.
+    assert pdf_has(f, "/Bounds [0.2 0.5 0.5001 ] /Encode [0 1 0 1 0 1 0 1 ]") && pdf_has(f, "/C0 [1 0 0 ] /C1 [1 0 0 ] >> << /FunctionType 2 /Domain [0 1] /N 1 /C0 [1 0 0 ] /C1 [1 1 1 ] >> << /FunctionType 2 /Domain [0 1] /N 1 /C0 [1 1 1 ] /C1 [1 0 0 ] >> << /FunctionType 2 /Domain [0 1] /N 1 /C0 [1 0 0 ] /C1 [0 0 1 ] >>")
+    assert !pdf_has(f, "/P1 ") && !pdf_has(f, "/Z0") && pdf_text(f).contains("/Pattern cs /P0 scn") && !pdf_text(f).contains("0 0 0 rg")
+    let r = worn_pdf(Grad { kind: G_ROUND, a: pt(50.0, 40.0), b: pt(80.0, 50.0), c: pt(40.0, 60.0), stops: two_shades(red, blue) }, 0.5, "", "", page)
+    assert pdf_has(r, "/ShadingType 3") && pdf_has(r, "/Coords [0 0 0 0 0 1]") && pdf_has(r, "/Matrix [30 -10 -10 -20 50 40 ]") && pdf_has(r, "/ca 0.5")
+}
+test "a gradient in a group that lies elsewhere goes along, and one that is see-through has a mask in the steps of the page" {
+    let page = Doc { x: 20.0, y: 10.0, w: 100.0, h: 80.0, dpi: 144.0 }
+    let g = Grad { kind: G_LINE, a: pt(10.0, 20.0), b: pt(90.0, 50.0), stops: two_shades(Col { r: 1.0 }, Col { r: 1.0, a: 0.0 }) }
+    let f = worn_pdf(g, 1.0, "<g transform=\"matrix(2 0 0 2 5 6)\">\n", "</g>\n", page)
+    assert pdf_has(f, "/Matrix [1 0 0 -1 -7.5 42 ]") && !pdf_has(f, "/Matrix [2 0 0 2 5 6 ]")
+    // The layer is drawn in the steps of the page: that is where Apple's viewers count a gradient from.
+    assert pdf_text(f).contains("BDC q 2 0 0 -2 20 90 cm\n/G0 gs /F0 Do Q") && pdf_text(f).contains("0.5 0 0 -0.5 -10 45 cm\nq\n")
+    assert pdf_has(f, "/ColorSpace /DeviceRGB") && pdf_has(f, "/Z0 << /SMask << /S /Luminosity /G")
+    assert pdf_has(f, "/ColorSpace /DeviceRGB /Extend [true true] /Coords [10 20 90 50 ] /Function << /FunctionType 2 /Domain [0 1] /N 1 /C0 [1 1 1 ] /C1 [0 0 0 ] >>")
+    assert pdf_text(f).contains("0.5 0 0 0.5 -2.5 -3 cm\n2 0 0 -2 20 90 cm\n/Z0 gs 0.5 0 0 -0.5 -10 45 cm\n2 0 0 2 5 6 cm\n/Pattern cs /P0 scn")
+    // One without a length has its last colour, and that is see-through here.
+    let n = worn_pdf(Grad { kind: G_LINE, a: pt(5.0, 5.0), b: pt(5.0, 5.0), stops: two_shades(Col { r: 1.0 }, Col { r: 0.0, g: 1.0, b: 0.0, a: 0.25 }) }, 1.0, "", "", page)
+    assert !pdf_has(n, "/Pattern") && pdf_has(n, "/ca 0.25") && pdf_text(n).contains("0 1 0 rg")
+}

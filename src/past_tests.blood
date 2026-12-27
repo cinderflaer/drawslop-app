@@ -28,3 +28,33 @@ test "New keeps the drawing and Earlier drawings brings it back whole" {
 test "drawings are numbered onwards" {
     assert number_of("Drawing 12") == 12 && number_of("Sketch") == 0
 }
+test "a file from outside goes where its kind belongs" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = desk_of("handed")
+        let svg = "${a.data}/Two.SVG"
+        let _ = try std.sys.Fs.write_atomic(svg, "<svg><rect x=\"0\" y=\"0\" width=\"5\" height=\"5\" fill=\"#ff0000\"/><rect x=\"9\" y=\"0\" width=\"5\" height=\"5\" fill=\"#00ff00\"/></svg>")
+        a.home.on = true
+        a.take_file(svg, false)
+        // Placed in the drawing that is open, picked, and in sight.
+        assert strokes(a) == 2 && a.sel.len() == 2 && !a.home.on
+        // Something that is no library says so and leaves the drawing alone.
+        let brushes = a.presets.len()
+        let ai = "${a.data}/Empty.AI"
+        let _ = try std.sys.Fs.write_atomic(ai, "nothing")
+        a.take_file(ai, false)
+        assert strokes(a) == 2 && a.presets.len() == brushes && !a.toast.is_empty()
+        // A picture is taken for a picture, also one from a phone or the web. This host reads none.
+        for e in ["png", "TIFF", "gif", "webp", "HEIC", "heif"] {
+            a.toast = ""
+            a.take_file("${a.data}/Seen.$e", false)
+            assert strokes(a) == 2 && a.toast == "Could not read that photo"
+        }
+        // A drawing is opened in place of the one that was there.
+        let b = desk_of("handed-other")
+        daub(mut b, 40.0)
+        let slop = "${a.data}/Sent.slop"
+        let _ = try std.sys.Fs.write_atomic(slop, b.encode(false))
+        a.take_file(slop, false)
+        assert strokes(a) == 1 && a.path == slop
+    }
+}

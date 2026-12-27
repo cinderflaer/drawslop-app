@@ -1,0 +1,102 @@
+namespace drawslop
+
+fn first_x(a: App, i: u64) -> f32 { a.pool[i].sh.paths[0].a[0].p.x }
+fn flips_sheet() -> App needs { Host } {
+    let a = two_layers()
+    a.sel.clear()
+    a.doc.layers[1].items.push(a.alloc(Shape { paths: [Path { a: [corner_at(pt(300.0, 50.0)), corner_at(pt(350.0, 80.0))] }] }))
+    a
+}
+test "flipping a layer mirrors all of it around its middle, one undo each, and twice is as it was" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = flips_sheet()
+        let was = a.doc.layers[0].items.clone()
+        let above = a.doc.layers[1].items.clone()
+        // Both run from 10 to 200.
+        a.flip_picked(true)
+        assert a.undo.len() == 1 && a.sel.len() == 0 && a.doc.layers[1].items == above
+        for i in a.doc.layers[0].items { assert near_to(first_x(a, i), 200.0) }
+        a.flip_picked(true)
+        for i in a.doc.layers[0].items { assert near_to(first_x(a, i), 10.0) }
+        a.flip_picked(false)
+        let v = a.doc.layers[0].items.clone()
+        assert near_to(a.pool[v[0]].sh.paths[0].a[0].p.y, 90.0) && near_to(a.pool[v[1]].sh.paths[0].a[0].p.y, 50.0)
+        for _ in 0..3u64 { a.do_undo() }
+        assert a.doc.layers[0].items == was && first_x(a, was[0]) == 10.0
+    }
+}
+test "what is hidden in a layer flips with it, what is locked stays" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = flips_sheet()
+        let i = a.alloc(Shape { paths: [Path { a: [corner_at(pt(10.0, 130.0)), corner_at(pt(40.0, 130.0))] }] })
+        a.doc.layers[0].items.push(i)
+        a.doc.layers[0].groups.push(Group { id: 1, name: "Group 1", items: [i] })
+        a.hide_group(1, true)
+        a.undo.clear()
+        a.flip_picked(true)
+        assert a.undo.len() == 1 && near_to(first_x(a, a.doc.layers[0].groups[0].items[0]), 200.0)
+        a.do_undo()
+        assert a.doc.layers[0].groups[0].items == [i]
+        a.hide_group(1, false)
+        a.lock_group(1, true)
+        let n = a.undo.len()
+        a.flip_picked(true)
+        assert a.undo.len() == n
+        a.lock_group(1, false)
+        a.doc.layers[0].locked = true
+        n = a.undo.len()
+        a.flip_picked(true)
+        assert a.undo.len() == n
+    }
+}
+test "with something picked in the layer only that flips, around its own middle" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = flips_sheet()
+        a.book_open(0)
+        let v = a.doc.layers[0].items.clone()
+        let i = a.alloc(Shape { paths: [Path { a: [corner_at(pt(100.0, 130.0)), corner_at(pt(140.0, 130.0))] }] })
+        a.doc.layers[0].items.push(i)
+        a.sel = [i]
+        a.flip_picked(true)
+        assert a.undo.len() == 1 && a.doc.layers[0].items[0] == v[0] && a.doc.layers[0].items[1] == v[1]
+        assert a.sel == [a.doc.layers[0].items[2]] && near_to(first_x(a, a.sel[0]), 140.0)
+    }
+}
+test "a copy of a layer flips alone, and an empty layer says so" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = flips_sheet()
+        a.doc.layers[1].items = a.doc.layers[0].items.clone()
+        a.cur = 1
+        a.flip_picked(true)
+        assert first_x(a, a.doc.layers[0].items[0]) == 10.0 && near_to(first_x(a, a.doc.layers[1].items[0]), 200.0)
+        a.new_layer("Empty")
+        let n = a.undo.len()
+        a.flip_picked(false)
+        assert a.undo.len() == n
+    }
+}
+test "several picked layers flip together around their common middle" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = flips_sheet()
+        let low = a.doc.layers[0].items.clone()
+        a.doc.layers[1].items.append_copy(low)
+        a.book.choose = true
+        a.book.many = [a.doc.layers[0].tex, a.doc.layers[1].tex]
+        // From 10 to 350 with the pen's width: what began at 10 ends up at 350.
+        let b = a.paint_box(a.parts())
+        a.flip_picked(true)
+        assert a.undo.len() == 1 && a.many_layers() == [0, 1]
+        for i in a.doc.layers[0].items { assert near_to(first_x(a, i), b.0.x + b.1.x - 10.0) }
+        assert near_to(first_x(a, a.doc.layers[1].items[0]), b.0.x + b.1.x - 300.0) && near_to(first_x(a, a.doc.layers[1].items[1]), b.0.x + b.1.x - 10.0)
+        a.do_undo()
+        assert first_x(a, a.doc.layers[0].items[0]) == 10.0
+    }
+}
+test "paint that shows only inside other paint does not move the middle of a flip" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = flips_sheet()
+        a.doc.layers[0].items.push(a.alloc(Shape { atop: true, paths: [Path { a: [corner_at(pt(100.0, 60.0)), corner_at(pt(390.0, 60.0))] }] }))
+        a.flip_picked(true)
+        assert near_to(first_x(a, a.doc.layers[0].items[0]), 200.0)
+    }
+}

@@ -2,7 +2,7 @@
 # Builds target/android/Drawslop.apk for Android tablets: Blood -> LLVM IR -> objects, the host with the NDK, then packed and signed without Gradle.
 # Usage: native/android/build.sh [install]     BRUSHES=folder adds brush sets for the first start
 #   for release.sh: RELEASE=1 (not debuggable, no symbols, any 64-bit processor), VERSION and CODE, ICON=picture.png
-# Needs: Android SDK with NDK, platform 34 and build tools; a JDK; glslang and spirv-cross.
+# Needs: Android SDK with NDK, platform 34 and build tools; a JDK; Python 3; glslang and spirv-cross.
 set -e
 cd "$(dirname "$0")/../.."
 export ANDROID_HOME=${ANDROID_HOME:-$HOME/Library/Android/sdk}
@@ -46,12 +46,14 @@ if [ -n "$BRUSHES" ]; then mkdir -p $W/apk/assets/Brushes/pics; cp "$BRUSHES"/*.
 cp native/android/AndroidManifest.xml $W/; [ -n "$RELEASE" ] && sed -i.was 's/ android:debuggable="true"//' $W/AndroidManifest.xml
 "$BT/aapt2" link -o $W/base.apk --manifest $W/AndroidManifest.xml -I "$JAR" ${VERSION:+--version-name $VERSION --version-code $CODE --replace-version} $([ -d $W/apk/assets ] && echo "-A $W/apk/assets") $W/res.zip
 (cd $W/apk && zip -q -0 -r ../base.apk lib && zip -q ../base.apk classes.dex)
-"$BT/zipalign" -f -P 16 4 $W/base.apk $W/aligned.apk 2>/dev/null || "$BT/zipalign" -f -p 4 $W/base.apk $W/aligned.apk
+# Not zipalign: before build tools 35 it can not lay code on 16 KB, and tablets with pages of that size then do not start the app.
+python3 native/android/align.py $W/base.apk $W/aligned.apk
 # One key for good: Android only updates an app that is signed with the key it came with. Which one is said in a file outside the source, see release.sh.
 # Without it the app gets a key made here, good enough to try it on a tablet of your own.
 SET=${DRAWSLOP_ANDROID:-$HOME/.config/drawslop/android.sh}; [ ! -f "$SET" ] || . "$SET"
 if [ -z "$KEYSTORE" ]; then [ -z "$RELEASE" ] || { echo "no key to sign a release with: say KEYSTORE and KEYPASS in $SET"; exit 1; }
   KEYSTORE=$B/own.keystore; KEYPASS=$B/own.pass; [ -f $KEYSTORE ] || (umask 077; openssl rand -hex 24 > $KEYPASS; keytool -genkeypair -keystore $KEYSTORE -storepass:file $KEYPASS -alias drawslop -keyalg RSA -keysize 2048 -validity 20000 -dname CN=Drawslop >/dev/null 2>&1); fi
 "$BT/apksigner" sign --ks "$KEYSTORE" --ks-pass "file:$KEYPASS" --out $B/Drawslop.apk $W/aligned.apk
+python3 native/android/align.py -c $B/Drawslop.apk
 echo "built $B/Drawslop.apk"
 if [ "$1" = install ]; then "$ANDROID_HOME/platform-tools/adb" install -r $B/Drawslop.apk; fi

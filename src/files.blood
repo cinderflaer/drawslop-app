@@ -13,6 +13,13 @@ pub fn App.ask_as(mut a: App, kind: u32, name: str) -> Option<str> needs { Host,
     b.truncate(n.to_u64())
     (try std.text.from_utf8(b)).ok()
 }
+/// Writes a drawing: whole, or the old file stays. Windows may keep what is in a file to itself for half a minute after the file has its name; a PC that loses
+/// its power or crashes then has a drawing full of zeros. So there it waits until the disk has it. A tablet has a battery: that goes on as it did.
+pub fn keep_file(path: str, text: [u8]) -> bool needs { std.sys.Fs } {
+    // Some network drives can not promise that: then in the plain way.
+    if std.os.target() is .Windows { if (try std.sys.Fs.write_durable(path, text, .Stable)).is_ok() { return true } }
+    (try std.sys.Fs.write_atomic(path, text)).is_ok()
+}
 priv fn write(path: str, text: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.write_atomic(path, text)).is_ok() }
 priv fn read(path: str) -> Option<str> needs { std.sys.Fs } { (try std.sys.Fs.read_text(path)).ok() }
 
@@ -93,11 +100,15 @@ pub fn App.autosave(mut a: App) needs { std.sys.Fs } {
     a.saving = Save {}
     a.scribe.post = .None
     a.scribe.n = 0
-    let _ = write("${a.data}/autosave.slop", a.encode(false))
+    let _ = keep_file("${a.data}/autosave.slop", a.encode(false))
     a.saved_at = a.now
 }
 pub fn App.place_svg(mut a: App) needs { Host, std.sys.Fs } {
     let .Some(p) = a.ask(4) else { return }
+    a.place_svg_file(p)
+}
+/// Puts the shapes of an SVG into the drawing, and picks them.
+pub fn App.place_svg_file(mut a: App, p: str) needs { Host, std.sys.Fs } {
     let .Some(t) = read(p) else { return a.say("Could not read that file") }
     let v = import_svg(t)
     if v.len() == 0 { return a.say("No shapes found in that SVG") }
@@ -109,6 +120,10 @@ pub fn App.place_svg(mut a: App) needs { Host, std.sys.Fs } {
 }
 pub fn App.load_brush(mut a: App, mode: u64) needs { Host, std.sys.Fs, std.tasks.Tasks } {
     let .Some(p) = a.ask(7) else { return }
+    a.load_brush_file(p, mode)
+}
+/// Brings in a brush library, or makes a brush of an SVG.
+pub fn App.load_brush_file(mut a: App, p: str, mode: u64) needs { Host, std.sys.Fs, std.tasks.Tasks } {
     if p.ends_with(".slopbrush") || p.ends_with(".abr") || p.ends_with(".ABR") || p.ends_with(".ai") || p.ends_with(".AI") {
         if a.scribe.there {
             // A library may take minutes. Drawing goes on meanwhile.
@@ -157,6 +172,10 @@ pub fn App.load_kept(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
 /// Asks for a reference photo and keeps a copy, so the drawing still has it when the original moves.
 pub fn App.add_photo(mut a: App) needs { Host, std.sys.Fs } {
     let .Some(p) = a.ask(5) else { return }
+    a.add_photo_file(p)
+}
+/// The same for a photo that is known already.
+pub fn App.add_photo_file(mut a: App, p: str) needs { Host, std.sys.Fs } {
     let size: Vec<f32> = [0.0, 0.0]
     if Host.photo(p, mut size) == 0 || size[0] < 1.0 || size[1] < 1.0 {
         a.photo_in = ""

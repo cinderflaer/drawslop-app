@@ -48,3 +48,18 @@ test "smudged and blended layers stay one plate" {
         assert a.doc.layers[1].name == "Paper" && a.doc.layers[2].blend == 1
     }
 }
+test "a shape with a gradient goes to the plate of the colours that are seen, not to that of the one underneath" {
+    provide { Host, std.sys.Host } {
+        let a = shop()
+        let _ = a.add(slab(0.0, 0.0, 300.0, 0xffc83c))
+        // White underneath: that would be bare paper.
+        let s = slab(400.0, 0.0, 300.0, 0xffffff)
+        s.grad = Grad { kind: G_LINE, a: pt(400.0, 0.0), b: pt(400.0, 300.0), stops: two_shades(rgb(0x2050c0), Col { a: 0.0, ..rgb(0x3060d0) }) }
+        assert !paperish(fill_ink(s)) && hue_gap(fill_ink(s), rgb(0x2050c0)) < 0.09
+        let _ = a.add(s)
+        assert a.print_it() && a.doc.layers.len() == 2
+        let n: u64 = 0
+        for l in a.doc.layers { for i in l.items { if a.pool[i].sh.grad.kind == G_LINE && !a.pool[i].sh.wipe { n += 1 } } }
+        assert n == 1
+    }
+}

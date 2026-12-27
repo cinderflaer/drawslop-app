@@ -19,7 +19,7 @@ pub fn do_job(move j: Job) -> Result_ needs { std.sys.Fs, std.tasks.Tasks } {
         .Write { q } => .Wrote { w: write_down(move q) }
         .Keep { q, to } => {
             let k = move q
-            .Kept { ok: (try std.sys.Fs.write_atomic(to, k.text())).is_ok() }
+            .Kept { ok: keep_file(to, k.text()) }
         }
         .Read { path } => {
             let t = (try std.sys.Fs.read_text(path)).ok() ?? ""

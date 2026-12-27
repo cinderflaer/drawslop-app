@@ -54,6 +54,16 @@ fn App.whole_layers(a: App) -> bool {
     }
     n == 1
 }
+/// The same, however many layers there are: then lines around every stroke only hide the picture.
+fn App.only_whole(a: App) -> bool {
+    let on = a.ticked(a.sel)
+    for l in 0..a.doc.layers.len() {
+        let k: u64 = 0
+        for i in a.doc.layers[l].items { if on[i] { k += 1 } }
+        if k > 0 && k < a.doc.layers[l].items.len() && k < a.free_items(l).len() { return false }
+    }
+    true
+}
 fn App.soil_sel(mut a: App) { a.soil_all(a.sel.clone()) }
 pub fn App.is_lifted(a: App, id: u64) -> bool { a.lift.on && !a.lift.split && id < a.lift.has.len() && a.lift.has[id] }
 /// Puts it down where the hand left it.
