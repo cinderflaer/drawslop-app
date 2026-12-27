@@ -64,7 +64,7 @@ fn App.next_to(a: App, up: bool) -> Option<u64> {
     last
 }
 pub fn App.can_step(a: App, up: bool) -> bool { a.next_to(up).is_some() }
-pub fn App.step_picked(mut a: App, up: bool) {
+pub fn App.step_picked(mut a: App, up: bool) needs { Host } {
     let .Some(by) = a.next_to(up) else { return }
     let ids: Vec<u64> = []
     let on = a.ticked(a.sel)

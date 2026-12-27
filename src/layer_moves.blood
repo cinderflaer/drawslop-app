@@ -82,14 +82,18 @@ pub fn App.take_layer(mut a: App) {
 pub fn App.shift_row(mut a: App, x: f32, y: f32, w: f32) needs { Host, std.tasks.Tasks } {
     let d = a.dpi
     let t = a.theme()
-    if a.btn(3700, x, y, w - 154.0 * d, 34.0 * d, "Move, resize", false) { a.take_layer() }
+    if a.btn(3700, x, y, w - 154.0 * d, 34.0 * d, "Move, resize", false) { if a.wide() { a.take_many() } else { a.take_layer() } }
     let _ = t
     let s = 36.0 * d
     let dirs: [P; 4] = [pt(-1.0, 0.0), pt(0.0, -1.0), pt(0.0, 1.0), pt(1.0, 0.0)]
     let marks: [str; 4] = [I_PREV, I_UP, I_DOWN, I_NEXT]
     for i in 0..4u64 {
         let bx = x + w - s * (4.0 - i.to_f32())
-        let hit = a.icon_btn(3701 + i, marks[i], bx + s * 0.5, y + 17.0 * d, 32.0 * d, false, a.doc.layers[a.cur].items.len() > 0)
+        let hit = a.icon_btn(3701 + i, marks[i], bx + s * 0.5, y + 17.0 * d, 32.0 * d, false, a.wide() || a.doc.layers[a.cur].items.len() > 0)
+        if a.wide() {
+            if a.held(3701 + i, bx, y, s, 34.0 * d, 400.0, 90.0) { a.nudge_many(dirs[i], a.hold_n > 1) } else { if hit && (a.hold_id != 3701 + i || a.hold_n == 0) { a.nudge_many(dirs[i], false) } }
+            continue
+        }
         // With something picked inside the layer, only that moves.
         if a.picked_inside() {
             if a.held(3701 + i, bx, y, s, 34.0 * d, 400.0, 90.0) { a.nudge_picked(dirs[i], a.hold_n > 1) } else { if hit && (a.hold_id != 3701 + i || a.hold_n == 0) { a.nudge_picked(dirs[i], false) } }

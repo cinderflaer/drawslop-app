@@ -287,18 +287,25 @@ priv fn layers(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
     if a.book.grab.len() > 0 { a.busy = true }
     let n = a.doc.layers.len()
     let rh = 62.0 * d
-    let half = a.cur < n && (a.has_clipped(a.cur) || a.doc.layers[a.cur].ghost)
-    let most = a.h - a.top() - (if half { 396.0 } else { 358.0 }) * d
+    let wide = a.wide()
+    if !a.down { a.book.fades.clear() }
+    let half = !wide && a.cur < n && (a.has_clipped(a.cur) || a.doc.layers[a.cur].ghost)
+    let most = a.h - a.top() - (if half { 476.0 } else { 438.0 }) * d
     // The bars for a selection stay free.
     if some && a.bar_tall > 0.0 { most = fmax(most - fmax(a.bar_tall - 90.0 * d, 0.0), fmin(most, 190.0 * d)) }
     a.book_begin(fmin(a.book.tall, most))
     let list = fmin(a.book.tall, most)
-    let h = list + (if half { 288.0 } else { 250.0 }) * d
+    let h = list + (if half { 368.0 } else { 330.0 }) * d
     let x = a.right_x(w)
     let y = a.top() + 10.0 * d
     a.panel(x, y, w, h)
-    a.text(2, x + 18.0 * d, y + 28.0 * d, "Layers", t.ink)
-    if a.btn(398, x + w - 138.0 * d, y + 13.0 * d, 82.0 * d, 30.0 * d, "Print it", false) { let _ = a.print_it() }
+    a.text(2, x + 18.0 * d, y + 28.0 * d, if wide { "${a.many_count()} picked" } else { "Layers" }, t.ink)
+    // Several layers or groups in hand: tap to begin, tap to end.
+    if a.btn(3712, x + w - (if wide { 138.0 } else { 208.0 }) * d, y + 11.0 * d, (if wide { 82.0 } else { 64.0 }) * d, 34.0 * d, if wide { "Done" } else { "Select" }, wide) {
+        a.choose(!wide)
+        wide = a.wide()
+    }
+    if !wide && a.btn(398, x + w - 138.0 * d, y + 13.0 * d, 82.0 * d, 30.0 * d, "Print it", false) { let _ = a.print_it() }
     if a.icon_btn(400, I_PLUS, x + w - 30.0 * d, y + 28.0 * d, 34.0 * d, false, true) {
         a.mark()
         a.new_layer("Layer ${n + 1}")
@@ -322,10 +329,20 @@ priv fn layers(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
             if a.book.turn != turn || a.marks != marks { break }
             continue
         }
-        let on = a.cur == l
+        // Several picked: all of those are blue, and nothing else.
+        let on = if wide { a.has_picked(l) } else { a.cur == l }
         // With something picked inside the layer, only that is blue; the layer keeps a thin line.
-        let part = on && a.picked_inside()
+        let part = on && !wide && a.picked_inside()
         let ix = if a.doc.layers[l].clip { 16.0 * d } else { 0.0 }
+        let ticked = false
+        if a.book.choose {
+            let part = false
+            if !on && a.sel.len() > 0 { for i in a.doc.layers[l].items { if i < a.book.lit.len() && a.book.lit[i] { part = true } } }
+            a.tick(x + 22.0 * d, ry + rh * 0.5, on, part, false)
+            ticked = a.tap(ROW_ID + i * 8 + 5, x, ry, 36.0 * d, rh)
+            a.bare(ROW_ID + i * 8 + 5)
+            ix += 26.0 * d
+        }
         a.box(x + 10.0 * d + ix, ry + 3.0 * d, w - 20.0 * d - ix, rh - 6.0 * d, 10.0 * d, if on && !part { t.on } else { if a.over(x, ry, w, rh) { t.field } else { t.panel } })
         // A small arrow opens the layer.
         a.layer_fold(i, l, x + 6.0 * d + ix, ry, 30.0 * d, rh, if on && !part { rgb(0xffffff) } else { t.dim })
@@ -334,7 +351,7 @@ priv fn layers(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
         a.thumb(l, x + 18.0 * d + ix, ry + 9.0 * d, 64.0 * d, rh - 18.0 * d)
         let name = a.doc.layers[l].name.clone()
         let ink = if on && !part { rgb(0xffffff) } else { t.ink }
-        a.text(1, x + 92.0 * d + ix, ry + rh * 0.5 - 8.0 * d, a.fitted(1, plain(name), w - (if on { 178.0 } else { 146.0 }) * d - ix), ink)
+        a.text(1, x + 92.0 * d + ix, ry + rh * 0.5 - 8.0 * d, a.fitted(1, plain(name), w - (if on && !wide { 178.0 } else { 146.0 }) * d - ix), ink)
         let sub = "${BLENDS[a.doc.layers[l].blend % 12]}  ${(a.doc.layers[l].opacity * 100.0).to_u64()}%"
         if a.doc.layers[l].ghost { sub = "Hidden, still clips" }
         a.text(3, x + 92.0 * d + ix, ry + rh * 0.5 + 9.0 * d, sub, ink.fade(0.7))
@@ -348,7 +365,15 @@ priv fn layers(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
             a.mark()
             a.doc.layers[l].visible = !a.doc.layers[l].visible
             a.touch()
-        } else { if a.tap(480 + l, x + 20.0 * d + ix, ry, w - 70.0 * d - ix, rh) {
+        } else { if ticked || a.tap(480 + l, x + 20.0 * d + ix, ry, w - 70.0 * d - ix, rh) {
+            if a.book.choose || a.book.adding || a.shift || a.ctrl || a.circle {
+                a.toggle_layer(l)
+                if a.pop == .Blend { a.pop = .Layers }
+                wide = a.wide()
+                continue
+            }
+            a.book.many.clear()
+            wide = false
             // Tapping the layer itself is about the whole layer again.
             if a.picked_inside() {
                 a.sel.clear()
@@ -362,7 +387,14 @@ priv fn layers(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
             if a.twice(480 + l) { a.name_it(1, l) }
         } }
         a.reads(480 + l, name)
-        if on {
+        // A second finger adds, while the first one stays down.
+        if a.book.more is .Some(p) { if p.x >= x + 20.0 * d + ix && p.x < ex - 18.0 * d && p.y >= ry && p.y < ry + rh {
+            a.book.more = .None
+            a.toggle_layer(l)
+            wide = a.wide()
+            continue
+        } }
+        if on && !wide {
             a.icon(I_NAME, ex - 38.0 * d, ry + rh * 0.5, 17.0 * d, ink.fade(0.9))
             if a.tap(7200, ex - 58.0 * d, ry, 40.0 * d, rh) { a.name_it(1, l) }
             a.bare(7200)
@@ -374,30 +406,46 @@ priv fn layers(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
     let c = a.cur
     let by = ly + list + 8.0 * d
     let v = a.doc.layers[c].opacity
-    let inner = a.picked_inside()
-    if inner {
+    let wide = a.wide()
+    let inner = !wide && a.picked_inside()
+    if wide {
+        let v = a.many_solid()
+        let q = a.slider(3713, x + 18.0 * d, by, w - 36.0 * d, "Opacity of what you picked", v, 0.0, 1.0, 1.0, 0)
+        if q != v { a.fade_many(q) }
+    } else { if inner {
         let v = a.picked_solid()
         let q = a.slider(3705, x + 18.0 * d, by, w - 36.0 * d, "Opacity of what you picked", v, 0.02, 1.0, 1.0, 0)
         if q != v { a.fade_picked(q) }
     } else {
         let q = a.slider(401, x + 18.0 * d, by, w - 36.0 * d, "Opacity", v, 0.0, 1.0, 1.0, 0)
         if q != v { a.doc.layers[c].opacity = q }
-    }
+    } }
     let bl = a.doc.layers[c].blend
     let hw = (w - 42.0 * d) * 0.5
     if a.btn(402, x + 18.0 * d, by + 50.0 * d, hw, 30.0 * d, "${if inner { "Layer: " } else { "" }}${BLENDS[bl % 12]}", false) { a.pop = if a.pop == .Blend { .Layers } else { .Blend } }
     let gr = a.doc.layers[c].grain
-    if a.btn(409, x + 24.0 * d + hw, by + 50.0 * d, hw, 30.0 * d, if gr == 0 { if inner { "Layer: Grain" } else { "Grain" } } else { "Grain: ${INK_NAMES[(gr - 1) % 8]}" }, gr > 0) { a.pop = if a.pop == .Grain { .Layers } else { .Grain } }
+    if a.btn(409, x + 24.0 * d + hw, by + 50.0 * d, hw, 30.0 * d, if gr == 0 { if inner { "Layer: Grain" } else { "Grain" } } else { "Grain: ${INK_NAMES[(gr - 1) % 8]}" }, gr > 0) { if wide { a.say("Grain goes on one layer at a time. Tap Done first") } else { a.pop = if a.pop == .Grain { .Layers } else { .Grain } } }
     // A layer others are clipped to can be hidden while its shape still counts.
     if half {
         if a.btn(3710, x + 18.0 * d, by + 88.0 * d, w - 36.0 * d, 30.0 * d, "Hide, still clip", a.doc.layers[c].ghost) { a.toggle_ghost(c) }
         by += 38.0 * d
     }
     a.shift_row(x + 18.0 * d, by + 90.0 * d, w - 36.0 * d)
+    if a.btn(3716, x + 18.0 * d, by + 130.0 * d, hw, 34.0 * d, "Flip horizontal", false) { a.flip_picked(true) }
+    if a.btn(3717, x + 24.0 * d + hw, by + 130.0 * d, hw, 34.0 * d, "Flip vertical", false) { a.flip_picked(false) }
+    by += 42.0 * d
+    if a.wide() {
+        let bw = (w - 48.0 * d) / 3.0
+        if a.btn(3714, x + 18.0 * d, by + 129.0 * d, bw, 34.0 * d, "Merge", false) { a.merge_many(false) }
+        if a.btn(3715, x + 24.0 * d + bw, by + 129.0 * d, bw, 34.0 * d, "Group", false) { a.merge_many(true) }
+        if a.btn(3711, x + 30.0 * d + bw * 2.0, by + 129.0 * d, bw, 34.0 * d, "One shape", false) { a.join_many() }
+    } else { if a.btn(3711, x + 18.0 * d, by + 130.0 * d, w - 36.0 * d, 30.0 * d, "Make one shape", false) { a.join_layer() } }
+    by += 38.0 * d
     let c = a.cur
     let iy = by + 154.0 * d
     let s = (w - 36.0 * d) / 6.0
     let ix = x + 18.0 * d + s * 0.5
+    if a.wide() { return a.many_row(x + 18.0 * d, iy, w - 36.0 * d, by) }
     let inner = a.picked_inside()
     if a.icon_btn(403, I_UP, ix, iy, 34.0 * d, false, if inner { a.can_step(true) } else { c + 1 < n }) { if inner { a.step_picked(true) } else {
         a.mark()
@@ -430,22 +478,8 @@ priv fn layers(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
     if a.icon_btn(406, if lk { I_LOCK } else { I_OPEN }, ix + s * 3.0, iy, 34.0 * d, lk, true) { if a.picked_inside() { a.put_picked_by(false) } else { a.doc.layers[a.cur].locked = !lk } }
     if inner { if a.icon_btn(3706, I_EYE_OFF, ix + s * 4.0, iy, 34.0 * d, false, true) && a.picked_inside() { a.put_picked_by(true) } } else {
     if a.icon_btn(407, I_JOIN, ix + s * 4.0, iy, 34.0 * d, false, c > 0) {
-        let own = a.doc.layers[c].blend != 0 || a.doc.layers[c].opacity < 0.999 || a.doc.layers[c].clip || a.doc.layers[c].grain != a.doc.layers[c - 1].grain || a.burnt(c)
-        if own && a.now - a.warned > 6000.0 {
-            a.warned = a.now
-            a.say("This layer blends or clips: merging changes the look. Tap again to merge")
-            return
-        }
-        a.warned = -100000.0
-        a.mark()
-        let up = a.doc.layers[c].items.clone()
-        for i in up { a.doc.layers[c - 1].items.push(i) }
-        for g in a.doc.layers[c].groups.clone() { a.doc.layers[c - 1].groups.push(g.clone()) }
-        let _ = a.doc.layers.remove(c) ?? Layer {}
-        a.cur = c - 1
-        if a.pop != .None { a.pop = .Layers }
-        a.touch()
-        a.say("Merged down")
+        a.merge_down()
+        return
     } }
     if a.icon_btn(408, I_TRASH, ix + s * 5.0, iy, 34.0 * d, false, a.doc.layers.len() > 1 || a.picked_inside()) { if a.picked_inside() { a.delete_sel() } else {
         a.mark()
@@ -459,6 +493,12 @@ priv fn layers(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
         a.level = 6
         a.grain_menu(a.beside(x, 210.0 * d, w), by)
     }
+    a.blend_menu(x, by, w)
+}
+/// The list of blend modes, for the layer in use or all that are picked.
+fn App.blend_menu(mut a: App, x: f32, by: f32, w: f32) {
+    let d = a.dpi
+    let t = a.theme()
     if a.pop == .Blend {
         let bw = 150.0 * d
         let bx = a.beside(x, bw, w)
@@ -475,11 +515,28 @@ priv fn layers(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
                 if !on {
                     a.mark()
                     a.doc.layers[a.cur].blend = i
+                    for l in 0..a.doc.layers.len() { if a.has_picked(l) { a.doc.layers[l].blend = i } }
                 }
                 a.pop = .Layers
             }
         }
     }
+}
+/// The buttons at the bottom of the panel while several are picked.
+fn App.many_row(mut a: App, x: f32, y: f32, w: f32, by: f32) needs { Host, std.tasks.Tasks } {
+    let d = a.dpi
+    let s = w / 6.0
+    let b = 34.0 * d
+    let cx = x + s * 0.5
+    if a.icon_btn(403, I_UP, cx, y, b, false, true) { a.step_many(true) }
+    if a.icon_btn(404, I_DOWN, cx + s, y, b, false, true) { a.step_many(false) }
+    if a.icon_btn(405, I_COPY, cx + s * 2.0, y, b, false, true) { a.copy_many() }
+    let lk = a.many_locked()
+    if a.icon_btn(406, if lk { I_LOCK } else { I_OPEN }, cx + s * 3.0, y, b, lk, true) { a.put_many_by(false) }
+    if a.icon_btn(3706, I_EYE_OFF, cx + s * 4.0, y, b, false, true) { a.put_many_by(true) }
+    if a.icon_btn(408, I_TRASH, cx + s * 5.0, y, b, false, true) { a.bin_many() }
+    if a.pop == .Grain { a.pop = .Layers }
+    a.blend_menu(x - 18.0 * d, by, w + 36.0 * d)
 }
 priv fn row_btn(mut a: App, id: u64, x: f32, y: f32, w: f32, s: str, key: str) -> bool {
     let d = a.dpi
@@ -1278,6 +1335,9 @@ pub fn App.build_ui(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
     a.bar_tall = a.bar_new
     a.bar_new = 0.0
     if a.pop != a.pop_was {
+        // Picking layers ends with their panel.
+        if a.pop != .Layers && a.pop != .Blend && a.pop != .Grain { a.book.many.clear() }
+        if a.pop != .Layers && a.pop != .Blend && a.pop != .Grain { a.book.choose = false }
         a.pop_was = a.pop
         a.scroll[5] = 0.0
     }
@@ -1346,14 +1406,19 @@ pub fn App.build_ui(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
     if a.now - a.toast_t < stay {
         let s = a.toast.clone()
         let t = a.theme()
-        let ls = a.two_lines(1, s, a.w - 150.0 * d)
+        // The layer panel says at its top what is picked: a message keeps to the left of it, or goes to the bottom where there is no room.
+        let free = if (a.pop == .Layers || a.pop == .Blend || a.pop == .Grain) && !a.zen && !a.home.on { a.book.z.x - 10.0 * d } else { a.w }
+        let low = free < a.w && free < 330.0 * d
+        if low { free = a.w }
+        let ls = a.two_lines(1, s, free - (if free < a.w { 56.0 } else { 150.0 }) * d)
         let w: f32 = 0.0
         for q in ls { w = fmax(w, a.text_w(1, q) + 36.0 * d) }
         let more = 20.0 * d * (ls.len() - 1).to_f32()
         let k = clampf((stay - (a.now - a.toast_t)) / 250.0, 0.0, 1.0)
-        let y = a.top() + 14.0 * d
-        a.box((a.w - w) * 0.5, y, w, 36.0 * d + more, 18.0 * d, t.panel.mix(t.ink, 0.1).fade(k))
-        for i in 0..ls.len() { a.text_mid(1, a.w * 0.5, y + 18.0 * d + 20.0 * d * i.to_f32(), ls[i], t.ink.fade(k)) }
+        let y = if low { a.h - 62.0 * d - more } else { a.top() + 14.0 * d }
+        let mid = fmin(a.w * 0.5, free - w * 0.5)
+        a.box(mid - w * 0.5, y, w, 36.0 * d + more, 18.0 * d, t.panel.mix(t.ink, 0.1).fade(k))
+        for i in 0..ls.len() { a.text_mid(1, mid, y + 18.0 * d + 20.0 * d * i.to_f32(), ls[i], t.ink.fade(k)) }
     }
     a.pour_bar()
     a.loader_draw()

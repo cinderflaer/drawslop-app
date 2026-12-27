@@ -118,6 +118,11 @@ fn bunch_of(n: u64, dense: f32, each: f32) -> u64 {
 pub fn marks_of(s: Shape, art: Vec<Art>) -> Vec<Mark> {
     let out: Vec<Mark> = []
     let b = s.brush
+    if b.mode == MODE_STAMP && s.mir > 0 {
+        let v = marks_of(unmirrored(s), art)
+        mirror_marks(mut v, s.mir)
+        return v
+    }
     if b.mode == MODE_STAMP {
         let seed = (s.seed * 1000.0).to_u64()
         for q in s.paths {

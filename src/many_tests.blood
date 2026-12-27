@@ -1,0 +1,295 @@
+namespace drawslop
+
+/// Three layers with a line each, one above the other, and nothing picked.
+fn pile() -> App needs { Host, std.sys.Fs } {
+    let a = listed_lines(1)
+    for n in 1..3u64 {
+        a.new_layer("Layer ${n + 1}")
+        a.doc.layers[n].items.push(a.alloc(beam(100.0 + n.to_f32() * 100.0)))
+    }
+    a.warned = -100000.0
+    a.undo.clear()
+    a.sel.clear()
+    a
+}
+fn pick_all(mut a: App, v: [u64]) {
+    a.book.choose = true
+    a.book.many.clear()
+    for l in v { a.book.many.push(a.doc.layers[l].tex) }
+}
+fn names_of(a: App) -> str {
+    let o = ""
+    for l in a.doc.layers { o = "$o${l.name}." }
+    o
+}
+fn poked(mut a: App, x: f32, y: f32) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    a.now += 1000.0
+    for k in [10u32, 1, 3] {
+        let _ = a.event(Ev { kind: k, dev: 1, id: 3, x: x, y: y, p: 0.5 })
+        a.build_ui()
+        a.press = false
+        a.rel = false
+    }
+}
+test "Select, a tap on every row and Done, with one finger" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = pile()
+        a.build_ui()
+        a.build_ui()
+        let z = a.book.z
+        poked(mut a, z.x + z.w - 180.0, z.y - 24.0)
+        assert a.book.choose && a.many_layers() == [2]
+        // On the mark of the lowest row, and on the name of the middle one.
+        poked(mut a, z.x + 20.0, z.y + 62.0 * 2.5)
+        poked(mut a, z.x + 150.0, z.y + 62.0 * 1.5)
+        assert a.many_layers() == [0, 1, 2] && a.many_count() == 3 && a.cur == 1
+        poked(mut a, z.x + 150.0, z.y + 62.0 * 1.5)
+        assert a.many_layers() == [0, 2] && a.cur != 1
+        poked(mut a, z.x + z.w - 100.0, z.y - 24.0)
+        assert !a.wide() && a.undo.len() == 0
+    }
+}
+test "Add or Shift takes a layer along, a plain tap goes back to one" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = pile()
+        a.toggle_layer(0)
+        assert a.many_layers() == [0, 2] && a.cur == 0 && a.wide()
+        a.toggle_layer(0)
+        assert !a.wide() && a.cur == 2
+        a.toggle_layer(2)
+        assert !a.wide()
+        a.toggle_layer(1)
+        a.build_ui()
+        a.build_ui()
+        let z = a.book.z
+        poked(mut a, z.x + 150.0, z.y + 62.0 * 2.5)
+        assert !a.wide() && a.cur == 0
+    }
+}
+test "picked layers merge into the lowest in their order, and one undo brings them back" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = pile()
+        let was = a.doc.layers.clone()
+        pick_all(mut a, [0, 2])
+        a.merge_many(false)
+        assert names_of(a) == "Layer 1.Layer 2." && a.doc.layers[0].items == [was[0].items[0], was[2].items[0]] && a.undo.len() == 1 && a.cur == 0 && !a.wide()
+        a.do_undo()
+        assert names_of(a) == "Layer 1.Layer 2.Layer 3." && a.doc.layers[2].items == was[2].items
+        // One in between that would go under is asked about.
+        a.pool[a.doc.layers[1].items[0]].sh = beam(300.0)
+        a.rebuild(a.doc.layers[1].items[0])
+        pick_all(mut a, [0, 2])
+        a.merge_many(false)
+        assert a.doc.layers.len() == 3
+        a.merge_many(false)
+        assert a.doc.layers.len() == 2
+    }
+}
+test "a blend mode, a clip or something rubbed out is asked about, a lock refuses" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        for k in 0..4u64 {
+            let a = pile()
+            if k == 0 { a.doc.layers[1].blend = 1 }
+            if k == 1 { a.doc.layers[1].opacity = 0.5 }
+            if k == 2 { a.doc.layers[0].blend = 1 }
+            if k == 3 {
+                let i = a.alloc(wipe_at(50.0))
+                a.doc.layers[1].items.push(i)
+            }
+            pick_all(mut a, [0, 1])
+            a.merge_many(false)
+            assert a.doc.layers.len() == 3 && a.undo.len() == 0
+            a.merge_many(false)
+            assert a.doc.layers.len() == 2
+        }
+        let a = pile()
+        a.doc.layers[1].locked = true
+        pick_all(mut a, [0, 1])
+        a.merge_many(false)
+        a.merge_many(false)
+        assert a.doc.layers.len() == 3
+    }
+}
+test "grouped layers keep their names, their own groups and what was hidden" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = pile()
+        a.cur = 1
+        for y in [320.0f32, 340.0, 360.0] { a.doc.layers[1].items.push(a.alloc(beam(y))) }
+        let v = a.doc.layers[1].items.clone()
+        a.doc.layers[1].groups.push(Group { id: 1, name: "Wing", items: [v[1], v[2]] })
+        a.doc.layers[2].visible = false
+        pick_all(mut a, [0, 1, 2])
+        a.merge_many(true)
+        assert a.doc.layers.len() == 1 && a.undo.len() == 1 && sound(a)
+        let o = ""
+        for g in a.doc.layers[0].groups { o = "$o${g.name}${if g.hide { "-" } else { "" }}." }
+        assert o == "Layer 1.Wing.Layer 2.Layer 2 2.Layer 3-."
+        a.do_undo()
+        assert names_of(a) == "Layer 1.Layer 2.Layer 3." && a.doc.layers[1].groups.len() == 1 && !a.doc.layers[2].visible
+    }
+}
+fn plate_at(x: f32, y: f32, w: f32, h: f32) -> Shape { Shape { paths: [poly_path([pt(x, y), pt(x + w, y), pt(x + w, y + h), pt(x, y + h)])], fill: true, stroke: false } }
+test "paint kept inside its layer still shows only there after a merge, a group and a move" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        for way in 0..4u64 {
+            let a = pile()
+            a.doc.layers[0].items = [a.alloc(plate_at(0.0, 0.0, 400.0, 400.0))]
+            let base = a.alloc(plate_at(100.0, 100.0, 50.0, 50.0))
+            let top = a.alloc(Shape { atop: true, ..beam(120.0) })
+            a.doc.layers[1].items = [base, top]
+            if way < 2 {
+                pick_all(mut a, [0, 1])
+                a.merge_many(way == 1)
+            }
+            if way == 2 { assert a.move_to([base, top], 0, .None, true, 0) }
+            if way == 3 { assert a.move_to([top], 0, .None, true, 0) }
+            let v = a.doc.layers[0].items.clone()
+            let s = a.pool[v[v.len() - 1]].sh.clone()
+            let b = bounds(s.area)
+            if way == 1 {
+                assert a.doc.layers[0].groups[1].own && s.atop && s.area.len() == 0 && a.undo.len() == 1
+                a.do_undo()
+                continue
+            }
+            assert s.atop == (way != 3) && near_box(b.0, pt(100.0, 100.0)) && near_box(b.1, pt(150.0, 150.0)) && a.undo.len() == 1
+            a.do_undo()
+            assert a.doc.layers[1].items == [base, top]
+        }
+        // Nothing else under it: it stays as it is.
+        let a = pile()
+        let base = a.alloc(plate_at(100.0, 300.0, 50.0, 50.0))
+        let top = a.alloc(Shape { atop: true, ..beam(320.0) })
+        a.doc.layers[1].items = [base, top]
+        pick_all(mut a, [0, 1])
+        a.merge_many(false)
+        assert a.doc.layers[0].items[2] == top
+    }
+}
+fn near_box(p: P, q: P) -> bool { p.dist(q) < 0.1 }
+test "a layer clipped to another picked one stays inside it" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = pile()
+        a.doc.layers[0].items = [a.alloc(plate_at(0.0, 0.0, 400.0, 400.0))]
+        a.doc.layers[1].items = [a.alloc(plate_at(100.0, 100.0, 50.0, 50.0))]
+        a.doc.layers[2].items = [a.alloc(beam(120.0))]
+        a.doc.layers[2].clip = true
+        pick_all(mut a, [0, 1, 2])
+        a.merge_many(false)
+        assert a.doc.layers.len() == 1
+        let s = a.pool[a.doc.layers[0].items[2]].sh.clone()
+        assert s.atop && near_box(bounds(s.area).0, pt(100.0, 100.0))
+    }
+}
+test "picked layers go up and down together, are copied, hidden, locked and thrown away, one undo each" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = pile()
+        pick_all(mut a, [0, 1])
+        a.step_many(true)
+        assert names_of(a) == "Layer 3.Layer 1.Layer 2." && a.undo.len() == 1
+        a.step_many(true)
+        assert a.undo.len() == 1
+        a.step_many(false)
+        assert names_of(a) == "Layer 1.Layer 2.Layer 3." && a.undo.len() == 2
+        a.copy_many()
+        assert names_of(a) == "Layer 1.Layer 2.Layer 1 copy.Layer 2 copy.Layer 3." && a.undo.len() == 3 && a.many_layers() == [2, 3]
+        // A copy shares its strokes until it changes; moved, the first stays where it was.
+        a.nudge_many(pt(5.0, 0.0), false)
+        assert a.undo.len() == 4 && a.pool[a.doc.layers[0].items[0]].sh.paths[0].a[0].p.x == 10.0 && a.pool[a.doc.layers[2].items[0]].sh.paths[0].a[0].p.x == 15.0
+        a.nudge_many(pt(5.0, 0.0), true)
+        assert a.undo.len() == 4 && a.pool[a.doc.layers[3].items[0]].sh.paths[0].a[0].p.x == 20.0
+        a.put_many_by(true)
+        assert !a.doc.layers[2].visible && !a.doc.layers[3].visible && a.doc.layers[0].visible && a.undo.len() == 5
+        a.put_many_by(true)
+        assert a.doc.layers[2].visible
+        a.put_many_by(false)
+        assert a.doc.layers[2].locked && a.many_locked()
+        let n = a.undo.len()
+        a.bin_many()
+        assert a.undo.len() == n && a.doc.layers.len() == 5
+        a.put_many_by(false)
+        a.bin_many()
+        assert names_of(a) == "Layer 1.Layer 2.Layer 3." && a.undo.len() == n + 2
+        pick_all(mut a, [0, 1, 2])
+        a.bin_many()
+        assert a.doc.layers.len() == 3
+    }
+}
+test "all picked layers come in hand at once, and fade together" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = pile()
+        a.doc.layers[1].opacity = 0.5
+        pick_all(mut a, [0, 1, 2])
+        a.fade_many(0.8)
+        a.fade_many(0.4)
+        assert near_to(a.doc.layers[0].opacity, 0.4) && near_to(a.doc.layers[1].opacity, 0.2) && a.undo.len() == 1
+        a.take_many()
+        assert a.sel.len() == 3 && a.tool == .Select && a.pop == .None && !a.wide()
+    }
+}
+test "picked layers become one shape, and what is rubbed out on one of them leaves the others whole" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = pile()
+        a.doc.layers[0].items = [a.alloc(beam(50.0))]
+        a.doc.layers[1].items = [a.alloc(beam(120.0)), a.alloc(wipe_at(100.0)), a.alloc(Shape { atop: true, ..beam(170.0) })]
+        pick_all(mut a, [0, 1])
+        a.join_many()
+        let n: u64 = 0
+        while a.merge.on && n < 100000 {
+            a.merge_bit()
+            n += 1
+        }
+        assert names_of(a) == "Layer 1.Layer 3." && a.undo.len() == 1 && a.doc.layers[0].items.len() == 1 && a.sel == a.doc.layers[0].items
+        let r = rings(a.pool[a.sel[0]].sh, 0.03)
+        assert covers(r, pt(100.0, 50.0)) && covers(r, pt(50.0, 120.0)) && !covers(r, pt(100.0, 120.0)) && !covers(r, pt(50.0, 170.0))
+        a.do_undo()
+        assert a.doc.layers.len() == 3 && a.doc.layers[1].items.len() == 3
+    }
+}
+/// A slab at the bottom, and on the next layer paint that shows only on a soft line.
+fn soft_inside() -> (App, u64, u64) needs { Host, std.sys.Fs } {
+    let a = pile()
+    a.doc.layers[0].items = [a.alloc(plate_at(0.0, 0.0, 400.0, 400.0))]
+    let soft = Brush { size: 20.0, mode: MODE_DAB, dab: Dab { ps: .Some(Ps { a: PsTip { hard: 0.3 } }) } }
+    let base = a.alloc(Shape { brush: soft, ..beam(120.0) })
+    let top = a.alloc(Shape { atop: true, ..beam(120.0) })
+    a.doc.layers[1].items = [base, top]
+    a.cur = 1
+    (a, base, top)
+}
+test "paint inside a soft line keeps its ground in a group, whichever way it comes to other paint" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        for way in 0..6u64 {
+            let (a, base, top) = soft_inside()
+            if way >= 4 { a.doc.layers[1].groups.push(Group { id: 7, name: "Wing", items: [base, top] }) }
+            if way == 0 || way == 1 || way == 4 {
+                pick_all(mut a, [0, 1])
+                a.merge_many(way != 1)
+            }
+            if way == 2 { a.merge_down() }
+            if way == 3 || way == 5 { assert a.move_to([base, top], 0, .None, true, 0) }
+            let k = a.doc.layers[0].clone()
+            assert k.items.len() == 3 && k.items[1] == base && k.items[2] == top && a.undo.len() == 1 && sound(a)
+            let g = k.group_with(top) ?? 99
+            assert k.groups[g].own && k.groups[g].items == [base, top] && (way < 4 || k.groups[g].name == "Wing")
+            // The host is told: the slab, then two strokes on a sheet of their own.
+            let ds = a.draws_of(k.items, false)
+            let at: u64 = 0
+            for q in 0..ds.len() { if ds[q].kind == K_GROUND { at = q } }
+            assert at > 0 && ds[at].count.to_u64() == ds.len() - at - 1 && ds[at].x1 > ds[at].x0
+            // It comes back from a file like that.
+            let f = (try std.json.decode<Group>(std.json.encode(k.groups[g]))).ok() ?? Group {}
+            assert f.own
+            a.do_undo()
+            assert a.doc.layers[1].items == [base, top] && a.grounds().len() == 0
+        }
+    }
+}
+test "paint that leaves its soft ground behind is asked about, and nothing changes until then" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let (a, base, top) = soft_inside()
+        assert !a.move_to([top], 0, .None, true, 0)
+        assert a.undo.len() == 0 && a.doc.layers[1].items == [base, top] && a.doc.layers[0].items.len() == 1
+        assert a.move_to([top], 0, .None, true, 0)
+        assert a.undo.len() == 1 && a.doc.layers[1].items == [base] && a.pool[a.doc.layers[0].items[1]].sh.area.len() > 0
+    }
+}

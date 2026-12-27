@@ -179,7 +179,7 @@ public class Main extends Activity implements SurfaceHolder.Callback {
     }
     /** Drawings and brushes: those in the app's own folder first, and a way to all other files. */
     void open(int kind) {
-        File[] mine = kind == 1 || kind == 7 ? docs.listFiles(f -> f.getName().endsWith("." + EXT[kind])) : null;
+        File[] mine = kind == 1 || kind == 7 ? docs.listFiles(f -> f.getName().endsWith("." + EXT[kind]) && !f.getName().equals("autosave.slop")) : null; // that one is the app's own, and saving to it would damage it
         if (mine == null || mine.length == 0) { pick(kind); return; }
         Arrays.sort(mine, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
         String[] names = new String[mine.length]; for (int i = 0; i < names.length; i++) names[i] = mine[i].getName();

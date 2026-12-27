@@ -22,6 +22,7 @@ static size_t portion(const Set&s,const float*m,const DsDraw*d,size_t q,size_t e
   // another it looks cheap, and has all that lies under it painted at once.
   {size_t y=e;while(y<end&&d[y].kind==8)y++;if(!first&&y<end&&d[y].kind==7)break;}
   if(d[x].kind==8){while(x<end&&d[x].kind==8)x++;if(x<end&&(d[x].more&2))x=maskEnd(d,x,end);} // with all that is kept in it
+  else if(d[x].kind==GROUND)x=std::min(end,x+1+(size_t)d[x].count); // a group on its own ground is laid down in one go
   else if(lines(d[x]))x=groupEnd(d,x,end);else{x++;if(x<end&&d[x].kind==5)x++;}
   float c=costAll(d,e,x,m,s);if(!first&&(left<=0||c>(lines(d[e])||d[e].kind==8?left:left*.2f)))break; /* what a stroke costs is a guess: a large one is counted dab by dab, by fill() */ left-=c;e=x;first=false;if(left<=0)break;}
  return e;}

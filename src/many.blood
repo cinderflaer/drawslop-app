@@ -1,0 +1,636 @@
+/// Several layers in hand at once. The Select button of the Layers panel puts a round mark on every row; what is ticked is what the buttons are about.
+/// Whole layers are kept in `book.many`, by their picture number; lines and groups inside other layers are selected as ever.
+namespace drawslop
+
+/// What a button of the panel is about on one layer. `whole`: all of it, with what is hidden in it; else only `ids`.
+struct Chosen { l: u64 = 0, whole: bool = false, ids: Vec<u64> = [] }
+
+/// Whether the buttons are about what was picked in the list, and not about the one layer in use.
+pub fn App.wide(a: App) -> bool { a.book.choose || a.book.many.len() > 0 }
+/// Whether this layer is picked as a whole.
+pub fn App.has_picked(a: App, l: u64) -> bool { a.book.many.contains(a.doc.layers[l].tex) }
+/// The layers that are picked as a whole, lowest first.
+fn App.many_layers(a: App) -> Vec<u64> {
+    let v: Vec<u64> = []
+    for l in 0..a.doc.layers.len() { if a.has_picked(l) { v.push(l) } }
+    v
+}
+
+// ---- Picking
+/// Begins picking, with what is blue already, or ends it.
+pub fn App.choose(mut a: App, on: bool) {
+    a.book.many.clear()
+    a.book.choose = on
+    if on {
+        if !a.picked_inside() {
+            a.sel.clear()
+            a.book.many.push(a.doc.layers[a.cur].tex)
+        }
+        a.say("Tap the layers you want")
+        return
+    }
+    if a.picked_inside() { a.sel.clear() }
+    a.within = .None
+    a.nodes.clear()
+}
+/// A layer that was copied shares its strokes with the first until one of them changes. With several in hand each needs its own: these get new numbers.
+fn App.own_ids(mut a: App, l: u64) needs { Host, std.tasks.Tasks } {
+    let there: Vec<bool> = Vec.filled(a.pool.len(), false)
+    for k in 0..a.doc.layers.len() { if k != l {
+        for i in a.doc.layers[k].items { there[i] = true }
+        for g in a.doc.layers[k].groups { for i in g.items { there[i] = true } }
+    } }
+    let ids: Vec<u64> = []
+    for i in a.doc.layers[l].items { if there[i] { ids.push(i) } }
+    let cur = a.cur
+    a.cur = l
+    if ids.len() > 0 {
+        let v: Vec<Shape> = []
+        for i in ids { v.push(a.pool[i].sh.clone()) }
+        let out = a.alloc_all(move v)
+        a.swap_ones(ids, out)
+        // What was selected of them still is.
+        if a.sel.len() > 0 && cur == l { for k in 0..ids.len() { for z in 0..a.sel.len() { if a.sel[z] == ids[k] { a.sel[z] = out[k] } } } }
+    }
+    for g in 0..a.doc.layers[l].groups.len() {
+        if !a.doc.layers[l].groups[g].hide { continue }
+        let v = a.doc.layers[l].groups[g].items.clone()
+        for z in 0..v.len() { if v[z] < there.len() && there[v[z]] { v[z] = a.alloc(a.pool[v[z]].sh.clone()) } }
+        a.doc.layers[l].groups[g].items = move v
+    }
+    a.cur = cur
+}
+/// Nothing of this layer is selected any more.
+fn App.drop_from(mut a: App, l: u64) {
+    if a.sel.len() == 0 { return }
+    let on = a.ticked(a.doc.layers[l].items)
+    a.sel.retain { i => !on[i] }
+}
+/// The layer in use is one of those that are picked, as far as there are any.
+fn App.follow_pick(mut a: App) {
+    if a.has_picked(a.cur) { return }
+    if a.sel.len() > 0 {
+        let on = a.ticked(a.sel)
+        for i in a.doc.layers[a.cur].items { if on[i] { return } }
+        a.cur = a.layer_of(a.sel[a.sel.len() - 1]) ?? a.cur
+        return
+    }
+    let v = a.many_layers()
+    if v.len() > 0 { a.cur = v[v.len() - 1] }
+}
+/// Adds a layer to what is picked, or takes it out.
+pub fn App.toggle_layer(mut a: App, l: u64) {
+    let t = a.doc.layers[l].tex
+    // The first one that is added comes to the blue one.
+    if !a.wide() && !a.picked_inside() {
+        if a.cur == l { return }
+        a.sel.clear()
+        a.book.many.push(a.doc.layers[a.cur].tex)
+    }
+    a.nodes.clear()
+    a.within = .None
+    a.only.clear()
+    if a.book.many.contains(t) { a.book.many.retain { q => q != t } } else {
+        a.drop_from(l)
+        a.book.many.push(t)
+        a.cur = l
+    }
+    a.follow_pick()
+    // One layer and nothing else is what it is without all this.
+    if !a.book.choose && a.book.many.len() == 1 && a.sel.len() == 0 { a.book.many.clear() }
+    a.book.own = true
+}
+/// A row inside a layer is about to be added: its layer is no longer picked as a whole, and shares nothing with a copy.
+fn App.part_of(mut a: App, l: u64) needs { Host, std.tasks.Tasks } {
+    let t = a.doc.layers[l].tex
+    a.book.many.retain { q => q != t }
+    if a.sel.len() > 0 || a.book.many.len() > 0 { a.own_ids(l) }
+}
+/// How many rows are picked: a group or a bundle that is picked whole counts once.
+pub fn App.many_count(a: App) -> u64 {
+    let n = a.many_layers().len()
+    if a.sel.len() == 0 { return n }
+    let k: u64 = 0
+    while k < a.book.rows.len() {
+        let r = a.book.rows[k]
+        k += 1
+        if r.kind == 0 || a.has_picked(r.l) { continue }
+        let c = a.line_lit(r)
+        let next = k < a.book.rows.len() && a.book.rows[k].l == r.l && a.book.rows[k].kind > r.kind && a.book.rows[k].from >= r.from && a.book.rows[k].to <= r.to
+        if c == 0 || c < r.to - r.from && next { continue }
+        n += 1
+        while k < a.book.rows.len() && a.book.rows[k].l == r.l && a.book.rows[k].kind > r.kind && a.book.rows[k].from >= r.from { k += 1 }
+    }
+    // Picked in the drawing, in a layer that is not open.
+    if n == 0 { 1 } else { n }
+}
+/// The round mark at the left of a row. half: something in it is picked.
+pub fn App.tick(mut a: App, x: f32, y: f32, on: bool, half: bool, blue: bool) {
+    let d = a.dpi
+    let t = a.theme()
+    let white = rgb(0xffffff)
+    let c = pt(x, y)
+    if !on {
+        a.ring(x - 10.0 * d, y - 10.0 * d, 20.0 * d, 20.0 * d, 10.0 * d, t.ink.fade(0.55))
+        if half { a.dot(c, 5.0 * d, t.on) }
+        return
+    }
+    a.dot(c, 10.0 * d, if blue { white } else { t.on })
+    let q = if blue { t.on } else { white }
+    a.line(pt(x - 4.4 * d, y + 0.2 * d), pt(x - 1.2 * d, y + 3.6 * d), 2.0 * d, q)
+    a.line(pt(x - 1.2 * d, y + 3.6 * d), pt(x + 4.8 * d, y - 3.6 * d), 2.0 * d, q)
+}
+
+// ---- What the buttons do
+/// What is picked, layer by layer, lowest first.
+fn App.parts(mut a: App) -> Vec<Chosen> needs { Host, std.tasks.Tasks } {
+    let many = a.many_layers()
+    if many.len() + a.sel.len() > 1 { for l in many { a.own_ids(l) } }
+    let v: Vec<Chosen> = []
+    let at = a.homes()
+    let on = a.ticked(a.sel)
+    for l in 0..a.doc.layers.len() {
+        if many.contains(l) {
+            v.push(Chosen { l: l, whole: true, ids: a.doc.layers[l].items.clone() })
+            continue
+        }
+        let ids: Vec<u64> = []
+        for i in a.doc.layers[l].items { if on[i] && at[i].to_u64() == l + 1 { ids.push(i) } }
+        if ids.len() > 0 { v.push(Chosen { l: l, ids: move ids }) }
+    }
+    v
+}
+/// Says when there is nothing, or a lock on one of the layers.
+fn App.cannot(mut a: App, v: Vec<Chosen>) -> bool {
+    if v.len() == 0 {
+        a.say("Tap the layers you want first")
+        return true
+    }
+    for p in v { if a.doc.layers[p.l].locked {
+        a.say("${a.doc.layers[p.l].name} is locked. Tap the lock below first")
+        return true
+    } }
+    false
+}
+/// True when something was asked before and is asked again within a few seconds; says why it asks otherwise.
+fn App.sure(mut a: App, what: str, why: str) -> bool {
+    // Asked about wider paint after this was said yes to already: that holds.
+    if a.now - a.warned <= 6000.0 && a.book.warn == "wide" && what != "wide" { return true }
+    if a.now - a.warned <= 6000.0 && a.book.warn == what {
+        a.warned = -100000.0
+        return true
+    }
+    a.warned = a.now
+    a.book.warn = what.clone()
+    a.say(why)
+    false
+}
+/// Only the oldest of the steps an action made stays: one undo takes all of it back.
+fn App.one_step(mut a: App, before: u64) { if a.undo.len() > before + 1 { a.undo.truncate(before + 1) } }
+/// Picking is over, with this layer in use.
+fn App.chosen_done(mut a: App, l: u64) {
+    a.book.many.clear()
+    a.book.choose = false
+    a.cur = l
+    a.within = .None
+    a.nodes.clear()
+}
+
+/// Moves everything that is picked a tiny step. `more` belongs to the same push of the button.
+pub fn App.nudge_many(mut a: App, by: P, more: bool) needs { Host, std.tasks.Tasks } {
+    let v = a.parts()
+    if a.cannot(v) { return }
+    let m = Mat.shift(by.x, by.y)
+    let all: Vec<u64> = []
+    let hides = false
+    for p in v {
+        all.append_copy(p.ids)
+        if p.whole { for g in a.doc.layers[p.l].groups { if g.hide { hides = true } } }
+    }
+    if more && !hides && a.pushed.marks == a.marks && a.undo.len() > 0 && same_ids(a.pushed.ids, all) {
+        for i in all { a.pool[i].sh.map(m) }
+        a.rebuild_all(all)
+        a.soil_all(all)
+        a.redo.clear()
+        a.changed = true
+        return
+    }
+    let before = a.undo.len()
+    let was = a.sel.clone()
+    let cur = a.cur
+    let new: Vec<u64> = []
+    let left: Vec<u64> = []
+    for p in v {
+        a.cur = p.l
+        a.sel = p.ids.clone()
+        if p.ids.len() == 0 { continue }
+        a.map_sel(m)
+        if p.whole { a.map_hidden(p.l, m) }
+        new.append_copy(a.sel)
+        if !p.whole { left.append_copy(a.sel) }
+    }
+    // A held button is one step to undo, with the first of its pushes.
+    if more { a.undo.truncate(before) } else { a.one_step(before) }
+    let _ = was
+    a.cur = cur
+    a.sel = move left
+    a.book.own = true
+    a.nav_new = true
+    a.pushed = Pushed { ids: move new, marks: a.marks }
+}
+/// All of it in hand on the canvas.
+pub fn App.take_many(mut a: App) needs { Host, std.tasks.Tasks } {
+    let v = a.parts()
+    if a.cannot(v) { return }
+    let ids: Vec<u64> = []
+    let n: u64 = 0
+    for p in v {
+        if !a.doc.layers[p.l].visible || a.doc.layers[p.l].ghost { return a.say("${a.doc.layers[p.l].name} is hidden. Show it first") }
+        let f = if p.whole { a.free_items(p.l) } else { p.ids.clone() }
+        if f.len() > 0 { n += 1 }
+        ids.append_copy(f)
+    }
+    if ids.len() == 0 { return a.say("There is nothing on these layers yet") }
+    let l = a.layer_of(ids[ids.len() - 1]) ?? a.cur
+    a.chosen_done(l)
+    a.sel = move ids
+    a.bend = Bend {}
+    a.tool = .Select
+    a.pop = .None
+    a.say("All of $n layer${if n == 1 { "" } else { "s" }}: drag it, pull a corner to resize, or the dot to turn it")
+}
+/// One place up or down. They keep their order, and one at the end stays there.
+pub fn App.step_many(mut a: App, up: bool) needs { Host, std.tasks.Tasks } {
+    let v = a.parts()
+    if v.len() == 0 { return a.say("Tap the layers you want first") }
+    let before = a.undo.len()
+    let n = a.doc.layers.len()
+    let t = a.doc.layers[a.cur].tex
+    let moved = false
+    for k in 0..n {
+        let l = if up { n - 1 - k } else { k }
+        if !a.has_picked(l) || (if up { l + 1 >= n } else { l == 0 }) { continue }
+        let to = if up { l + 1 } else { l - 1 }
+        if a.has_picked(to) { continue }
+        if !moved { a.mark() }
+        moved = true
+        a.doc.layers.swap(l, to)
+    }
+    if moved { a.touch() }
+    for l in 0..n { if a.doc.layers[l].tex == t { a.cur = l } }
+    // What is picked inside other layers goes one place in its own.
+    if a.sel.len() > 0 {
+        let cur = a.cur
+        for l in 0..n {
+            if a.has_picked(l) || a.doc.layers[l].locked { continue }
+            a.cur = l
+            if a.can_step(up) {
+                let m = a.undo.len()
+                a.step_picked(up)
+                if a.undo.len() > m { moved = true }
+            }
+        }
+        a.cur = cur
+        a.book.own = true
+    }
+    a.one_step(before)
+    if !moved { a.say(if up { "They are at the top already" } else { "They are at the bottom already" }) }
+}
+/// Copies: layers together right above the highest of them, in the same order; the copies are what is picked then.
+pub fn App.copy_many(mut a: App) needs { Host, std.tasks.Tasks } {
+    let v = a.parts()
+    if v.len() == 0 { return a.say("Tap the layers you want first") }
+    let ls = a.many_layers()
+    if a.doc.layers.len() + ls.len() > 60 { return a.say("A drawing can have 60 layers, and this would be more") }
+    let before = a.undo.len()
+    if ls.len() > 0 {
+        a.mark()
+        let from: Vec<Layer> = []
+        for l in ls { from.push(a.doc.layers[l].clone()) }
+        let inner = a.sel.clone()
+        a.cur = ls[ls.len() - 1]
+        let new: Vec<u64> = []
+        for k in from {
+            a.new_layer("${k.name} copy")
+            let c = a.cur
+            let t = a.doc.layers[c].tex
+            a.doc.layers[c] = Layer { name: "${k.name} copy", tex: t, groups: [], ..k.clone() }
+            a.groups_again(c, k.groups)
+            new.push(t)
+        }
+        a.book.many = move new
+        a.sel = move inner
+    }
+    if a.sel.len() > 0 {
+        a.duplicate_sel()
+        a.book.own = true
+    }
+    a.one_step(before)
+    a.follow_pick()
+    a.touch()
+}
+/// Hides all of them, or shows them again when all are hidden; the same for locks.
+pub fn App.put_many_by(mut a: App, hide: bool) needs { Host } {
+    let ls = a.many_layers()
+    if ls.len() == 0 && a.sel.len() == 0 { return a.say("Tap the layers you want first") }
+    let before = a.undo.len()
+    if ls.len() > 0 {
+        a.mark()
+        let all = true
+        for l in ls { if (if hide { a.doc.layers[l].visible && !a.doc.layers[l].ghost } else { !a.doc.layers[l].locked }) { all = false } }
+        for l in ls { if hide {
+            a.doc.layers[l].visible = all
+            if all { a.doc.layers[l].ghost = false }
+        } else { a.doc.layers[l].locked = !all } }
+        a.touch()
+        a.say(if hide { if all { "Shown" } else { "Hidden" } } else { if all { "Unlocked" } else { "Locked" } })
+    }
+    if a.sel.len() > 0 {
+        a.put_picked_by(hide)
+        a.follow_pick()
+    }
+    a.one_step(before)
+}
+/// Whether all picked layers are locked.
+pub fn App.many_locked(a: App) -> bool {
+    let ls = a.many_layers()
+    for l in ls { if !a.doc.layers[l].locked { return false } }
+    ls.len() > 0
+}
+pub fn App.bin_many(mut a: App) needs { Host, std.tasks.Tasks } {
+    let v = a.parts()
+    if a.cannot(v) { return }
+    let ls = a.many_layers()
+    let n = a.doc.layers.len()
+    if ls.len() == n { return a.say("One layer has to stay. Take the mark off one of them") }
+    let before = a.undo.len()
+    if a.sel.len() > 0 { a.delete_sel() }
+    if ls.len() > 0 {
+        a.mark()
+        for k in 0..ls.len() { let _ = a.doc.layers.remove(ls[ls.len() - 1 - k]) ?? Layer {} }
+        a.touch()
+    }
+    a.one_step(before)
+    a.chosen_done(if ls.len() > 0 && ls[0] > 0 { ls[0] - 1 } else { if ls.len() > 0 { 0 } else { a.cur } })
+    a.say(if ls.len() > 0 { "${ls.len()} layer${if ls.len() == 1 { "" } else { "s" }} deleted" } else { "Deleted" })
+}
+/// How strong the strongest of them is.
+pub fn App.many_solid(a: App) -> f32 {
+    let v: f32 = 0.0
+    let any = false
+    for l in a.many_layers() {
+        v = fmax(v, a.doc.layers[l].opacity)
+        any = true
+    }
+    if a.sel.len() > 0 { v = fmax(v, a.picked_solid()) }
+    if any || a.sel.len() > 0 { v } else { 1.0 }
+}
+/// Fades all of them; those that differ keep their differences. One push of the slider is one step to undo.
+pub fn App.fade_many(mut a: App, to: f32) needs { Host, std.tasks.Tasks } {
+    let ls = a.many_layers()
+    if ls.len() == 0 && a.sel.len() == 0 { return a.say("Tap the layers you want first") }
+    if ls.len() == 0 { return a.fade_picked(to) }
+    if a.book.fades.len() == 0 {
+        a.mark()
+        for l in ls { a.book.fades.push((a.doc.layers[l].tex, a.doc.layers[l].opacity)) }
+    }
+    let most: f32 = 0.0
+    for q in a.book.fades { most = fmax(most, q.1) }
+    for q in a.book.fades { for l in ls { if a.doc.layers[l].tex == q.0 { a.doc.layers[l].opacity = if most > 0.001 { clampf(q.1 * to / most, 0.0, 1.0) } else { to } } } }
+    a.changed = true
+    if a.sel.len() > 0 {
+        let before = a.undo.len()
+        a.fade_picked(to)
+        a.undo.truncate(before)
+        a.book.own = true
+    }
+}
+
+// ---- Merging
+/// The layer this one is clipped to.
+fn App.base_of(a: App, l: u64) -> Option<u64> {
+    let k = l
+    while k > 0 {
+        k -= 1
+        if !a.doc.layers[k].clip { return .Some(k) }
+    }
+    .None
+}
+/// Whether paint of layer l lies over or under paint of these.
+fn App.crosses(a: App, l: u64, ids: [u64]) -> bool {
+    for i in a.doc.layers[l].items { for j in ids { if a.boxes_meet(i, j) { return true } } }
+    false
+}
+/// Why these layers would look different as one; empty when they would not.
+fn App.merge_shows(a: App, ls: Vec<u64>, apart: bool) -> str {
+    let to = ls[0]
+    let low: view Layer = a.doc.layers[to]
+    if low.blend != 0 || low.opacity < 0.999 { return "${low.name} has a blend mode or opacity of its own" }
+    let under = low.items.clone()
+    let last = to
+    for z in 1..ls.len() {
+        let l = ls[z]
+        let k: view Layer = a.doc.layers[l]
+        if k.blend != 0 || k.opacity < 0.999 { return "${k.name} has a blend mode or opacity of its own" }
+        if k.grain != low.grain || a.burnt(l) { return "${k.name} has a grain of its own" }
+        let base: Option<u64> = if k.clip { a.base_of(l) } else { .None }
+        let held = if base is .Some(b) { ls.contains(b) } else { false }
+        if k.clip != low.clip && !held || k.clip && low.clip && base != a.base_of(to) { return "${k.name} is clipped in another way" }
+        for m in last + 1..l { if a.doc.layers[m].visible && a.crosses(m, k.items) { return "${a.doc.layers[m].name} lies in between" } }
+        // Something that stays is clipped to one that goes.
+        if !k.clip { for m in l + 1..a.doc.layers.len() {
+            if !a.doc.layers[m].clip { break }
+            if !ls.contains(m) { return "${a.doc.layers[m].name} is clipped to ${k.name}" }
+        } }
+        // A group on its own ground rubs out nothing of what lies under it.
+        for i in (if apart && !held && k.groups.len() == 0 { [] } else { k.items.clone() }) {
+            let s: view Shape = a.pool[i].sh
+            if !(erases(s) || smears(s) || held && is_wet(s)) { continue }
+            for j in under { if a.boxes_meet(i, j) { return if held && is_wet(s) { "Live water can't be clipped" } else { "${k.name} has rubbed out or smudged places" } } }
+        }
+        if !apart && under.len() > 0 && k.items.len() > 0 && is_wet(a.pool[under[under.len() - 1]].sh) && is_wet(a.pool[k.items[0]].sh) && a.boxes_meet(under[under.len() - 1], k.items[0]) { return "Wet paint would run together" }
+        under.append_copy(k.items)
+        last = l
+    }
+    ""
+}
+/// Puts layers together into the lowest of them, in their order. Paint that was kept inside the paint of its own layer, or in the layer it was
+/// clipped to, still shows only there. `apart`: each stays a group of its own, with its name.
+fn App.merge_layers(mut a: App, ls: Vec<u64>, apart: bool) -> bool needs { Host, std.tasks.Tasks } {
+    let (sel, cur) = (a.sel.clone(), a.cur)
+    a.mark()
+    for z in 1..ls.len() { a.own_ids(ls[z]) }
+    let to = ls[0]
+    let held: Vec<u64> = []
+    let soft = false
+    // Layers clipped to one of the others first: on the new layer their paint shows only on paint, as Inside does.
+    if !a.doc.layers[to].clip { for z in 1..ls.len() {
+        if !a.doc.layers[ls[z]].clip { continue }
+        let b = a.base_of(ls[z]) ?? ls[z]
+        if !ls.contains(b) { continue }
+        // Everything under it that is not on the layer it is clipped to.
+        let more: Vec<u64> = []
+        for y in 0..z { if ls[y] != b { more.append_copy(a.doc.layers[ls[y]].items) } }
+        held.append_copy(a.clip_by(ls[z], b, more))
+        // An outline is only used where other paint lies under it.
+        if !a.crisp_ground(a.doc.layers[b].items) { for i in a.doc.layers[ls[z]].items { for j in more { if a.boxes_meet(i, j) { soft = true } } } }
+    } }
+    let was = a.doc.layers.clone()
+    let below: Vec<u64> = []
+    let gs: Vec<Group> = []
+    let away: Vec<u64> = []
+    // What came together, for paint in it that has to keep its ground.
+    let sets: Vec<Group> = []
+    // Numbers for new groups go on where all layers together stop.
+    let id = a.new_group_id()
+    for l in ls {
+        let k = a.doc.layers[l].clone()
+        below.append_copy(k.items)
+        for g in k.groups { gs.push(g.clone()) }
+        // A group can't lie in a group: those there are stay, and the loose lines between them become groups with the name of the layer.
+        let part: u64 = 0
+        let run: Vec<u64> = []
+        for y in 0..=k.items.len() {
+            let loose = false
+            if y < k.items.len() { loose = !is_gap(a.pool[k.items[y]].sh) && k.group_with(k.items[y]).is_none() }
+            if loose {
+                run.push(k.items[y])
+                continue
+            }
+            if run.len() == 0 { continue }
+            part += 1
+            let one = Group { id: id, name: if part == 1 { k.name.clone() } else { "${k.name} $part" }, items: run.clone(), own: apart && !k.clip && run.len() == k.items.len() && a.minds_ground(run) }
+            if apart {
+                if !k.visible { away.push(id) }
+                gs.push(move one)
+                id += 1
+            } else { sets.push(move one) }
+            run.clear()
+        }
+        if apart && !k.visible { for g in k.groups { if !g.hide { away.push(g.id) } } }
+    }
+    let name = if apart { a.new_group_name() } else { a.doc.layers[to].name.clone() }
+    a.doc.layers[to].name = move name
+    a.doc.layers[to].items = move below
+    a.doc.layers[to].groups = move gs
+    if apart { a.doc.layers[to].visible = true }
+    for z in 1..ls.len() { let _ = a.doc.layers.remove(ls[ls.len() - z]) ?? Layer {} }
+    a.cur = to
+    a.sel.clear()
+    a.keep_inside_of(was, held, sets)
+    // What was hidden as a layer is hidden as a group.
+    for g in away { if a.group_at(g) is .Some(q) { a.put_away(q.0, q.1) } }
+    a.nav_new = true
+    a.touch()
+    if soft { a.book.wider = true }
+    !a.wider_no(sel, cur)
+}
+/// The paint of layer l shows only on that of layer b from now on, wherever it lies. more: other paint that is going to be there.
+fn App.clip_by(mut a: App, l: u64, b: u64, more: Vec<u64>) -> Vec<u64> needs { Host, std.tasks.Tasks } {
+    let g = Grounds {}
+    let old: Vec<u64> = []
+    let new: Vec<Shape> = []
+    for i in a.doc.layers[l].items {
+        let s: view Shape = a.pool[i].sh
+        if is_gap(s) || is_wet(s) || smears(s) || erases(s) || s.burn.len() > 0 { continue }
+        let c = a.pool[i].sh.clone()
+        if s.atop { hold_in(mut c, g.of(a, a.lies_over(i, a.doc.layers[l].items))) }
+        for j in more { if a.boxes_meet(i, j) {
+            hold_in(mut c, g.of(a, a.lies_over(i, a.doc.layers[b].items)))
+            break
+        } }
+        c.atop = true
+        old.push(i)
+        new.push(move c)
+    }
+    let cur = a.cur
+    a.cur = l
+    let out = a.alloc_all(move new)
+    a.swap_ones(old, out)
+    a.cur = cur
+    out
+}
+/// The buttons Merge and Group (`apart`). Picked layers become one layer: in one piece, or with each of them as a group in it.
+/// Groups and lines picked inside layers become one group either way.
+pub fn App.merge_many(mut a: App, apart: bool) needs { Host, std.tasks.Tasks } {
+    let v = a.parts()
+    if a.cannot(v) { return }
+    let ls = a.many_layers()
+    if ls.len() == 0 {
+        a.group_sel()
+        a.book.own = true
+        return a.follow_pick()
+    }
+    if a.sel.len() > 0 { return a.say("Pick only whole layers, or only things inside them") }
+    if ls.len() == 1 { return a.say(if apart { "Pick two or more layers to group" } else { "Pick two or more layers to merge" }) }
+    for l in ls { if !apart && !a.doc.layers[l].visible || a.doc.layers[l].ghost { return a.say("${a.doc.layers[l].name} is hidden. Show it first") } }
+    let why = a.merge_shows(ls, apart)
+    if !why.is_empty() && !a.sure(if apart { "group" } else { "merge" }, "$why, so it would look different as one layer. Tap again to ${if apart { "group" } else { "merge" }}") { return }
+    let t = a.doc.layers[ls[0]].tex
+    if !a.merge_layers(ls, apart) { return }
+    a.chosen_done(ls[0])
+    // Open, so the groups are there to see.
+    if apart && !a.book.layers.contains(t) {
+        a.book.layers.push(t)
+        a.book.turn += 1
+    }
+    a.say(if apart { "${ls.len()} layers are groups in one layer now: ${a.doc.layers[a.cur].name}" } else { "${ls.len()} layers are one now: ${a.doc.layers[a.cur].name}" })
+}
+/// The layer in use goes on the one below.
+pub fn App.merge_down(mut a: App) needs { Host, std.tasks.Tasks } {
+    let c = a.cur
+    if c == 0 { return }
+    let k: view Layer = a.doc.layers[c]
+    // A layer clipped to the one below stays inside it.
+    let why = k.blend != 0 || k.opacity < 0.999 || k.clip && a.doc.layers[c - 1].clip != k.clip && !a.merge_shows([c - 1, c], false).is_empty() || k.grain != a.doc.layers[c - 1].grain || a.burnt(c)
+    if why && !a.sure("down", "This layer blends or clips: merging changes the look. Tap again to merge") { return }
+    if !a.merge_layers([c - 1, c], false) { return }
+    if a.pop != .None { a.pop = .Layers }
+    a.say("Merged down")
+}
+/// Everything on the picked layers as one shape, on the lowest. What is hidden or locked inside them stays as it is.
+pub fn App.join_many(mut a: App) needs { Host, std.tasks.Tasks } {
+    if a.merge.on { return }
+    let v = a.parts()
+    if a.cannot(v) { return }
+    let ls = a.many_layers()
+    if ls.len() > 0 && a.sel.len() > 0 { return a.say("Pick only whole layers, or only things inside them") }
+    if v.len() == 1 && ls.len() == 1 {
+        a.cur = ls[0]
+        a.join_layer()
+        return
+    }
+    let ids: Vec<u64> = []
+    let from: Vec<u64> = []
+    let tex: Vec<u64> = []
+    let mute: Vec<u64> = []
+    let paint = false
+    for p in v {
+        let l: view Layer = a.doc.layers[p.l]
+        if !l.visible || l.ghost { return a.say("${l.name} is hidden. Show it first") }
+        let f = if p.whole { a.free_items(p.l) } else { p.ids.clone() }
+        from.push(ids.len())
+        ids.append_copy(f)
+        tex.push(l.tex)
+        // In one colour, what shows only on other paint adds nothing to it.
+        let clip = false
+        if p.whole && l.clip { if a.base_of(p.l) is .Some(b) { clip = ls.contains(b) } }
+        for i in f {
+            let s: view Shape = a.pool[i].sh
+            if !s.tex.is_empty() { return a.say("Texture shapes stay whole: use Erase or Clip to layer below") }
+            if erases(s) || smears(s) { continue }
+            if clip || p.whole && s.atop { mute.push(i) } else { paint = true }
+        }
+    }
+    if !paint { return a.say("There is nothing here to make a shape of") }
+    if ids.len() == 1 && a.pool[ids[0]].sh.fill && !a.pool[ids[0]].sh.stroke { return a.say("This is one shape already") }
+    let was = a.sel.clone()
+    a.sel = ids.clone()
+    let loses = a.merge_loses()
+    a.sel = move was
+    for p in v { if p.whole && (a.doc.layers[p.l].blend != 0 || a.doc.layers[p.l].opacity < 0.999) { loses = true } }
+    if loses && !a.sure("shape", "One flat colour: textures and other colours go. Tap again to make one shape") { return }
+    a.nodes.clear()
+    a.bend = Bend {}
+    a.merge = Merge { on: true, ids: move ids, from: move from, mute: a.ticked(mute), layers: move tex }
+}
