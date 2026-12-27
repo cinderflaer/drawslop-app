@@ -110,8 +110,6 @@ fn layer_words(id: u64, label: str) -> (str, str) {
         3713 => return said("Opacity", "Fades everything you picked. Layers that differ keep their differences.")
         3714 => return said("", "Makes one layer of the layers you picked, in the place of the lowest. Groups and lines you picked inside layers become one group.")
         3715 => return said("", "Puts the layers you picked together in one layer. Each stays a group in it, with its own name, eye and lock.")
-        3716 => return said("", "Mirrors what you picked from left to right, around its own middle. With nothing picked it mirrors the whole layer.")
-        3717 => return said("", "Mirrors what you picked from top to bottom, around its own middle. With nothing picked it mirrors the whole layer.")
         3710 => return said("", "Hides the paint of this layer, while the layers clipped to it keep its shape.")
         7200 => return said("Rename layer", "Gives this layer another name. A double tap on the layer does the same.")
         _ => {}

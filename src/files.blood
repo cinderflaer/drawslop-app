@@ -98,10 +98,6 @@ pub fn App.autosave(mut a: App) needs { std.sys.Fs } {
 }
 pub fn App.place_svg(mut a: App) needs { Host, std.sys.Fs } {
     let .Some(p) = a.ask(4) else { return }
-    a.place_svg_file(p)
-}
-/// Puts the shapes of an SVG into the drawing, and picks them.
-pub fn App.place_svg_file(mut a: App, p: str) needs { Host, std.sys.Fs } {
     let .Some(t) = read(p) else { return a.say("Could not read that file") }
     let v = import_svg(t)
     if v.len() == 0 { return a.say("No shapes found in that SVG") }
@@ -113,10 +109,6 @@ pub fn App.place_svg_file(mut a: App, p: str) needs { Host, std.sys.Fs } {
 }
 pub fn App.load_brush(mut a: App, mode: u64) needs { Host, std.sys.Fs, std.tasks.Tasks } {
     let .Some(p) = a.ask(7) else { return }
-    a.load_brush_file(p, mode)
-}
-/// Brings in a brush library, or makes a brush of an SVG.
-pub fn App.load_brush_file(mut a: App, p: str, mode: u64) needs { Host, std.sys.Fs, std.tasks.Tasks } {
     if p.ends_with(".slopbrush") || p.ends_with(".abr") || p.ends_with(".ABR") || p.ends_with(".ai") || p.ends_with(".AI") {
         if a.scribe.there {
             // A library may take minutes. Drawing goes on meanwhile.
@@ -165,10 +157,6 @@ pub fn App.load_kept(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
 /// Asks for a reference photo and keeps a copy, so the drawing still has it when the original moves.
 pub fn App.add_photo(mut a: App) needs { Host, std.sys.Fs } {
     let .Some(p) = a.ask(5) else { return }
-    a.add_photo_file(p)
-}
-/// The same for a photo that is known already.
-pub fn App.add_photo_file(mut a: App, p: str) needs { Host, std.sys.Fs } {
     let size: Vec<f32> = [0.0, 0.0]
     if Host.photo(p, mut size) == 0 || size[0] < 1.0 || size[1] < 1.0 {
         a.photo_in = ""

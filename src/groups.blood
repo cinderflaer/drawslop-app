@@ -5,10 +5,9 @@
 /// strokes has to ask whether something is hidden. In a file its members are back in the layer: an older version of the app shows them.
 namespace drawslop
 
-/// own: it keeps its own ground. What shows inside paint, rubs out or smudges in it has to do with the paint of the group only, not with what lies under it.
 /// id is its own in the whole drawing. gap: the shape that keeps the place of a hidden group.
 @derive(std.Json)
-pub struct Group { id: u64 = 0, name: str = "", hide: bool = false, lock: bool = false, gap: u64 = 0, items: Vec<u64> = [], own: bool = false }
+pub struct Group { id: u64 = 0, name: str = "", hide: bool = false, lock: bool = false, gap: u64 = 0, items: Vec<u64> = [] }
 
 /// A shape with nothing in it.
 pub fn is_gap(s: Shape) -> bool { !s.fill && !s.stroke && s.paths.len() == 0 && s.tex.is_empty() && s.burn.len() == 0 }
@@ -176,7 +175,7 @@ pub fn App.groups_among(a: App, ids: Vec<u64>) -> Vec<Group> {
         if !some { continue }
         let mine = a.ticked(g.items)
         for i in 0..ids.len() { if mine[ids[i]] { at.push(i) } }
-        if at.len() == g.items.len() { v.push(Group { name: g.name.clone(), lock: false, items: move at, id: g.id, own: g.own }) }
+        if at.len() == g.items.len() { v.push(Group { name: g.name.clone(), lock: false, items: move at, id: g.id }) }
     } }
     v
 }
@@ -186,7 +185,7 @@ pub fn App.regroup(mut a: App, l: u64, from: Vec<Group>, ids: Vec<u64>, own: boo
         let v: Vec<u64> = []
         for k in g.items { if k < ids.len() { v.push(ids[k]) } }
         if v.len() == 0 { continue }
-        let made = Group { id: if own { g.id } else { a.new_group_id() }, name: if own { g.name.clone() } else { a.copy_name(g.name) }, items: move v, own: g.own }
+        let made = Group { id: if own { g.id } else { a.new_group_id() }, name: if own { g.name.clone() } else { a.copy_name(g.name) }, items: move v }
         a.doc.layers[l].groups.push(move made)
     }
 }
@@ -531,8 +530,11 @@ pub fn App.group_sel(mut a: App) needs { Host } {
         }
     }
     // Said once; a second tap means it.
-    if lost > 0 && !a.sure("gather", "Other paint lies in between, so this would look different. Tap again to group") { return }
-    let (sel, cur) = (a.sel.clone(), a.cur)
+    if lost > 0 && a.now - a.warned > 6000.0 {
+        a.warned = a.now
+        return a.say("Other paint lies in between, so this would look different. Tap again to group")
+    }
+    a.warned = -100000.0
     let was = a.doc.layers.clone()
     a.mark()
     a.swap_all(far, Vec.filled(far.len(), []))
@@ -549,24 +551,19 @@ pub fn App.group_sel(mut a: App) needs { Host } {
     a.cur = l
     a.nodes.clear()
     a.sel = ids.clone()
-    a.keep_inside_of(was, [], [])
-    if a.wider_no(sel, cur) { return }
+    a.keep_inside_of(was, [])
     a.nav_new = true
     a.say(if from.len() > 0 { "$name, on ${a.doc.layers[l].name}" } else { "$name. Double tap it to change one line" })
 }
 /// Takes the selected groups apart. What was in them stays selected, and nothing moves.
-pub fn App.ungroup_sel(mut a: App) needs { Host } {
+pub fn App.ungroup_sel(mut a: App) {
     let v = a.sel_groups()
     if v.len() == 0 { return a.say("Select a group first") }
-    let was = a.doc.layers.clone()
-    let (sel, cur) = (a.sel.clone(), a.cur)
     a.mark()
     let ids: Vec<u64> = []
     for q in v { ids.push(a.doc.layers[q.0].groups[q.1].id) }
     for l in mut a.doc.layers { l.groups.retain { g => !ids.contains(g.id) } }
     a.within = .None
-    a.keep_inside_of(was, [], [])
-    if a.wider_no(sel, cur) { return }
     a.say(if ids.len() == 1 { "Ungrouped" } else { "${ids.len()} groups taken apart" })
 }
 /// Takes the members out of the list of their layer; the gap stays in their place.

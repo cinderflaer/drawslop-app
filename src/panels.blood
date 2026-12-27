@@ -290,22 +290,22 @@ priv fn layers(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
     let wide = a.wide()
     if !a.down { a.book.fades.clear() }
     let half = !wide && a.cur < n && (a.has_clipped(a.cur) || a.doc.layers[a.cur].ghost)
-    let most = a.h - a.top() - (if half { 476.0 } else { 438.0 }) * d
+    let most = a.h - a.top() - (if half { 434.0 } else { 396.0 }) * d
     // The bars for a selection stay free.
     if some && a.bar_tall > 0.0 { most = fmax(most - fmax(a.bar_tall - 90.0 * d, 0.0), fmin(most, 190.0 * d)) }
     a.book_begin(fmin(a.book.tall, most))
     let list = fmin(a.book.tall, most)
-    let h = list + (if half { 368.0 } else { 330.0 }) * d
+    let h = list + (if half { 326.0 } else { 288.0 }) * d
     let x = a.right_x(w)
     let y = a.top() + 10.0 * d
     a.panel(x, y, w, h)
     a.text(2, x + 18.0 * d, y + 28.0 * d, if wide { "${a.many_count()} picked" } else { "Layers" }, t.ink)
     // Several layers or groups in hand: tap to begin, tap to end.
-    if a.btn(3712, x + w - (if wide { 138.0 } else { 208.0 }) * d, y + 11.0 * d, (if wide { 82.0 } else { 64.0 }) * d, 34.0 * d, if wide { "Done" } else { "Select" }, wide) {
+    if a.btn(3712, x + w - 208.0 * d, y + 11.0 * d, 64.0 * d, 34.0 * d, if wide { "Done" } else { "Select" }, wide) {
         a.choose(!wide)
         wide = a.wide()
     }
-    if !wide && a.btn(398, x + w - 138.0 * d, y + 13.0 * d, 82.0 * d, 30.0 * d, "Print it", false) { let _ = a.print_it() }
+    if a.btn(398, x + w - 138.0 * d, y + 13.0 * d, 82.0 * d, 30.0 * d, "Print it", false) { let _ = a.print_it() }
     if a.icon_btn(400, I_PLUS, x + w - 30.0 * d, y + 28.0 * d, 34.0 * d, false, true) {
         a.mark()
         a.new_layer("Layer ${n + 1}")
@@ -431,9 +431,6 @@ priv fn layers(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
         by += 38.0 * d
     }
     a.shift_row(x + 18.0 * d, by + 90.0 * d, w - 36.0 * d)
-    if a.btn(3716, x + 18.0 * d, by + 130.0 * d, hw, 34.0 * d, "Flip horizontal", false) { a.flip_picked(true) }
-    if a.btn(3717, x + 24.0 * d + hw, by + 130.0 * d, hw, 34.0 * d, "Flip vertical", false) { a.flip_picked(false) }
-    by += 42.0 * d
     if a.wide() {
         let bw = (w - 48.0 * d) / 3.0
         if a.btn(3714, x + 18.0 * d, by + 129.0 * d, bw, 34.0 * d, "Merge", false) { a.merge_many(false) }
@@ -1406,19 +1403,14 @@ pub fn App.build_ui(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
     if a.now - a.toast_t < stay {
         let s = a.toast.clone()
         let t = a.theme()
-        // The layer panel says at its top what is picked: a message keeps to the left of it, or goes to the bottom where there is no room.
-        let free = if (a.pop == .Layers || a.pop == .Blend || a.pop == .Grain) && !a.zen && !a.home.on { a.book.z.x - 10.0 * d } else { a.w }
-        let low = free < a.w && free < 330.0 * d
-        if low { free = a.w }
-        let ls = a.two_lines(1, s, free - (if free < a.w { 56.0 } else { 150.0 }) * d)
+        let ls = a.two_lines(1, s, a.w - 150.0 * d)
         let w: f32 = 0.0
         for q in ls { w = fmax(w, a.text_w(1, q) + 36.0 * d) }
         let more = 20.0 * d * (ls.len() - 1).to_f32()
         let k = clampf((stay - (a.now - a.toast_t)) / 250.0, 0.0, 1.0)
-        let y = if low { a.h - 62.0 * d - more } else { a.top() + 14.0 * d }
-        let mid = fmin(a.w * 0.5, free - w * 0.5)
-        a.box(mid - w * 0.5, y, w, 36.0 * d + more, 18.0 * d, t.panel.mix(t.ink, 0.1).fade(k))
-        for i in 0..ls.len() { a.text_mid(1, mid, y + 18.0 * d + 20.0 * d * i.to_f32(), ls[i], t.ink.fade(k)) }
+        let y = a.top() + 14.0 * d
+        a.box((a.w - w) * 0.5, y, w, 36.0 * d + more, 18.0 * d, t.panel.mix(t.ink, 0.1).fade(k))
+        for i in 0..ls.len() { a.text_mid(1, a.w * 0.5, y + 18.0 * d + 20.0 * d * i.to_f32(), ls[i], t.ink.fade(k)) }
     }
     a.pour_bar()
     a.loader_draw()

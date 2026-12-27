@@ -1476,7 +1476,6 @@ fn App.pen_of(a: App, j: StrokeJob, id: u64, q: Path, paint: Option<Col>) -> (Ai
         p.k = at
         p.wide = (hi / unit).to_f64()
         if j.kinds[at ?? 0].b.mode == MODE_ART && b.turn > 0.0 { p.flip = rand01((s.seed * 1000.0).to_u64() * 31 + 5) < 0.5 }
-        if j.kinds[at ?? 0].b.mode == MODE_ART && (s.mir == MIR_H || s.mir == MIR_V) { p.flip = !p.flip }
     }
     if how == LIVE_SCATTER {
         // Scattered artwork does not follow a width; it gets the middle one.

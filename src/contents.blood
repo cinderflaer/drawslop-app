@@ -28,8 +28,6 @@ pub struct Book {
     z: Zone = Zone {}, more: Option<P> = .None, adding: bool = false
     // Several layers picked, see many.blood: while `choose` every tap adds or takes away. fades: how strong they were when the slider was taken; warn: what was asked last
     choose: bool = false, many: Vec<u64> = [], fades: Vec<(u64, f32)> = [], warn: str = ""
-    // Paint kept inside soft paint was given an outline: it may show wider than it did, see keeps_in.blood
-    wider: bool = false
 }
 pub const ROW_ID: u64 = 40000
 /// Pictures of groups come after those of the home screen.
@@ -636,10 +634,9 @@ pub fn App.move_to(mut a: App, ids: Vec<u64>, l: u64, by: Option<u64>, above: bo
         a.marks -= 1
         return false
     }
-    let (sel, cur) = (a.sel.clone(), a.cur)
     a.cur = l
-    a.keep_inside_of(before, [], if into == 0 { [Group { items: ids.clone() }] } else { [] })
-    !a.wider_no(sel, cur)
+    a.keep_inside_of(before, [])
+    true
 }
 /// The row in the hand, while it is dragged and when it lands. `y` is where the list starts on the screen, less how far it is scrolled.
 pub fn App.book_drag(mut a: App, x: f32, y: f32, w: f32, z: Zone) needs { Host } {

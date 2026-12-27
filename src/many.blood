@@ -26,7 +26,7 @@ pub fn App.choose(mut a: App, on: bool) {
             a.sel.clear()
             a.book.many.push(a.doc.layers[a.cur].tex)
         }
-        a.say("Tap the layers you want")
+        a.say("Tap every layer you want, then a button below. Done when you are ready")
         return
     }
     if a.picked_inside() { a.sel.clear() }
@@ -174,8 +174,6 @@ fn App.cannot(mut a: App, v: Vec<Chosen>) -> bool {
 }
 /// True when something was asked before and is asked again within a few seconds; says why it asks otherwise.
 fn App.sure(mut a: App, what: str, why: str) -> bool {
-    // Asked about wider paint after this was said yes to already: that holds.
-    if a.now - a.warned <= 6000.0 && a.book.warn == "wide" && what != "wide" { return true }
     if a.now - a.warned <= 6000.0 && a.book.warn == what {
         a.warned = -100000.0
         return true
@@ -422,7 +420,7 @@ fn App.crosses(a: App, l: u64, ids: [u64]) -> bool {
     false
 }
 /// Why these layers would look different as one; empty when they would not.
-fn App.merge_shows(a: App, ls: Vec<u64>, apart: bool) -> str {
+fn App.merge_shows(a: App, ls: Vec<u64>) -> str {
     let to = ls[0]
     let low: view Layer = a.doc.layers[to]
     if low.blend != 0 || low.opacity < 0.999 { return "${low.name} has a blend mode or opacity of its own" }
@@ -442,13 +440,12 @@ fn App.merge_shows(a: App, ls: Vec<u64>, apart: bool) -> str {
             if !a.doc.layers[m].clip { break }
             if !ls.contains(m) { return "${a.doc.layers[m].name} is clipped to ${k.name}" }
         } }
-        // A group on its own ground rubs out nothing of what lies under it.
-        for i in (if apart && !held && k.groups.len() == 0 { [] } else { k.items.clone() }) {
+        for i in k.items {
             let s: view Shape = a.pool[i].sh
             if !(erases(s) || smears(s) || held && is_wet(s)) { continue }
             for j in under { if a.boxes_meet(i, j) { return if held && is_wet(s) { "Live water can't be clipped" } else { "${k.name} has rubbed out or smudged places" } } }
         }
-        if !apart && under.len() > 0 && k.items.len() > 0 && is_wet(a.pool[under[under.len() - 1]].sh) && is_wet(a.pool[k.items[0]].sh) && a.boxes_meet(under[under.len() - 1], k.items[0]) { return "Wet paint would run together" }
+        if under.len() > 0 && k.items.len() > 0 && is_wet(a.pool[under[under.len() - 1]].sh) && is_wet(a.pool[k.items[0]].sh) && a.boxes_meet(under[under.len() - 1], k.items[0]) { return "Wet paint would run together" }
         under.append_copy(k.items)
         last = l
     }
@@ -456,13 +453,11 @@ fn App.merge_shows(a: App, ls: Vec<u64>, apart: bool) -> str {
 }
 /// Puts layers together into the lowest of them, in their order. Paint that was kept inside the paint of its own layer, or in the layer it was
 /// clipped to, still shows only there. `apart`: each stays a group of its own, with its name.
-fn App.merge_layers(mut a: App, ls: Vec<u64>, apart: bool) -> bool needs { Host, std.tasks.Tasks } {
-    let (sel, cur) = (a.sel.clone(), a.cur)
+fn App.merge_layers(mut a: App, ls: Vec<u64>, apart: bool) needs { Host, std.tasks.Tasks } {
     a.mark()
     for z in 1..ls.len() { a.own_ids(ls[z]) }
     let to = ls[0]
     let held: Vec<u64> = []
-    let soft = false
     // Layers clipped to one of the others first: on the new layer their paint shows only on paint, as Inside does.
     if !a.doc.layers[to].clip { for z in 1..ls.len() {
         if !a.doc.layers[ls[z]].clip { continue }
@@ -472,21 +467,18 @@ fn App.merge_layers(mut a: App, ls: Vec<u64>, apart: bool) -> bool needs { Host,
         let more: Vec<u64> = []
         for y in 0..z { if ls[y] != b { more.append_copy(a.doc.layers[ls[y]].items) } }
         held.append_copy(a.clip_by(ls[z], b, more))
-        // An outline is only used where other paint lies under it.
-        if !a.crisp_ground(a.doc.layers[b].items) { for i in a.doc.layers[ls[z]].items { for j in more { if a.boxes_meet(i, j) { soft = true } } } }
     } }
     let was = a.doc.layers.clone()
     let below: Vec<u64> = []
     let gs: Vec<Group> = []
     let away: Vec<u64> = []
-    // What came together, for paint in it that has to keep its ground.
-    let sets: Vec<Group> = []
     // Numbers for new groups go on where all layers together stop.
     let id = a.new_group_id()
     for l in ls {
         let k = a.doc.layers[l].clone()
         below.append_copy(k.items)
         for g in k.groups { gs.push(g.clone()) }
+        if !apart { continue }
         // A group can't lie in a group: those there are stay, and the loose lines between them become groups with the name of the layer.
         let part: u64 = 0
         let run: Vec<u64> = []
@@ -499,15 +491,12 @@ fn App.merge_layers(mut a: App, ls: Vec<u64>, apart: bool) -> bool needs { Host,
             }
             if run.len() == 0 { continue }
             part += 1
-            let one = Group { id: id, name: if part == 1 { k.name.clone() } else { "${k.name} $part" }, items: run.clone(), own: apart && !k.clip && run.len() == k.items.len() && a.minds_ground(run) }
-            if apart {
-                if !k.visible { away.push(id) }
-                gs.push(move one)
-                id += 1
-            } else { sets.push(move one) }
+            if !k.visible { away.push(id) }
+            gs.push(Group { id: id, name: if part == 1 { k.name.clone() } else { "${k.name} $part" }, items: run.clone() })
+            id += 1
             run.clear()
         }
-        if apart && !k.visible { for g in k.groups { if !g.hide { away.push(g.id) } } }
+        if !k.visible { for g in k.groups { if !g.hide { away.push(g.id) } } }
     }
     let name = if apart { a.new_group_name() } else { a.doc.layers[to].name.clone() }
     a.doc.layers[to].name = move name
@@ -517,13 +506,11 @@ fn App.merge_layers(mut a: App, ls: Vec<u64>, apart: bool) -> bool needs { Host,
     for z in 1..ls.len() { let _ = a.doc.layers.remove(ls[ls.len() - z]) ?? Layer {} }
     a.cur = to
     a.sel.clear()
-    a.keep_inside_of(was, held, sets)
+    a.keep_inside_of(was, held)
     // What was hidden as a layer is hidden as a group.
     for g in away { if a.group_at(g) is .Some(q) { a.put_away(q.0, q.1) } }
     a.nav_new = true
     a.touch()
-    if soft { a.book.wider = true }
-    !a.wider_no(sel, cur)
 }
 /// The paint of layer l shows only on that of layer b from now on, wherever it lies. more: other paint that is going to be there.
 fn App.clip_by(mut a: App, l: u64, b: u64, more: Vec<u64>) -> Vec<u64> needs { Host, std.tasks.Tasks } {
@@ -564,10 +551,10 @@ pub fn App.merge_many(mut a: App, apart: bool) needs { Host, std.tasks.Tasks } {
     if a.sel.len() > 0 { return a.say("Pick only whole layers, or only things inside them") }
     if ls.len() == 1 { return a.say(if apart { "Pick two or more layers to group" } else { "Pick two or more layers to merge" }) }
     for l in ls { if !apart && !a.doc.layers[l].visible || a.doc.layers[l].ghost { return a.say("${a.doc.layers[l].name} is hidden. Show it first") } }
-    let why = a.merge_shows(ls, apart)
+    let why = a.merge_shows(ls)
     if !why.is_empty() && !a.sure(if apart { "group" } else { "merge" }, "$why, so it would look different as one layer. Tap again to ${if apart { "group" } else { "merge" }}") { return }
     let t = a.doc.layers[ls[0]].tex
-    if !a.merge_layers(ls, apart) { return }
+    a.merge_layers(ls, apart)
     a.chosen_done(ls[0])
     // Open, so the groups are there to see.
     if apart && !a.book.layers.contains(t) {
@@ -582,9 +569,9 @@ pub fn App.merge_down(mut a: App) needs { Host, std.tasks.Tasks } {
     if c == 0 { return }
     let k: view Layer = a.doc.layers[c]
     // A layer clipped to the one below stays inside it.
-    let why = k.blend != 0 || k.opacity < 0.999 || k.clip && a.doc.layers[c - 1].clip != k.clip && !a.merge_shows([c - 1, c], false).is_empty() || k.grain != a.doc.layers[c - 1].grain || a.burnt(c)
+    let why = k.blend != 0 || k.opacity < 0.999 || k.clip && a.doc.layers[c - 1].clip != k.clip && !a.merge_shows([c - 1, c]).is_empty() || k.grain != a.doc.layers[c - 1].grain || a.burnt(c)
     if why && !a.sure("down", "This layer blends or clips: merging changes the look. Tap again to merge") { return }
-    if !a.merge_layers([c - 1, c], false) { return }
+    a.merge_layers([c - 1, c], false)
     if a.pop != .None { a.pop = .Layers }
     a.say("Merged down")
 }

@@ -45,7 +45,7 @@ test "Select, a tap on every row and Done, with one finger" {
         assert a.many_layers() == [0, 1, 2] && a.many_count() == 3 && a.cur == 1
         poked(mut a, z.x + 150.0, z.y + 62.0 * 1.5)
         assert a.many_layers() == [0, 2] && a.cur != 1
-        poked(mut a, z.x + z.w - 100.0, z.y - 24.0)
+        poked(mut a, z.x + z.w - 180.0, z.y - 24.0)
         assert !a.wide() && a.undo.len() == 0
     }
 }
@@ -146,11 +146,6 @@ test "paint kept inside its layer still shows only there after a merge, a group 
             let v = a.doc.layers[0].items.clone()
             let s = a.pool[v[v.len() - 1]].sh.clone()
             let b = bounds(s.area)
-            if way == 1 {
-                assert a.doc.layers[0].groups[1].own && s.atop && s.area.len() == 0 && a.undo.len() == 1
-                a.do_undo()
-                continue
-            }
             assert s.atop == (way != 3) && near_box(b.0, pt(100.0, 100.0)) && near_box(b.1, pt(150.0, 150.0)) && a.undo.len() == 1
             a.do_undo()
             assert a.doc.layers[1].items == [base, top]
@@ -226,6 +221,7 @@ test "all picked layers come in hand at once, and fade together" {
         assert a.sel.len() == 3 && a.tool == .Select && a.pop == .None && !a.wide()
     }
 }
+fn near_to(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.002 }
 test "picked layers become one shape, and what is rubbed out on one of them leaves the others whole" {
     provide { Host, std.sys.Host, std.tasks.PoolTasks } {
         let a = pile()
@@ -243,53 +239,5 @@ test "picked layers become one shape, and what is rubbed out on one of them leav
         assert covers(r, pt(100.0, 50.0)) && covers(r, pt(50.0, 120.0)) && !covers(r, pt(100.0, 120.0)) && !covers(r, pt(50.0, 170.0))
         a.do_undo()
         assert a.doc.layers.len() == 3 && a.doc.layers[1].items.len() == 3
-    }
-}
-/// A slab at the bottom, and on the next layer paint that shows only on a soft line.
-fn soft_inside() -> (App, u64, u64) needs { Host, std.sys.Fs } {
-    let a = pile()
-    a.doc.layers[0].items = [a.alloc(plate_at(0.0, 0.0, 400.0, 400.0))]
-    let soft = Brush { size: 20.0, mode: MODE_DAB, dab: Dab { ps: .Some(Ps { a: PsTip { hard: 0.3 } }) } }
-    let base = a.alloc(Shape { brush: soft, ..beam(120.0) })
-    let top = a.alloc(Shape { atop: true, ..beam(120.0) })
-    a.doc.layers[1].items = [base, top]
-    a.cur = 1
-    (a, base, top)
-}
-test "paint inside a soft line keeps its ground in a group, whichever way it comes to other paint" {
-    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
-        for way in 0..6u64 {
-            let (a, base, top) = soft_inside()
-            if way >= 4 { a.doc.layers[1].groups.push(Group { id: 7, name: "Wing", items: [base, top] }) }
-            if way == 0 || way == 1 || way == 4 {
-                pick_all(mut a, [0, 1])
-                a.merge_many(way != 1)
-            }
-            if way == 2 { a.merge_down() }
-            if way == 3 || way == 5 { assert a.move_to([base, top], 0, .None, true, 0) }
-            let k = a.doc.layers[0].clone()
-            assert k.items.len() == 3 && k.items[1] == base && k.items[2] == top && a.undo.len() == 1 && sound(a)
-            let g = k.group_with(top) ?? 99
-            assert k.groups[g].own && k.groups[g].items == [base, top] && (way < 4 || k.groups[g].name == "Wing")
-            // The host is told: the slab, then two strokes on a sheet of their own.
-            let ds = a.draws_of(k.items, false)
-            let at: u64 = 0
-            for q in 0..ds.len() { if ds[q].kind == K_GROUND { at = q } }
-            assert at > 0 && ds[at].count.to_u64() == ds.len() - at - 1 && ds[at].x1 > ds[at].x0
-            // It comes back from a file like that.
-            let f = (try std.json.decode<Group>(std.json.encode(k.groups[g]))).ok() ?? Group {}
-            assert f.own
-            a.do_undo()
-            assert a.doc.layers[1].items == [base, top] && a.grounds().len() == 0
-        }
-    }
-}
-test "paint that leaves its soft ground behind is asked about, and nothing changes until then" {
-    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
-        let (a, base, top) = soft_inside()
-        assert !a.move_to([top], 0, .None, true, 0)
-        assert a.undo.len() == 0 && a.doc.layers[1].items == [base, top] && a.doc.layers[0].items.len() == 1
-        assert a.move_to([top], 0, .None, true, 0)
-        assert a.undo.len() == 1 && a.doc.layers[1].items == [base] && a.pool[a.doc.layers[0].items[1]].sh.area.len() > 0
     }
 }

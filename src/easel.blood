@@ -48,20 +48,7 @@ const TILE_RIM: u64 = 48
 fn App.draws_of(a: App, ids: [u64], strokes: bool) -> Vec<GDraw> {
     let ds: Vec<GDraw> = []
     let wet: Vec<u64> = []
-    let own = a.grounds()
-    let open: u32 = 0
-    let begun: u64 = 0
     for id in ids {
-        if own.len() > 0 { if own[id] != open {
-            if wet.len() > 0 {
-                wet_draws(a, wet, false, false, mut ds)
-                wet.clear()
-            }
-            if open > 0 { a.ground_ends(mut ds, begun) }
-            open = own[id]
-            begun = ds.len()
-            if open > 0 { ds.push(GDraw { kind: K_GROUND }) }
-        } }
         // Wet strokes that follow each other are one pool of paint, as on the canvas: laid over one another they would count twice.
         if is_wet(a.pool[id].sh) {
             wet.push(id)
@@ -78,7 +65,6 @@ fn App.draws_of(a: App, ids: [u64], strokes: bool) -> Vec<GDraw> {
         }
     }
     if wet.len() > 0 { wet_draws(a, wet, false, false, mut ds) }
-    if open > 0 { a.ground_ends(mut ds, begun) }
     ds
 }
 /// Asks for a picture of some of the drawing by itself, however large. Nothing is waited for.

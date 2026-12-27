@@ -27,40 +27,6 @@ fn App.lies_over(a: App, i: u64, items: [u64]) -> Vec<u64> {
     }
     v
 }
-/// The same on a layer: in a group with its own ground only what is in that counts.
-fn App.ground_of(a: App, i: u64, l: Layer) -> Vec<u64> {
-    if l.group_with(i) is .Some(g) { if l.groups[g].own { return a.lies_over(i, l.groups[g].items) } }
-    a.lies_over(i, l.items)
-}
-/// The number of the group with its own ground each shape is in, plus one; empty when there is none at all.
-fn App.grounds(a: App) -> Vec<u32> {
-    let v: Vec<u32> = []
-    let n: u32 = 0
-    for l in a.doc.layers { for g in l.groups {
-        n += 1
-        if !g.own || g.hide { continue }
-        if v.len() == 0 { v = Vec.filled(a.pool.len(), 0u32) }
-        for i in g.items { v[i] = n }
-    } }
-    v
-}
-/// The draw that begins a group with its own ground: the host paints the next `count` draws on a sheet of their own.
-const K_GROUND: u32 = 10
-fn App.ground_ends(a: App, mut ds: Vec<GDraw>, from: u64) {
-    let _ = a
-    let lo = pt(1.0e9, 1.0e9)
-    let hi = pt(-1.0e9, -1.0e9)
-    for k in from + 1..ds.len() {
-        if ds[k].kind == K_MASK { continue }
-        lo = pt(fmin(lo.x, ds[k].x0), fmin(lo.y, ds[k].y0))
-        hi = pt(fmax(hi.x, ds[k].x1), fmax(hi.y, ds[k].y1))
-    }
-    ds[from].count = (ds.len() - from - 1).to_u32()
-    ds[from].x0 = lo.x
-    ds[from].y0 = lo.y
-    ds[from].x1 = hi.x
-    ds[from].y1 = hi.y
-}
 /// The outline of all paint among these, without what was rubbed out of it.
 fn App.paint_rings(a: App, ids: [u64]) -> Vec<Vec<P>> {
     let out: Vec<Vec<P>> = []
@@ -90,97 +56,27 @@ fn Grounds.of(mut g: Grounds, a: App, ids: Vec<u64>) -> Vec<Vec<P>> {
     g.v.push(a.paint_rings(ids))
     g.v[g.v.len() - 1].clone()
 }
-/// Whether something in here has to do with paint that lies under it.
-fn App.minds_ground(a: App, ids: [u64]) -> bool {
-    for i in ids { if a.pool[i].sh.atop || erases(a.pool[i].sh) || smears(a.pool[i].sh) || is_wet(a.pool[i].sh) || a.pool[i].sh.stroke && a.pool[i].sh.brush.mode == MODE_DAB && (a.pool[i].sh.brush.dab.tool > 0 || a.pool[i].sh.brush.dab.stroke_blend() > 0) { return true } }
-    false
-}
-/// Whether the outline of these is just what is seen of them: solid paint with a crisp edge. Soft, textured and see-through paint is not.
-fn App.crisp_ground(a: App, ids: [u64]) -> bool {
-    for i in ids {
-        let s: view Shape = a.pool[i].sh
-        if erases(s) { continue }
-        if !s.tex.is_empty() || s.fill && (s.flook.mat != 0 || s.fc.a < 0.99) { return false }
-        if !s.stroke { continue }
-        let b = s.brush
-        if b.opacity < 0.99 || s.sc.a < 0.99 || b.mode == MODE_RIBBON && (b.look.mat != 0 || b.look.soft > 0.0 || b.look.rough > 0.0 || b.press_op > 0.0) { return false }
-        if b.mode == MODE_RIBBON { continue }
-        if b.mode != MODE_DAB || b.dab.main.grain > 0 || b.dab.dual > 0 { return false }
-        let .Some(p) = b.dab.ps else { return false }
-        if p.a.hard < 0.9 || p.a.scat > 0.0 || p.op.c != 0 || p.fl.c != 0 { return false }
-    }
-    true
-}
-/// Asks before paint that shows inside soft or textured paint would get wider: everything is put back until the button is used again.
-/// Called when the action is done, with one step for it in undo. True when it was put back.
-fn App.wider_no(mut a: App, sel: Vec<u64>, cur: u64) -> bool {
-    if !a.book.wider { return false }
-    a.book.wider = false
-    if a.sure("wide", "The paint inside would get wider at its edges. Do it again to go on anyway") { return false }
-    let was = (try a.undo.pop()).ok() ?? a.doc.clone()
-    a.doc = move was
-    a.marks -= 1
-    a.cur = cur
-    a.sel = sel.clone()
-    a.nodes.clear()
-    a.book.own = true
-    a.book.turn += 1
-    a.nav_new = true
-    a.touch()
-    true
-}
-/// A group is given its own ground, when that is just what this shape lay on before.
-fn App.own_ground(mut a: App, l: u64, i: u64, then: Vec<u64>, sets: Vec<Group>) -> bool {
-    if then.len() == 0 { return false }
-    if a.doc.layers[l].group_with(i) is .Some(g) {
-        if a.doc.layers[l].groups[g].own { return a.lies_over(i, a.doc.layers[l].groups[g].items) == then }
-        if a.lies_over(i, a.doc.layers[l].groups[g].items) != then { return false }
-        a.doc.layers[l].groups[g].own = true
-        return true
-    }
-    // Crisp paint is held by its outline just as well, without a group.
-    if a.crisp_ground(then) { return false }
-    for q in sets {
-        if !q.items.contains(i) || a.lies_over(i, q.items) != then { continue }
-        for j in q.items { if a.doc.layers[l].group_with(j) is .Some(_) { return false } }
-        a.doc.layers[l].groups.push(Group { id: a.new_group_id(), name: if q.name.is_empty() { a.new_group_name() } else { q.name.clone() }, items: q.items.clone(), own: true })
-        a.doc.layers[l].knit()
-        a.soil(l)
-        return true
-    }
-    false
-}
-/// After shapes changed places, keeping their numbers: `was` is how the layers were, `done` those that are seen to already. Whatever would show on
-/// other paint than before still shows where it did. Its group gets its own ground, or `sets`, what came along with it, becomes such a group; where
-/// neither can be, an outline holds it.
-fn App.keep_inside_of(mut a: App, was: Vec<Layer>, done: Vec<u64>, sets: Vec<Group>) needs { Host } {
-    a.book.wider = false
+/// After shapes changed places, keeping their numbers: `was` is how the layers were, `done` those that are seen to already. Whatever would show on other paint than before is held.
+fn App.keep_inside_of(mut a: App, was: Vec<Layer>, done: Vec<u64>) needs { Host } {
     let g = Grounds {}
     let old: Vec<u64> = []
     let new: Vec<Shape> = []
     let where_: Vec<u64> = []
     for l in 0..a.doc.layers.len() {
-        let k = a.doc.layers[l].clone()
+        let k: view Layer = a.doc.layers[l]
         let same = false
-        for q in was { if q.tex == k.tex && same_ids(q.items, k.items) && q.groups.len() == k.groups.len() { same = true } }
+        for q in was { if q.tex == k.tex && same_ids(q.items, k.items) { same = true } }
         if same { continue }
         // Where each of them was: in this very layer rather than in a copy of it.
         let from: Vec<u32> = Vec.filled(a.pool.len(), 0u32)
         for z in 0..was.len() { for i in was[z].items { if from[i] == 0 || was[z].tex == k.tex { from[i] = (z + 1).to_u32() } } }
-        let mine: Vec<u64> = []
-        for i in k.items { if a.pool[i].sh.atop && from[i] > 0 && !done.contains(i) { mine.push(i) } }
-        // Grounds first: once a group has one, that decides for all that is in it.
-        for i in mine {
-            let then = a.ground_of(i, was[from[i].to_u64() - 1])
-            if then != a.ground_of(i, a.doc.layers[l]) { let _ = a.own_ground(l, i, then, sets) }
-        }
-        for i in mine {
-            let then = a.ground_of(i, was[from[i].to_u64() - 1])
-            let now = a.ground_of(i, a.doc.layers[l])
+        for i in k.items {
+            if !a.pool[i].sh.atop || from[i] == 0 || done.contains(i) { continue }
+            let then = a.lies_over(i, was[from[i].to_u64() - 1].items)
+            let now = a.lies_over(i, k.items)
             if then == now { continue }
             let all = true
             for j in then { if !now.contains(j) { all = false } }
-            if !a.crisp_ground(then) { a.book.wider = true }
             let c = a.pool[i].sh.clone()
             hold_in(mut c, g.of(a, then))
             // Away from what it lay on it shows by itself, within that outline.
