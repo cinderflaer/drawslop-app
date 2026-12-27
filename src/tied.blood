@@ -1,0 +1,342 @@
+/// A mask inside a layer: lines or a group that show only inside a shape or another group. Everything stays whole. The shapes that make the mask
+/// carry its number (`gives`), what is held by it too (`tied`), and `area` is the outline that is worked out from the first for the second,
+/// again whenever one of them changes. `own` is what an eraser or an earlier space already kept of a shape, without the mask.
+namespace drawslop
+
+/// What is known of one mask: how its shapes and what it holds looked when it was last worked out, and its outline.
+pub struct Tie { id: u64 = 0, by: u64 = 0, all: u64 = 0, rings: Vec<Vec<P>> = [] }
+
+@overflow(wrap) fn sign_of(a: App, ids: [u64], h0: u64) -> u64 {
+    let h = h0
+    for i in ids { h = ((h ^ i) * 1099511628211 ^ a.pool[i].ver.to_u64()) * 1099511628211 }
+    h
+}
+/// The shapes that make a mask and the ones it holds, as far as they are in the drawing.
+fn App.tie_ends(a: App, id: u64) -> (Vec<u64>, Vec<u64>) {
+    let by: Vec<u64> = []
+    let held: Vec<u64> = []
+    for l in a.doc.layers { for i in l.items {
+        if a.pool[i].sh.gives.contains(id) { by.push(i) }
+        if a.pool[i].sh.tied == id { held.push(i) }
+    } }
+    (by, held)
+}
+/// The outline of shapes together, as they are painted.
+fn App.rings_of(a: App, ids: [u64]) -> Vec<Vec<P>> {
+    let w = Weld {}
+    for i in ids {
+        let s = a.pool[i].sh.clone()
+        if erases(s) || smears(s) || s.burn.len() > 0 { continue }
+        let r: Vec<Vec<P>> = []
+        if !s.tex.is_empty() { r = tidy(stamp_rings(s)) } else {
+            if s.fill { r = tidy(rings(s, 0.05)) }
+            if s.stroke { for q in ink_rings_by(s, 0.0, 0.08, 2) { r.push(q.clone()) } }
+        }
+        if s.area.len() > 0 && r.len() > 0 {
+            let c = weld_rings(r, around_of(s.area, 9000.0)).0
+            r = move c
+        }
+        w.add(r, false)
+    }
+    while !w.step(100000000) {}
+    let out: Vec<Vec<P>> = []
+    for r in w.out { if r.len() > 2 { out.push(thinned(r, 0.03)) } }
+    out
+}
+/// What shows of a shape under this outline.
+fn under(s: Shape, rings: Vec<Vec<P>>) -> Vec<Vec<P>> {
+    let v = if s.own.len() == 0 { rings.clone() } else { weld_rings(rings, around_of(s.own, 9000.0)).0 }
+    // Nothing left is still a mask: no outline at all would show everything.
+    if v.len() == 0 { [[pt(-9000.0, -9000.0), pt(-8999.9, -9000.0), pt(-9000.0, -8999.9)]] } else { v }
+}
+/// Many strokes are painted within one and the same area: what is worked out for one of them holds for all.
+struct Shares { wide: Map<u64, u64> = Map.new(), low: Map<u64, u64> = Map.new(), v: Vec<Vec<Vec<P>>> = [] }
+/// `wider`, once for each area.
+fn Shares.wider(mut o: Shares, v: Vec<Vec<P>>, by: f32) -> Vec<Vec<P>> {
+    let k = mask_key(v, by)
+    if o.wide.lookup(k) is .Some(i) { return o.v[i].clone() }
+    o.v.push(wider(v, by))
+    o.wide.insert(k, o.v.len() - 1)
+    o.v[o.v.len() - 1].clone()
+}
+/// `under`, once for each area of their own. The rings have to be the same ones every time.
+fn Shares.under(mut o: Shares, s: Shape, rings: Vec<Vec<P>>) -> Vec<Vec<P>> {
+    let k = mask_key(s.own, 0.0)
+    if o.low.lookup(k) is .Some(i) { return o.v[i].clone() }
+    o.v.push(under(s, rings))
+    o.low.insert(k, o.v.len() - 1)
+    o.v[o.v.len() - 1].clone()
+}
+pub fn App.can_tie(a: App) -> bool { a.sel.len() > 0 }
+pub fn App.is_tied(a: App) -> bool {
+    for i in a.sel { if a.pool[i].sh.tied > 0 { return true } }
+    false
+}
+pub fn App.tie_ask(mut a: App) {
+    a.tying = !a.tying
+    if a.tying { a.say("Now tap the shape or group it should show inside, here or in the Layers panel") }
+}
+/// What lies under a tap that is not selected itself: the shape with its whole group.
+pub fn App.tie_at(mut a: App, p: P) needs { Host, std.tasks.Tasks } {
+    a.tying = false
+    let n = a.doc.layers.len()
+    let line: Option<u64> = .None
+    for slack in [0.0f32, 7.0 * a.px() * a.dpi] { for k in 0..n {
+        let l = n - 1 - k
+        if !a.doc.layers[l].visible || a.doc.layers[l].ghost { continue }
+        let m = a.doc.layers[l].items.len()
+        for j in 0..m {
+            let i = a.doc.layers[l].items[m - 1 - j]
+            if a.sel.contains(i) || erases(a.pool[i].sh) || smears(a.pool[i].sh) || !hits(a, i, p, slack) { continue }
+            // A single line on top of a shape, like a hair on a coat, is not what is meant.
+            let set = a.taken_with(i)
+            if set.len() > 1 || a.pool[i].sh.fill || !a.pool[i].sh.tex.is_empty() { return a.tie_to(set) }
+            if line.is_none() { line = .Some(i) }
+        }
+    }
+        if line is .Some(i) { return a.tie_to([i]) }
+    }
+    a.say("There is no shape there. Tap Mask inside to try again")
+}
+/// Lets what is selected show only inside these shapes.
+pub fn App.tie_to(mut a: App, whole: Vec<u64>) needs { Host, std.tasks.Tasks } {
+    a.tying = false
+    let by: Vec<u64> = []
+    let on = a.ticked(a.sel)
+    for i in whole { if !on[i] { by.push(i) } }
+    if by.len() == 0 { return a.say("Tap another shape or group, not the one you selected") }
+    let wet = false
+    for i in a.sel { if a.pool[i].sh.stroke && !can_area(a.pool[i].sh.brush) { wet = true } }
+    if wet { return a.say("Live water can't be masked") }
+    // Never in a circle.
+    for i in by { if a.pool[i].sh.tied > 0 { for q in a.sel { if a.pool[q].sh.gives.contains(a.pool[i].sh.tied) { return a.say("That one is already masked by what you selected") } } } }
+    let r = a.rings_of(by)
+    if r.len() == 0 { return a.say("That has no outline to mask with") }
+    let steps = a.undo.len()
+    a.mark()
+    // The same shapes keep the number they have.
+    let id: u64 = 0
+    for t in a.pool[by[0]].sh.gives { if a.tie_ends(t).0 == a.in_order(by) { id = t } }
+    if id == 0 {
+        for e in a.pool {
+            if e.sh.tied >= id { id = e.sh.tied + 1 }
+            for g in e.sh.gives { if g >= id { id = g + 1 } }
+        }
+        if id == 0 { id = 1 }
+        let now: Vec<u64> = []
+        let new: Vec<Vec<u64>> = []
+        for i in by {
+            let s = a.pool[i].sh.clone()
+            s.gives.push(id)
+            let n = a.alloc(move s)
+            new.push([n])
+            now.push(n)
+        }
+        a.swap_all(by, new)
+        by = move now
+    }
+    let v: Vec<Shape> = []
+    let shares = Shares {}
+    let held = a.sel_in_order()
+    for i in held {
+        let s = a.pool[i].sh.clone()
+        if s.tied == 0 {
+            s.own = if s.grow > 0.0 { shares.wider(s.area, s.grow) } else { s.area.clone() }
+            s.own_bit = s.bit
+        }
+        s.grow = 0.0
+        s.bit = false
+        s.tied = id
+        s.area = shares.under(s, r)
+        v.push(move s)
+    }
+    let out = a.alloc_all(move v)
+    a.swap_ones(held, out)
+    a.sel = move out
+    // Behind the shape it is in it could not be seen.
+    let l = a.layer_of(by[by.len() - 1]) ?? a.cur
+    let last = by[0]
+    let makes = a.ticked(by)
+    for i in a.doc.layers[l].items { if makes[i] { last = i } }
+    if a.doc.layers[l].group_with(last) is .Some(g) {
+        let mine = a.ticked(a.doc.layers[l].groups[g].items)
+        for i in a.doc.layers[l].items { if mine[i] { last = i } }
+    }
+    let low = false
+    let over = false
+    let on = a.ticked(a.sel)
+    for k in 0..=l { for i in a.doc.layers[k].items {
+        if on[i] && !over { low = true }
+        if i == last { over = true }
+    } }
+    if low && !a.doc.layers[l].locked && a.inside_of().is_none() {
+        let ids = a.sel_in_order()
+        let _ = a.move_to(ids, l, .Some(last), true, 0)
+    }
+    while a.undo.len() > steps + 1 { let _ = a.undo.remove(a.undo.len() - 1) ?? Doc {} }
+    a.tie_note(id)
+    a.say("Shows only inside it now. Both stay whole: move or change them, the mask follows")
+}
+fn App.in_order(a: App, ids: Vec<u64>) -> Vec<u64> {
+    let v: Vec<u64> = []
+    let on = a.ticked(ids)
+    for l in a.doc.layers { for i in l.items { if on[i] { v.push(i) } } }
+    v
+}
+/// Shows what is selected whole again.
+pub fn App.untie(mut a: App) needs { Host, std.tasks.Tasks } {
+    a.mark()
+    let out: Vec<u64> = []
+    let old: Vec<u64> = []
+    let v: Vec<Shape> = []
+    for i in a.sel.clone() {
+        if a.pool[i].sh.tied == 0 { continue }
+        let s = a.pool[i].sh.clone()
+        s.area = s.own.clone()
+        s.bit = s.own_bit
+        s.own = []
+        s.tied = 0
+        old.push(i)
+        v.push(move s)
+    }
+    let made = a.alloc_all(move v)
+    a.swap_ones(old, made)
+    // What was not masked stays selected as it is.
+    let k: u64 = 0
+    for i in a.sel { if k < old.len() && old[k] == i {
+        out.push(made[k])
+        k += 1
+    } else { out.push(i) } }
+    a.sel = move out
+    a.say("Shows whole again")
+}
+/// Remembers how things are now, so nothing is worked out again for it.
+fn App.tie_note(mut a: App, id: u64) {
+    let e = a.tie_ends(id)
+    let by = sign_of(a, e.0, 7)
+    a.ties.retain { t => t.id != id }
+    a.ties.push(Tie { id: id, by: by, all: sign_of(a, e.1, by) })
+}
+/// Undo, redo, another drawing: everything is as it was when it was last right.
+pub fn App.tie_trust(mut a: App) { a.ties.clear() }
+/// Works masks out again after something they are made of, or something they hold, was changed. Part of the step that changed it.
+pub fn App.tie_step(mut a: App) needs { Host, std.tasks.Tasks } {
+    if a.tie_for.len() > 0 {
+        let v = a.tie_for.clone()
+        a.tie_for.clear()
+        a.tie_to(v)
+    }
+    if a.lift.on || a.drag == .Erase || a.drag == .Ink { return }
+    // Which masks hold something, and the two ends of each, in one look along everything there is. Mask numbers are small.
+    let ids: Vec<u64> = []
+    let place: Vec<u32> = []
+    let ends: Vec<(Vec<u64>, Vec<u64>)> = []
+    let gives: Vec<u64> = []
+    for l in a.doc.layers { for i in l.items {
+        let e: view Shape = a.pool[i].sh
+        if e.gives.len() > 0 { gives.push(i) }
+        let t = e.tied
+        if t == 0 { continue }
+        while place.len() <= t { place.push(0u32) }
+        if place[t] == 0 {
+            ids.push(t)
+            ends.push(([], []))
+            place[t] = ids.len().to_u32()
+        }
+        ends[place[t].to_u64() - 1].1.push(i)
+    } }
+    if ids.len() == 0 { return }
+    for i in gives { for g in a.pool[i].sh.gives { if g < place.len() && place[g] > 0 {
+        let z = place[g].to_u64() - 1
+        // Named twice it still counts once.
+        if ends[z].0.len() == 0 || ends[z].0[ends[z].0.len() - 1] != i { ends[z].0.push(i) }
+    } } }
+    let dragging = a.drag != .None && a.drag != .Ui
+    for z in 0..ids.len() {
+        let id = ids[z]
+        let e = ends[z].clone()
+        // The shape was thrown away or hidden: what it left stays.
+        if e.0.len() == 0 { continue }
+        let by = sign_of(a, e.0, 7)
+        let all = sign_of(a, e.1, by)
+        let at = a.ties.len()
+        for k in 0..a.ties.len() { if a.ties[k].id == id { at = k } }
+        if at == a.ties.len() {
+            a.ties.push(Tie { id: id, by: by, all: all })
+            continue
+        }
+        if a.ties[at].all == all { continue }
+        // The shape itself is in the hand: the mask follows when it is put down.
+        if dragging && a.ties[at].by != by { continue }
+        if a.ties[at].by != by || a.ties[at].rings.len() == 0 {
+            a.ties[at].rings = a.rings_of(e.0)
+            a.ties[at].by = by
+        }
+        let r = a.ties[at].rings.clone()
+        if r.len() == 0 { continue }
+        let shares = Shares {}
+        if dragging {
+            // What is in the hand is new already.
+            let on = a.ticked(a.sel)
+            for i in e.1 {
+                if !on[i] { continue }
+                a.pool[i].sh.area = shares.under(a.pool[i].sh, r)
+                let v = a.pool[i].sh.area.clone()
+                a.put_mask(i, v, 0.0)
+                a.made += 1
+                a.pool[i].ver = a.made
+            }
+        } else {
+            let v: Vec<Shape> = []
+            for i in e.1 {
+                let s = a.pool[i].sh.clone()
+                s.area = shares.under(s, r)
+                v.push(move s)
+            }
+            let new: Vec<Vec<u64>> = []
+            let to: Vec<u64> = Vec.filled(a.pool.len(), 0)
+            let twice = false
+            let made = a.alloc_all(move v)
+            for k in 0..made.len() {
+                new.push([made[k]])
+                if to[e.1[k]] > 0 { twice = true } else { to[e.1[k]] = made[k] + 1 }
+            }
+            a.swap_all(e.1, new)
+            for k in 0..a.sel.len() { if a.sel[k] < to.len() && to[a.sel[k]] > 0 { a.sel[k] = to[a.sel[k]] - 1 } }
+            // One of these may be what makes another mask.
+            if twice { for q in 0..ids.len() { ends[q] = a.tie_ends(ids[q]) } } else { for q in mut ends {
+                for k in 0..q.0.len() { if q.0[k] < to.len() && to[q.0[k]] > 0 { q.0[k] = to[q.0[k]] - 1 } }
+                for k in 0..q.1.len() { if q.1[k] < to.len() && to[q.1[k]] > 0 { q.1[k] = to[q.1[k]] - 1 } }
+            } }
+        }
+        a.ties[at].all = sign_of(a, ends[z].1, by)
+    }
+}
+/// Copies of both ends of a mask get a mask of their own; a copy of only the shape is just a shape.
+pub fn App.tie_copies(mut a: App, mut v: Vec<Shape>) {
+    let top: u64 = 1
+    for e in a.pool {
+        if e.sh.tied >= top { top = e.sh.tied + 1 }
+        for g in e.sh.gives { if g >= top { top = g + 1 } }
+    }
+    let ids: Vec<u64> = []
+    // The place of a mask in that list plus one, and whether anything is held by it.
+    let place: Vec<u64> = Vec.filled(top, 0)
+    let used: Vec<bool> = Vec.filled(top, false)
+    for s in v {
+        for g in s.gives {
+            while place.len() <= g { place.push(0) }
+            if place[g] > 0 { continue }
+            ids.push(g)
+            place[g] = ids.len()
+        }
+        while used.len() <= s.tied { used.push(false) }
+        used[s.tied] = true
+    }
+    for s in mut v {
+        let g: Vec<u64> = []
+        for t in s.gives { if t < used.len() && used[t] { g.push(top + place[t] - 1) } }
+        s.gives = move g
+        if s.tied < place.len() && place[s.tied] > 0 { s.tied = top + place[s.tied] - 1 }
+    }
+}

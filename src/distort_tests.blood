@@ -1,0 +1,31 @@
+namespace drawslop
+
+test "distort: lines stay lines, circles stay smooth, and what comes closer gets wider" {
+    let w = view_to(pt(0.0, 0.0), pt(400.0, 400.0), [pt(100.0, 0.0), pt(300.0, 0.0), pt(400.0, 400.0), pt(0.0, 400.0)]) ?? View {}
+    assert !w.flat()
+    assert w.apply(pt(0.0, 0.0)).dist(pt(100.0, 0.0)) < 0.01 && w.apply(pt(400.0, 400.0)).dist(pt(400.0, 400.0)) < 0.01 && w.apply(pt(400.0, 0.0)).dist(pt(300.0, 0.0)) < 0.01
+    let line = Path { a: [corner_at(pt(200.0, 0.0)), corner_at(pt(200.0, 400.0))] }
+    let o = seen_path(line, w, 1.0)
+    for e in o.a { assert std.f32.abs(e.p.x - 200.0) < 0.01 }
+    let n = o.a.len()
+    assert o.a[n - 1].w > o.a[0].w * 1.8 && o.a[0].w > 0.3
+    let c = ellipse_path(pt(200.0, 200.0), 150.0, 150.0)
+    let z = seen_path(c, w, 1.0)
+    assert z.closed && z.a.len() < 30
+    // Every point of the new curve is where the old one goes.
+    let far: f32 = 0.0
+    let v: Vec<P> = []
+    for e in flatten(c, 0.001, 8) { v.push(w.apply(e.p)) }
+    for e in flatten(z, 0.05, 4) {
+        let near: f32 = 1.0e9
+        for k in 1..v.len() { near = fmin(near, seg_dist(e.p, v[k - 1], v[k])) }
+        far = fmax(far, near)
+    }
+    assert far < 0.05
+    // Folded over itself is no view.
+    assert view_to(pt(0.0, 0.0), pt(400.0, 400.0), [pt(500.0, 500.0), pt(300.0, 0.0), pt(400.0, 400.0), pt(0.0, 400.0)]).is_none()
+    // A skew is plain: the same nodes, and a cut line keeps what it came from.
+    let s = view_to(pt(0.0, 0.0), pt(400.0, 400.0), [pt(80.0, 0.0), pt(480.0, 0.0), pt(400.0, 400.0), pt(0.0, 400.0)]) ?? View {}
+    let q = Shape { paths: [sub_path(c, 0.5, 2.5)] }
+    assert s.flat() && seen_shape(q, s).paths[0].a.len() == q.paths[0].a.len() && seen_shape(q, s).paths[0].fresh()
+}

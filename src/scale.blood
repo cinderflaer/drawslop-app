@@ -1,0 +1,105 @@
+/// A brush looks the same at every size. It is made at one size, its home; at any other size it is drawn as if the stroke at home
+/// had been magnified, so nothing in it may be counted in plain pixels. And every stroke has a grain of its own: its lie says which
+/// part of the endless grain it shows, and moves, turns and grows with the stroke.
+namespace drawslop
+
+/// How many times its home size the brush is. Strokes in older files have no home and stay as they were.
+@inline pub fn Brush.unit(b: Brush) -> f32 { if b.at > 0.0 { b.size / b.at } else { 1.0 } }
+/// Whether the grain becomes larger and smaller with the brush. Photoshop and Fresco leave a brush's paper as it is, so their
+/// brushes do too unless told otherwise; ours grow, as Procreate's do with Zoom at Follow size.
+pub fn Brush.grows(b: Brush) -> bool {
+    if b.at <= 0.0 || b.mode == MODE_WATER || b.mode == MODE_OIL { return false }
+    match b.grain_by {
+        1 => false
+        2 => true
+        _ => b.mode != MODE_DAB || b.dab.ps.is_none()
+    }
+}
+/// A brush in the list is at home at the size it has there.
+pub fn homed(b: Brush) -> Brush { if b.at > 0.0 { b } else { Brush { at: b.size, ..b } } }
+/// Whether there is grain to talk about at all.
+pub fn Brush.grainy(b: Brush) -> bool { if b.mode == MODE_DAB { b.dab.main.grain > 0 || b.dab.gran > 0.0 } else { b.mode != MODE_WATER && b.mode != MODE_OIL && b.look.mat != 0 } }
+
+/// How large the grain is drawn, compared to what the brush says.
+pub fn grain_size(b: Brush, lie: [f32]) -> f32 { (if b.grows() { b.unit() } else { 1.0 }) * (if lie.len() > 6 { lie[6] } else { 1.0 }) }
+/// The brush with that size worked into its settings.
+pub fn sized_grain(b: Brush, g: f32) -> Brush {
+    if g == 1.0 || b.mode == MODE_WATER || b.mode == MODE_OIL { return b }
+    let q = b
+    q.look.scale = b.look.scale / g
+    // A grain that travels with the brush is measured in brush widths already.
+    if b.dab.main.move_g > 0.995 { q.dab.main.gscale = b.dab.main.gscale * g }
+    if b.dab.second.move_g > 0.995 { q.dab.second.gscale = b.dab.second.gscale * g }
+    q
+}
+/// Only a grain without a direction can be turned: speckles, not weave, streaks or a paper from Photoshop.
+fn turns(b: Brush) -> bool {
+    if b.mode == MODE_DAB {
+        let g = b.dab.main.grain
+        return b.dab.ps.is_none() && !(g == 2 || g == 5 || g == 9 || g == 10 || g == 12) && g < USER_GRAIN
+    }
+    b.look.mat == 2 || b.look.mat == 3 || b.look.mat == 5 || b.look.mat == 13
+}
+/// Where in its grain a new stroke starts: canvas to grain as a, b, c, d, e, f, and how many times it was enlarged since.
+/// Depends on nothing but these, so the stroke under the pen and the finished one are the same. Empty: the grain all strokes share.
+pub fn new_lie(b: Brush, from: P, seed: f32) -> Vec<f32> {
+    if b.at <= 0.0 || b.one_grain { return [] }
+    let k = (seed * 1000.0 + 0.5).to_u64() * 41
+    let g = grain_size(b, [])
+    // Near the stroke the numbers stay small, or far from the corner of the canvas a fine grain would run out of digits.
+    let o = pt(std.f32.round(from.x / 256.0) * 256.0, std.f32.round(from.y / 256.0) * 256.0)
+    let t = if turns(b) { rand01(k + 3) * 6.2831853 } else { 0.0 }
+    let c = std.f32.cos(t)
+    let s = std.f32.sin(t)
+    let x = (200.0 + 1600.0 * rand01(k + 1)) * g
+    let y = (200.0 + 1600.0 * rand01(k + 2)) * g
+    [c, s, 0.0 - s, c, x - (c * o.x - s * o.y), y - (s * o.x + c * o.y), 1.0]
+}
+/// The stroke was moved, turned, mirrored or enlarged by m: its grain goes along. A grain that grows with the brush gets its size from there.
+pub fn move_lie(mut l: Vec<f32>, m: Mat, grows: bool) {
+    let det = m.a * m.d - m.b * m.c
+    if l.len() < 7 || std.f32.abs(det) < 1.0e-12 { return }
+    let k = std.f32.sqrt(std.f32.abs(det))
+    // Back through m, times k: lengths on the canvas stay lengths.
+    let a = m.d / det * k
+    let b = 0.0 - m.b / det * k
+    let c = 0.0 - m.c / det * k
+    let d = m.a / det * k
+    let e = 0.0 - (a * m.e + c * m.f)
+    let f = 0.0 - (b * m.e + d * m.f)
+    l = [l[0] * a + l[2] * b, l[1] * a + l[3] * b, l[0] * c + l[2] * d, l[1] * c + l[3] * d, l[0] * e + l[2] * f + l[4] * k, l[1] * e + l[3] * f + l[5] * k, if grows { l[6] } else { l[6] * k }]
+}
+/// The last row of a shape on the graphics card: its lie, how many times its home size the brush is and the grain is large (both less one),
+/// and whether the lie is the fill's as well.
+pub fn lie_row(l: [f32], b: Brush, g: f32, fill: bool) -> GShape {
+    let u = b.unit() - 1.0
+    // Strokes of this kind also keep their specks crisp when they are magnified; older ones look as they did.
+    let new = if b.at > 0.0 { 1.0 } else { 0.0 }
+    if l.len() < 7 { return GShape { g1: u, b1: g - 1.0, soft: new } }
+    GShape { r0: l[4], g0: l[5], b0: l[1], a0: l[0], r1: l[2], a1: l[3], g1: u, b1: g - 1.0, mat: if fill { 1.0 } else { 0.0 }, soft: new }
+}
+/// A stroke's outline as a filled shape keeps the look it had.
+pub fn Shape.as_fill(s: Shape, move ps: Vec<Path>) -> Shape {
+    let g = grain_size(s.brush, s.lie)
+    let l = s.lie.clone()
+    if l.len() > 6 { l[6] = 1.0 }
+    Shape { paths: move ps, fill: true, fc: s.sc.fade(s.brush.opacity), fc2: s.sc2, flook: sized_grain(s.brush, g).look, stroke: false, seed: s.seed, atop: s.atop, area: s.area.clone(), grow: s.grow, lie: move l }
+}
+/// The two switches under a brush's grain.
+pub fn App.grain_rows(mut a: App, from: Brush, x: f32, y: f32, w: f32) -> Brush {
+    let b = from
+    if a.switch(1066, x, y, w, "Grain grows with the brush", b.grows()) {
+        b = homed(b)
+        b.grain_by = if b.grows() { 1 } else { 2 }
+    }
+    if a.switch(1067, x, y + 44.0 * a.dpi, w, "New grain with every stroke", !b.one_grain) { b.one_grain = !b.one_grain }
+    b
+}
+pub const GRAIN_ROWS: f32 = 92.0
+/// A stroke got another brush: it takes a place in the grain when it has none yet, and gives it up when all strokes are to share one.
+pub fn Shape.new_brush(mut s: Shape, b: Brush) {
+    let was = s.brush
+    s.brush = b
+    if b.one_grain && !was.one_grain { s.lie = [] }
+    if s.lie.len() == 0 && !b.one_grain && b.at > 0.0 && (was.one_grain || was.at <= 0.0) && s.paths.len() > 0 && s.paths[0].a.len() > 0 { s.lie = new_lie(b, s.paths[0].a[0].p, s.seed) }
+}

@@ -1,0 +1,171 @@
+/// Moving, resizing and turning a large selection. Working out thousands of dabs for every step of the pen took so long that the iPad froze,
+/// so a picture of the selection moves with the hand, and the lines themselves are worked out once, where they land.
+namespace drawslop
+
+pub struct Lift { on: bool = false, m: Mat = Mat {}, k: f32 = 1.0, lo: P = P {}, hi: P = P {}, op: f32 = 1.0, has: Vec<bool> = []
+    // Put down, but the lines are still being painted there: the picture stays until they are, from this moment on
+    rest: bool = false, since: f32 = 0.0
+    // The graphics card has it, see hand.blood
+    split: bool = false
+}
+const LIFT_SLOT: u32 = 255
+/// From this many points on a selection is lifted.
+const LIFT_FROM: u64 = 12000
+
+/// How many points the graphics card has for these shapes.
+fn App.points_of(a: App, ids: [u64]) -> u64 {
+    let n: u64 = 0
+    for i in ids { for g in a.pool[i].segs { n += g.count } }
+    n
+}
+/// Takes what is selected off its layer, as a picture. False when it is light enough to be moved as it is, or can't be shown by itself.
+pub fn App.lift_up(mut a: App) -> bool needs { Host } {
+    if a.lift.rest { a.lift = Lift {} }
+    if a.hand_up() { return true }
+    if a.sel.len() == 0 || a.placing.is_some() || a.points_of(a.sel) < LIFT_FROM { return false }
+    // Paint that depends on what lies under it can come along only when all of that does.
+    if !a.whole_layers() { for i in a.sel { if a.pool[i].sh.atop || smears(a.pool[i].sh) || a.pool[i].sh.burn.len() > 0 { return false } } }
+    let b = a.sel_box()
+    let w = b.1.x - b.0.x + 4.0
+    let h = b.1.y - b.0.y + 4.0
+    if w > 1.0e6 || h > 1.0e6 { return false }
+    let lo = b.0.sub(pt(2.0, 2.0))
+    // As sharp as the screen, within reason.
+    let k = fmin(a.zoom, fmin(std.f32.sqrt(6.0e6 / (w * h)), 4000.0 / fmax(w, h)))
+    let s = a.shot(a.sel_in_order(), lo, b.1.add(pt(2.0, 2.0)), k, false)
+    if s.bad || s.w == 0 || s.h == 0 { return false }
+    if Host.tile(2, LIFT_SLOT, s.w.to_u32(), s.h.to_u32(), s.px) != 1 { return false }
+    let has: Vec<bool> = Vec.filled(a.pool.len(), false)
+    for i in a.sel { has[i] = true }
+    let l = a.layer_of(a.sel[0]) ?? a.cur
+    a.lift = Lift { on: true, lo: lo, hi: lo.add(pt(s.w.to_f32() / k, s.h.to_f32() / k)), op: a.doc.layers[l].opacity, has: move has }
+    a.soil_sel()
+    true
+}
+/// Whether everything on every layer that is touched is selected.
+fn App.whole_layers(a: App) -> bool {
+    let n: u64 = 0
+    let on = a.ticked(a.sel)
+    for l in a.doc.layers {
+        let k: u64 = 0
+        for i in l.items { if on[i] { k += 1 } }
+        if k > 0 && k < l.items.len() { return false }
+        if k > 0 { n += 1 }
+    }
+    n == 1
+}
+fn App.soil_sel(mut a: App) { a.soil_all(a.sel.clone()) }
+pub fn App.is_lifted(a: App, id: u64) -> bool { a.lift.on && !a.lift.split && id < a.lift.has.len() && a.lift.has[id] }
+/// Puts it down where the hand left it.
+pub fn App.put_down(mut a: App) needs { Host, std.tasks.Tasks } {
+    if !a.lift.on { return }
+    let m = a.lift.m
+    let k = a.lift.k
+    let split = a.lift.split
+    if split { a.lift = Lift {} } else { a.lift = Lift { rest: true, since: a.now, m: m, lo: a.lift.lo, hi: a.lift.hi, op: a.lift.op } }
+    if !split { a.soil_sel() }
+    if split { a.hand.state = 0 }
+    if m.a == 1.0 && m.b == 0.0 && m.c == 0.0 && m.d == 1.0 && m.e == 0.0 && m.f == 0.0 { return }
+    a.mark()
+    if split { a.hand_down(m) }
+    let v: Vec<Shape> = []
+    for id in a.sel {
+        let s = a.pool[id].sh.clone()
+        s.map(m)
+        s.brush.size = s.brush.size * k
+        v.push(move s)
+    }
+    let out = a.alloc_all(move v)
+    for z in 0..out.len() {
+        a.born(out[z], a.sel[z])
+        a.moved_by(out[z], m, true)
+    }
+    a.swap_ones(a.sel.clone(), out)
+    a.sel = move out
+    if split { a.hand_same() }
+}
+/// Takes the picture away once the lines are painted. `busy`: something on the screen is not ready yet.
+pub fn App.lift_rest(mut a: App, busy: bool) needs { Host } {
+    if !a.lift.rest { return }
+    a.frames = 2
+    if a.now < a.lift.since + 60.0 || busy && a.now - a.lift.since < 15000.0 { return }
+    a.lift = Lift {}
+    let _ = Host.tile(2, LIFT_SLOT, 0, 0, [])
+}
+/// The picture and the frame around it.
+pub fn App.lift_shown(mut a: App) {
+    let m = a.view()
+    let q = a.lift.m
+    let lo = a.lift.lo
+    let hi = a.lift.hi
+    let v: [P; 4] = [m.apply(q.apply(lo)), m.apply(q.apply(pt(hi.x, lo.y))), m.apply(q.apply(hi)), m.apply(q.apply(pt(lo.x, hi.y)))]
+    if !a.lift.split { a.pic_on(LIFT_SLOT, v, a.lift.op) }
+    if a.lift.rest { return }
+    let c = a.theme().on
+    for k in 0..4u64 { a.line(v[k], v[(k + 1) % 4], 1.2 * a.dpi, c) }
+}
+
+// ---- Room on the graphics card
+/// A place for `n` points: one that was given back, or a new one at the end.
+pub fn App.room_for(mut a: App, n: u64) -> (u64, u64) {
+    a.spent += n + n / 4
+    if a.rooms.take(n, n + n / 4) is .Some(r) { return r }
+    let from = a.end
+    a.end += n + n / 4
+    (from, n + n / 4)
+}
+/// The newest steps back and forth keep theirs, as far as that goes: only then the picture there was before a move can be shown again as it is.
+const KEEP_POINTS: u64 = 1500000
+fn App.keep_steps(a: App, mut there: Vec<bool>) {
+    let left = KEEP_POINTS
+    for z in 0..6u64 {
+        let back = z % 2 == 0
+        let k = z / 2 + 1
+        let have = if back { a.undo.len() } else { a.redo.len() }
+        if k > have { continue }
+        let d: view Doc = if back { a.undo[have - k] } else { a.redo[have - k] }
+        let more: Vec<u64> = []
+        let n: u64 = 0
+        for l in d.layers { for i in l.items { if i < there.len() && !there[i] && a.pool[i].cap > 0 {
+            more.push(i)
+            n += a.pool[i].cap
+        } } }
+        if n > left { return }
+        left -= n
+        for i in more { there[i] = true }
+    }
+}
+/// Every move of a selection leaves the lines as they were behind, for undo. Those give their place back; undo works them out again.
+/// Without this, dragging a large drawing about filled the memory of an iPad.
+pub fn App.sweep(mut a: App) {
+    // The strokes of a drawing that is coming in are there before its layers are.
+    if a.arrive.on { return }
+    if a.drag != .None || a.lift.on || a.spent < 250000 || a.job.on || a.wet_busy { return }
+    let there: Vec<bool> = Vec.filled(a.pool.len(), false)
+    for l in a.doc.layers {
+        for i in l.items { if i < there.len() { there[i] = true } }
+        for g in l.groups { for i in g.items { if i < there.len() { there[i] = true } } }
+    }
+    a.keep_steps(mut there)
+    for i in 0..a.pool.len() { if !there[i] && a.pool[i].cap > 0 {
+        a.rooms.give(a.pool[i].start, a.pool[i].cap)
+        a.pool[i].cap = 0
+        a.pool[i].segs.clear()
+        a.pool[i].bare = true
+        a.bares = true
+    } }
+    // Neighbours become one.
+    a.rooms.tidy_up(mut a.end)
+    a.spent = 0
+}
+/// Lines that came back through undo and gave their place away get a new one.
+pub fn App.fill_bare(mut a: App) needs { Host, std.tasks.Tasks } {
+    let ids: Vec<u64> = []
+    // Whoever made these was to work them out and did not.
+    for i in std.mem.replace(mut a.raw, []) { if a.pool[i].bare { ids.push(i) } }
+    if ids.len() > 0 { a.rebuild_all(ids) }
+    if !a.bares { return }
+    ids.clear()
+    for l in a.doc.layers { for i in l.items { if a.pool[i].bare { ids.push(i) } } }
+    a.rebuild_all(ids)
+}

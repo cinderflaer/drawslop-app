@@ -1,0 +1,6 @@
+@set "VC=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\14.44.35207"
+@set "K=C:\Program Files (x86)\Windows Kits\10"
+@set "V=10.0.26100.0"
+@set "PATH=%VC%\bin\Hostx64\x64;%K%\bin\%V%\x64;C:\Windows\system32;C:\Windows"
+@set "INCLUDE=%VC%\include;%K%\Include\%V%\ucrt;%K%\Include\%V%\um;%K%\Include\%V%\shared"
+@set "LIB=%VC%\lib\x64;%K%\Lib\%V%\ucrt\x64;%K%\Lib\%V%\um\x64"

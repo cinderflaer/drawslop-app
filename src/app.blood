@@ -1,0 +1,1206 @@
+/// Application state, document edits and undo.
+///
+/// Shapes live in an append-only pool; layers are lists of pool ids. An edit gives the shape a new
+/// pool entry, so an undo step is just the old id lists and never has to rebuild geometry.
+namespace drawslop
+
+@derive(std.Json)
+pub struct Layer { name: str = "", visible: bool = true, locked: bool = false, clip: bool = false, opacity: f32 = 1.0, blend: u64 = 0, tex: u64 = 0, items: Vec<u64> = [], grain: u64 = 0, grain_size: f32 = 1.0, grain_ink: f32 = 1.0, run: u64 = 0, ghost: bool = false, @std.Json(omit_empty) groups: Vec<Group> = [] }
+/// A photo to draw from. how: 0 hidden, 1 beside the drawing, 2 behind it. x, y is its middle on the canvas and k its scale there;
+/// sx, sy, sw place the window beside the drawing.
+@derive(std.Json)
+pub struct Photo { file: str = "", how: u64 = 0, w: f32 = 1.0, h: f32 = 1.0, op: f32 = 0.5, x: f32 = 0.0, y: f32 = 0.0, k: f32 = 1.0, sx: f32 = 70.0, sy: f32 = 70.0, sw: f32 = 300.0 }
+/// skin: the picture of the Image material, a file in the folder Photos.
+/// x, y is the corner of the canvas: it moves when the canvas is cut or made larger, while every stroke stays where it is, so no texture shifts.
+/// side: the longer side it was made with, once its size has changed. Wet paint and closed lines go by it, so they stay as they were. 0 is the side it has now.
+/// dpi: how many of its pixels fill an inch on paper, 0 when nobody said.
+@derive(std.Json)
+pub struct Doc { photo: Photo = Photo {}, skin: str = "", sheet: Sheet = Sheet {},  layers: Vec<Layer> = [], w: f32 = 2400.0, h: f32 = 1600.0, x: f32 = 0.0, y: f32 = 0.0, side: f32 = 0.0, dpi: f32 = 0.0, bg: Col = Col { r: 1.0, g: 1.0, b: 1.0 }, paper: f32 = 0.35, clear: bool = false }
+@derive(std.Json)
+pub struct FileDoc { v: u64 = 1, doc: Doc = Doc {}, shapes: Vec<Shape> = [], areas: Vec<Vec<Vec<P>>> = [], art: Vec<Art> = [], tips: Vec<Pic> = [], grains: Vec<Pic> = [], photo: str = "", skin: str = "", here: Here = Here {} }
+@derive(std.Json)
+pub struct BrushFile { v: u64 = 1, presets: Vec<Preset> = [], art: Vec<Art> = [], tips: Vec<Pic> = [], grains: Vec<Pic> = [] }
+
+pub struct Ent { sh: Shape = Shape {}, lo: P = P {}, hi: P = P {}, start: u64 = 0, cap: u64 = 0, segs: Vec<Seg> = [], ver: u32 = 0, oil: OilAt = OilAt {}, mask: Option<u64> = .None, bare: bool = false,
+    // What it was made from and how it was moved, see asleep.blood
+    from: Option<u64> = .None, by: Mat = Mat {}, mark: u64 = 0, root: u64 = 0, holds: u32 = 0, asleep: bool = false, naps: u32 = 0, free: bool = false }
+
+@derive(Copy, Eq)
+pub enum Tool { Brush, Eraser, Pen, Select, Node, Width, Fill, Shape, Cut, Pick }
+@derive(Copy, Eq)
+pub enum Pop { None, Brushes, Color, Layers, File, Canvas, Shapes, Erase, Blend, Grain, Photo, Simplify, Fill, Scan, Size, Export }
+@derive(Copy, Eq)
+pub enum Drag { None, Ink, Erase, Lasso, Move, Scale, Turn, Node, Round, HandleIn, HandleOut, Width, Shape, PenPt, Pan, Ui, Trim, Pick, Bend, Grad }
+
+@derive(Copy)
+pub struct Touch { id: u32 = 0, from: P = P {}, at: P = P {}, first: P = P {}, t: u32 = 0, seen: f32 = 0.0 }
+/// A place for a tile. Pinned ones are used by the drawing; the rest are handed on while browsing.
+@derive(Copy)
+pub struct Slot { key: u64 = 0, used: u64 = 0, pin: bool = false }
+/// `hand`: only the brush in hand asked for it, no stroke of the drawing.
+@derive(Copy)
+pub struct Want { kind: u64 = 0, slot: u64 = 0, key: u64 = 0, hand: bool = false }
+@derive(Copy)
+pub struct Bar { k: u64 = 0, x: f32 = 0.0, y: f32 = 0.0, len: f32 = 0.0 }
+@derive(Copy)
+pub struct Zone { x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0 }
+@derive(Copy)
+pub struct NodeId { path: u64 = 0, at: u64 = 0 }
+
+pub const SLOTS: u64 = 1200
+/// Rows for the interface end here; the strokes under the pen in live oil have the rest.
+pub const UI_ROWS: u64 = SLOTS - 24 * ROWS
+pub const BLENDS: [str; 12] = ["Normal", "Multiply", "Screen", "Overlay", "Darken", "Lighten", "Color dodge", "Color burn", "Soft light", "Difference", "Hue & color", "Luminosity"]
+
+pub struct App {
+    // Names next to buttons and the help mode, see tell.blood; the window for a new name, see naming.blood
+    tell: Tell = Tell {}, help: bool = false, naming: Naming = Naming {}, twice_id: u64 = 0, twice_t: f32 = -9999.0
+    // Document
+    pool: Vec<Ent> = [], doc: Doc = Doc {}, undo: Vec<Doc> = [], redo: Vec<Doc> = [], cur: u64 = 0, end: u64 = 0
+    // Entries of the pool to use again, how many came since the last tidying, and how many sleep; see asleep.blood
+    drowsy: Vec<u64> = [], drowsy_at: u64 = 0, frees: Vec<u64> = [], fresh_ents: u64 = 0, naps: u64 = 0
+    dirty: Vec<bool> = [], table: Vec<GShape> = [], changed: bool = false, path: str = "", data: str = "", saved_at: f32 = 0.0, busy_at: f32 = 0.0, save_ms: f32 = 0.0, saving: Save = Save {}, scribe: Scribe = Scribe {}, look: LastLook = LastLook {}, arrive: Arrive = Arrive {}
+    // View: screen = turn(world * zoom) + pan
+    zoom: f32 = 1.0, rot: f32 = 0.0, pan: P = P {}, w: f32 = 1280.0, h: f32 = 800.0, dpi: f32 = 1.0, now: f32 = 0.0, view_new: bool = true, cpu: f32 = 0.0
+    // Tools
+    tool: Tool = .Brush, brush: Brush = Brush {}, preset: u64 = 0, presets: Vec<Preset> = [], art: Vec<Art> = [], tips: Vec<Pic> = [], grains: Vec<Pic> = [], eraser: f32 = 30.0, erase_cut: bool = true
+    // How the eraser works: 0 removes exactly what it passes over, 1 cuts strokes in two, 2 takes whole strokes
+    erase_how: u64 = 1, erase_op: f32 = 1.0, own_brush: Brush = Brush {}, lent: bool = false
+    // Erasing only in what is selected, see only.blood: what is left of the selection when all of it is gone, which pieces came from what, and whether the hard eraser is at it
+    only: Vec<u64> = [], kin: Vec<(u64, Vec<u64>)> = [], rub_hard: bool = false, rub_marked: bool = false
+    // The gradient that is being changed, and what kind new fills get, see grad.blood
+    grad: GradEdit = GradEdit {}, grad_new: u64 = 0
+    traced: PickLines = PickLines {}, pushed: Pushed = Pushed {}, ties: Vec<Tie> = [], tying: bool = false, tie_for: Vec<u64> = []
+    col: Col = Col { r: 0.09, g: 0.1, b: 0.13 }, col2: Col = Col { r: 0.95, g: 0.38, b: 0.25 }, hue: f32 = 0.6, sat: f32 = 0.3, val: f32 = 0.13, second: bool = false, pal: PaintBox = PaintBox {}
+    shape_kind: u64 = 0, sides: f32 = 5.0, shape_fill: bool = true, shape_stroke: bool = false, fill_off: bool = false, fill_look: Look = Look {}
+    // Something is drawn in print ink; its tile is made the first time that happens
+    inks: bool = false, ink_there: bool = false
+    sym: u64 = 0, sym_n: f32 = 6.0, grid: bool = false, snap: bool = false
+    // Turning the page stops at every so many degrees (0: anywhere), and where the fingers have really turned it to
+    turn_snap: u64 = 0, rot_free: f32 = 0.0
+    // Two fingers only shift the canvas until they clearly zoom or turn. loose: the canvas was moved, and still has to come to rest on whole dots of the screen
+    gest_k: f32 = 1.0, gest_turn: f32 = 0.0, gest_free: bool = false, gest_over: bool = false, gest_held: P = P {}, gest_at: u32 = 0, more: bool = false, early: Option<Touch> = .None, loose: bool = false
+    // The page stays where it is, whatever fingers and palms do
+    still: bool = false
+    // A large selection in the hand, see lifted.blood, places on the graphics card that are free again, and how much of the eraser's way is done
+    lift: Lift = Lift {}, hand: InHand = InHand {}, rooms: Rooms = Rooms {}, spent: u64 = 0, bares: bool = false, raw: Vec<u64> = [], erased: u64 = 0, cut_at: f32 = 0.0, cut_took: f32 = 0.0
+    // Where tips and grains live on the graphics card, and those still to be sent there.
+    want: Vec<Want> = [], tip_at: Vec<Slot> = [], grain_at: Vec<Slot> = [], stamp: u64 = 2, made: u32 = 0, sets: Vec<str> = [], next_seed: f32 = 0.37
+    ink: Ink = Ink {}, drag: Drag = .None, tmp_erase: bool = false, from: P = P {}, last: P = P {}, trail: Vec<P> = [], trail_on: bool = false, moved: bool = false, pen: Path = Path {}, pen_live: bool = false, pen_on: Option<u64> = .None
+    base: Vec<Shape> = [], box_lo: P = P {}, box_hi: P = P {}, grab: P = P {}, live: Vec<Vtx> = [], live_segs: Vec<Seg> = [], runs: LiveRuns = LiveRuns {}, oil_line: Vec<LiveRun> = [], wet_line: Vec<LiveRun> = [], wet_fed: u64 = 0, oil_fed: u64 = 0, oil_new: bool = false, late: Late = Late {}, live_runs: Vec<GDraw> = [], in_hand: bool = false, readying: bool = false, ready: [u64; 4] = [0; 4]
+    sel: Vec<u64> = [], within: Option<u64> = .None, nodes: Vec<NodeId> = [], node: NodeId = NodeId {}, tap_t: f32 = 0.0, tap_p: P = P {}
+    // Width tool and Simplify, see widthtool.blood
+    grip: Grip = Grip {}, spot: Option<Spot> = .None, wview: Map<u64, WView> = Map.new(), sizing: bool = false, simp: Simp = Simp {}, tune: Tune = Tune {}
+    // Live watercolour, see water.blood
+    // Your drawings and the home screen, see past.blood and home.blood. kept_as: this one's file, path: a file elsewhere it goes with,
+    // drawn: a frame of this drawing was painted, wall: the time of day, in nanoseconds since 1970, and the time zone
+    kept_as: str = "", kept_mark: u64 = 0, path_at: i64 = 0, path_off: bool = false, drawn: bool = false, wall: i64 = 0, zone: i64 = 0, home: Home = Home {}, form: Form = Form {}
+    // Where this drawing's points begin on the graphics card: a second drawing lies behind the first while its preview is made
+    swap: bool = false, swap_to: Option<u64> = .None, swap_at: u64 = 999999, base_at: u64 = 0, kit_was: str = "", kit_at: f32 = 0.0, named: str = ""
+    placed: Vec<u64> = [], placed_for: str = ""
+    hold_id: u64 = 0, hold_n: u64 = 0, hold_t: f32 = 0.0
+    merge: Merge = Merge {}, warned: f32 = -100000.0
+    clips: Vec<Shape> = [], clip_groups: Vec<Group> = [], book: Book = Book {}, pasted: u64 = 0, was_cut: bool = false, clip_layer: u64 = 9999, to_layer: bool = false
+    wets: Vec<Wet> = [], snaps: Vec<Snap> = [], ponds: Vec<Pond> = [], drops: Vec<Drip> = [], spots: Vec<Spot_> = [], spots_on: bool = false, wet_log: Vec<Drip> = [], pond_on: bool = false, trips: u64 = 0, wash: Vec<Wash> = [], wet_live: bool = false, wet_i: u64 = 0, wet_n: u64 = 0, wet_wait: u64 = 0, wet_ran: u64 = 0, wet_clock: f32 = 0.0, wet_busy: bool = false, opening: bool = false, shown_empty: bool = false, wet_start: bool = false, wet_hot: u64 = 999, wet_top: u64 = 999, pig: Pig = Pig {}
+    // Live oil, see oil.blood
+    bed: Bed = Bed {}, carry: Vec<Carry> = [], oils: OilSheet = OilSheet {}, oil_live: Vec<OilAt> = [], oil_room: Vec<OilAt> = [], oil_tall: u64 = 0, oil_snap: bool = false
+    // Reference photo: the one the graphics card holds, and whether dragging moves it
+    photo_in: str = "", photo_ok: bool = false, photo_move: bool = false, photo_ask: bool = false, skin_in: str = "", sheet_in: u64 = 0, mill: Mill = Mill {}, small: Mill = Mill {}, paper_open: bool = false
+    // Shapes of your own, see keepsakes.blood; `sure` is the one whose bin was tapped once
+    mine: Vec<Keepsake> = [], scan: Take = Take {}, mine_read: bool = false, sure: u64 = 0, sure_at: f32 = 0.0
+    // Undo steps made so far, and the drawing as it was before the texture that is being placed
+    marks: u64 = 0, before: Doc = Doc {}
+    // Texture shapes, see stamps.blood: the undo step that began placing one, which kind, the number each kind is drawn with, and the open tab
+    placing: Option<u64> = .None, stamp_kind: u64 = 0, stamp_group: u64 = 0, batch: Batch = Batch {}, shape_tab: u64 = 0
+    // What a hovering pen or mouse shows, see outline.blood; and the colour the picker is over
+    edge: TipEdge = TipEdge {}, hold: Hold = Hold {}, pick_at: P = P {}, pick_ok: bool = false, pick_col: Option<Col> = .None
+    // The clean shape a held stroke became, and where the pen was then, see snap_pull.blood
+    snap_base: Vec<S> = [], snap_from: P = P {}
+    // One colour changed everywhere, see same_colour.blood
+    same: Same = Same {}
+    // Corners that go anywhere, see distort.blood
+    bend: Bend = Bend {}
+    // Input
+    mouse: P = P {}, hover: bool = false, pen_t: f32 = -9999.0, pen_seen: bool = false, finger: bool = true, touches: Vec<Touch> = [], gest: u64 = 0, gest_t: f32 = 0.0, gest_moved: bool = false
+    space: bool = false, shift: bool = false, alt: bool = false, ctrl: bool = false
+    // Corner circle: `circle` is what tools read; it is held by its own pointer, or locked on by a tap. With `circ_trim`, after a double tap, the brush slices.
+    inp: InPrefs = InPrefs {}, fence: Fence = Fence {}, pour: Pour = Pour {}, masks: Vec<Mask> = [], mask_at: Map<u64, u64> = Map.new(), circle: bool = false, circ_on: bool = false, circ_lock: bool = false, circ_trim: bool = false, circ_twice: f32 = -9999.0, circ_off: f32 = -9999.0, circ_used: bool = false, circ_t: f32 = 0.0, circ_dev: u32 = 0, circ_id: u32 = 0, circ_tool: Tool = .Brush
+    own_dev: u32 = 0, own_id: u32 = 0
+    // Where the page was when the first finger landed
+    was_pan: P = P {}, was_zoom: f32 = 1.0, was_rot: f32 = 0.0
+    // Interface
+    pop: Pop = .None, studio: bool = false, page: u64 = 0, page_h: f32 = 400.0, group: u64 = 0, light: bool = false, zones: Vec<Zone> = [], ui: Vec<Vtx> = [], icons: Vec<Icon> = [], cmds: Vec<GUi> = [], run: u64 = 0, font: Vec<Glyph> = [], slot: u64 = 8
+    down: bool = false, press: bool = false, rel: bool = false, hot: u64 = 0, lib_open: str = "", scroll: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0], scrolling: bool = false, press_at: P = P {}, wheel: f32 = 0.0
+    mishap: Mishap = Mishap {}, loader: Loader = Loader {}, toast: str = "", toast_t: f32 = -9999.0, quit: bool = false, frames: u64 = 3, shader_m: u64 = 0, shader_ck: f32 = 0.0, zen: bool = false, clip: Zone = Zone {}, clipped: bool = false, styling: bool = false
+    pad: Vec<Vec<S>> = [], pad_ink: Ink = Ink {}, pad_on: bool = false, pad_real: bool = false, pad_p: f32 = 0.0, pad_b: Brush = Brush {}, pad_z: Zone = Zone {}
+    // What was chosen in the export sheet, whether it was asked for (1 to save, 2 to share), and the one being made
+    out: ExportSet = ExportSet {}, out_go: u64 = 0, job: SvgJob = SvgJob {}, errand: Errand = Errand {}, pens: StrokeJob = StrokeJob {}, writing: Writing = Writing {}, portion: Handful = Handful { n: 1 }, while_busy: Vec<Ev> = [], panel_at: [u64; 4] = [0, 0, 0, 0]
+    // The brush library, see shelf.blood
+    little: bool = false, lacks: bool = false, shelf: Shelf = Shelf {}, held: str = "", shelf_new: bool = false, shelf_rev: u64 = 0, query: str = "", typing: bool = false, typed: bool = false, warm: u64 = 0, calm: f32 = 0.0
+    looks: Vec<str> = [], rows: Vec<u64> = [], rows_for: str = "", tree: Vec<Twig> = [], tree_for: str = "", part_open: str = "", tree_show: bool = false, fling: u64 = 99, bars: Vec<Bar> = [], bar_on: u64 = 99, bar_at: f32 = 0.0, reach: Zone = Zone {}, fling_v: f32 = 0.0, fling_t: f32 = 0.0, fling_y: f32 = 0.0
+    // Room on the screen, see room.blood: panels over panels, the scrolling part of a tall one, and how high the bars at the bottom reach
+    lids: Vec<Lid> = [], lids_new: Vec<Lid> = [], level: u64 = 0, inner: Zone = Zone {}, nested: bool = false, pop_was: Pop = .None, bar_tall: f32 = 0.0, bar_new: f32 = 0.0, keep_view: KeptView = KeptView {}
+    nav: bool = false, nav_new: bool = true, nav_w: f32 = 0.0, nav_t: f32 = -9999.0, nav_grab: P = P {}, busy: bool = false, drag_layer: u64 = 999
+}
+
+pub fn Doc.corner(d: Doc) -> P { pt(d.x, d.y) }
+pub fn Doc.far(d: Doc) -> P { pt(d.x + d.w, d.y + d.h) }
+pub fn Doc.middle(d: Doc) -> P { pt(d.x + d.w * 0.5, d.y + d.h * 0.5) }
+/// The longer side the canvas was made with.
+pub fn Doc.long(d: Doc) -> f32 { if d.side > 0.0 { d.side } else { fmax(d.w, d.h) } }
+
+pub fn App.view(a: App) -> Mat {
+    let c = std.f32.cos(a.rot) * a.zoom
+    let s = std.f32.sin(a.rot) * a.zoom
+    Mat { a: c, b: s, c: 0.0 - s, d: c, e: a.pan.x, f: a.pan.y }
+}
+pub fn App.world(a: App, p: P) -> P {
+    let d = p.sub(a.pan).mul(1.0 / a.zoom)
+    let c = std.f32.cos(a.rot)
+    let s = std.f32.sin(a.rot)
+    pt(d.x * c + d.y * s, d.y * c - d.x * s)
+}
+pub fn App.screen(a: App, p: P) -> P { a.view().apply(p) }
+pub fn App.px(a: App) -> f32 { 1.0 / a.zoom }
+pub fn App.say(mut a: App, s: str) {
+    a.toast = s.clone()
+    a.toast_t = a.now
+}
+pub fn App.touch(mut a: App) { for k in 0..a.dirty.len() { a.dirty[k] = true } }
+/// A canvas that only moved by whole dots can be shown again as it was; only what came into sight is painted.
+pub fn App.come_to_rest(mut a: App) {
+    if !a.loose || a.drag == .Pan || a.touches.len() > 1 { return }
+    a.loose = false
+    let p = pt(std.f32.round(a.pan.x), std.f32.round(a.pan.y))
+    if p.dist(a.pan) > 0.0001 { a.view_new = true }
+    a.pan = p
+}
+pub fn App.fit_view(mut a: App) {
+    let s = a.dpi
+    let w = a.w - 170.0 * s
+    let h = a.h - a.top() - 58.0 * s
+    a.zoom = fmax(fmin(w / a.doc.w, h / a.doc.h), 0.02)
+    a.rot = 0.0
+    a.pan = pt((a.w - a.doc.w * a.zoom) * 0.5 + 8.0 * s, a.top() + 4.0 * s + (a.h - a.top() - 4.0 * s - a.doc.h * a.zoom) * 0.5).sub(a.doc.corner().mul(a.zoom))
+    a.view_new = true
+}
+pub fn App.zoom_at(mut a: App, p: P, k: f32) {
+    let z = clampf(a.zoom * k, 0.02, 64.0)
+    let r = z / a.zoom
+    a.pan = p.add(a.pan.sub(p).mul(r))
+    a.zoom = z
+    a.loose = true
+    a.view_new = true
+}
+/// The angle nearest to `g` where the page stops, when it is close enough to one.
+pub fn stop_at(g: f32, every: u64) -> f32 {
+    if every == 0 { return g }
+    let step = every.to_f32() * 0.0174532925
+    let to = std.f32.round(g / step) * step
+    if std.f32.abs(g - to) < 0.1396 { to } else { g }
+}
+/// Turns with the fingers: they turn freely, the page stays put near a stop.
+pub fn App.turn_by(mut a: App, p: P, d: f32) {
+    a.rot_free += d
+    a.turn_view(p, stop_at(a.rot_free, a.turn_snap) - a.rot)
+}
+pub fn App.turn_view(mut a: App, p: P, d: f32) {
+    a.pan = Mat.turn_at(p, d).apply(a.pan)
+    a.rot += d
+    a.view_new = true
+}
+
+// ---- Pool
+pub fn App.table_row(mut a: App, i: u64) {
+    let s = a.pool[i].sh.seed
+    let lie = a.pool[i].sh.lie.clone()
+    let look = a.pool[i].sh.flook
+    if !a.pool[i].sh.stroke && lie.len() > 6 { look.scale = look.scale / lie[6] }
+    let f = gshape(a.pool[i].sh.fc, a.pool[i].sh.fc2, look, 1.0, s)
+    a.put_row(SLOTS + i * ROWS, f)
+    if a.pool[i].sh.burn.len() > 8 {
+        a.put_row(SLOTS + i * ROWS, burn_row(a.pool[i].sh))
+        a.inks = true
+        a.put_row(SLOTS + i * ROWS + ROWS - 1, GShape {})
+        return
+    }
+    let c = a.pool[i].sh.sc
+    let c2 = a.pool[i].sh.sc2
+    let b = a.pool[i].sh.brush
+    if b.mode == MODE_OIL { a.oil_shape_row(i) } else { a.brush_rows(SLOTS + i * ROWS + 1, c, c2, b, s, lie) }
+    if !a.pool[i].sh.stroke { a.put_row(SLOTS + i * ROWS + ROWS - 1, lie_row(lie, Brush {}, 1.0, true)) }
+    if a.pool[i].sh.atop && b.mode == MODE_DAB { a.table[SLOTS + i * ROWS + 5].r1 += 32.0 }
+}
+pub fn App.put_row(mut a: App, at: u64, g: GShape) {
+    while a.table.len() <= at { a.table.push(GShape {}) }
+    a.table[at] = g
+    if g.mat > 17.5 { a.inks = true }
+}
+/// Colours and settings of one stroke, for the graphics card.
+pub fn App.brush_rows(mut a: App, at: u64, c: Col, c2: Col, b0: Brush, seed: f32, lie: [f32]) {
+    let g = grain_size(b0, lie)
+    let b = sized_grain(b0, g)
+    a.put_row(at + ROWS - 2, lie_row(lie, b, g, false))
+    if b.mode == MODE_OIL { return a.put_row(at, oil_row(c, b, seed, 0, 0, 0, 0)) }
+    if b.mode != MODE_DAB { return a.put_row(at, gshape(c, c2, b.look, b.opacity, seed)) }
+    a.put_row(at, gshape(stroke_tint(pure_tint(c, b.dab), b.dab, seed), c2, b.look, b.opacity, seed))
+    let keep = at >= SLOTS || (at < 8 && !a.readying)
+    // Settling pigment always reads the first grain, so that one has a place of its own.
+    if a.grain_at.len() == 0 || b.dab.gran > 0.0 { let _ = a.grain_slot(1, true) }
+    let m = b.dab.main
+    let g = b.dab.second
+    let small = if a.little && !keep { LITTLE } else { 0 }
+    let q = Tiles { tip: a.tip_slot(tip_key(b, false) + small, keep).to_f32(), px: if small > 0 { 1.0 } else { a.tip_px(m.tip) } }
+    if b.dab.dual > 0 {
+        q.tip2 = a.tip_slot(tip_key(b, true) + small, keep).to_f32()
+        q.px2 = if small > 0 { 1.0 } else { a.tip_px(g.tip) }
+        if g.grain > 0 { q.grain2 = a.grain_slot(g.grain + small, keep).to_f32() }
+    }
+    if m.grain > 0 {
+        q.grain = a.grain_slot(m.grain + small, keep).to_f32()
+        if m.grain >= USER_GRAIN && m.grain - USER_GRAIN < a.grains.len() && a.grains[m.grain - USER_GRAIN].nw > 0 {
+            q.nw = a.grains[m.grain - USER_GRAIN].nw.to_f32()
+            q.nh = a.grains[m.grain - USER_GRAIN].nh.to_f32()
+        }
+    }
+    let r = dab_rows(b, q, seed)
+    for i in 0..4u64 { a.put_row(at + 1 + i, r[i]) }
+}
+/// Round tips of a given hardness are tiles too, numbered well away from the others.
+pub const HARD_KEY: u64 = 1000000
+/// Tips of Photoshop brushes are kept exactly as they came, without the outline other tips carry.
+pub const PS_KEY: u64 = 2000000
+/// Samples in the brush list are a finger wide, so they paint with small copies of tips and papers. Those cost a fraction of the real ones to make.
+pub const LITTLE: u64 = 10000000
+fn tip_key(b: Brush, two: bool) -> u64 {
+    if b.dab.ps is .Some(p) {
+        let h = if two { p.b.hard } else { p.a.hard }
+        if h >= 0.0 { return HARD_KEY + std.f32.round(h * 100.0).to_u64() }
+    }
+    let t = if two { b.dab.second.tip } else { b.dab.main.tip }
+    if b.dab.ps is .Some(_) { t + PS_KEY } else { t }
+}
+/// How many times over a sampled tip's pixels are drawn in its tile.
+pub fn App.tip_px(a: App, t: u64) -> f32 {
+    if t < USER_TIP || t - USER_TIP >= a.tips.len() || a.tips[t - USER_TIP].w == 0 { return 1.0 }
+    tip_grow(a.tips[t - USER_TIP].w + 4, a.tips[t - USER_TIP].h + 4).to_f32()
+}
+fn place(mut v: Vec<Slot>, k: u64, pin: bool, now: u64, most: u64) -> (u64, bool) {
+    for i in 0..v.len() { if v[i].key == k {
+        v[i].used = now
+        if pin { v[i].pin = true }
+        return (i, false)
+    } }
+    if v.len() >= most {
+        let best = v.len()
+        for i in 0..v.len() { if !v[i].pin && v[i].used + 1 < now && (best == v.len() || v[i].used < v[best].used) { best = i } }
+        if best < v.len() {
+            v[best] = Slot { key: k, used: now, pin: pin }
+            return (best, true)
+        }
+    }
+    v.push(Slot { key: k, used: now, pin: pin })
+    (v.len() - 1, true)
+}
+/// Finds a place for a tip or grain, and asks for its picture when it is new there.
+pub fn App.tip_slot(mut a: App, k: u64, pin: bool) -> u64 {
+    let now = a.stamp
+    let r = place(mut a.tip_at, k, pin, now, if k >= LITTLE { 160 } else { 64 })
+    if r.1 { a.want.push(Want { kind: 0, slot: r.0, key: k, hand: a.in_hand }) } else { a.shared(0, k) }
+    a.awaits(0, k)
+    r.0
+}
+pub fn App.grain_slot(mut a: App, k: u64, pin: bool) -> u64 {
+    let now = a.stamp
+    let r = place(mut a.grain_at, k, pin, now, if k >= LITTLE { 60 } else { 20 })
+    if r.1 { a.want.push(Want { kind: 1, slot: r.0, key: k, hand: a.in_hand }) } else { a.shared(1, k) }
+    a.awaits(1, k)
+    r.0
+}
+/// A tile the brush in hand asked for is wanted by a stroke of the drawing as well: that has to be painted again once it is there.
+fn App.shared(mut a: App, kind: u64, k: u64) { if !a.in_hand { for w in mut a.want { if w.kind == kind && w.key == k { w.hand = false } } } }
+/// The table rows of the stroke under the pen, or of the one that may come next. No stroke of the drawing waits for the tiles this asks for.
+pub fn App.hand_rows(mut a: App, c: Col, c2: Col, b: Brush, seed: f32, lie: [f32]) {
+    a.in_hand = true
+    a.brush_rows(2, c, c2, b, seed, lie)
+    a.in_hand = false
+}
+/// A brush that was just chosen gets its tip and paper at once, so its first stroke does not wait for them.
+pub fn App.ready_brush(mut a: App) {
+    let b = a.brush
+    if a.drag != .None || b.mode != MODE_DAB { return }
+    let k: [u64; 4] = [tip_key(b, false), if b.dab.dual > 0 { tip_key(b, true) } else { 0 }, b.dab.main.grain, if b.dab.dual > 0 { b.dab.second.grain } else { 0 }]
+    if k[0] == a.ready[0] && k[1] == a.ready[1] && k[2] == a.ready[2] && k[3] == a.ready[3] { return }
+    a.ready = k
+    a.readying = true
+    a.hand_rows(a.col, a.col2, b, a.next_seed, [])
+    a.readying = false
+}
+/// The pen comes down: the tip and paper of its brush have to be there now.
+pub fn App.hand_tiles(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    if a.arrive.mine.len() == 0 { return }
+    let v = std.mem.replace(mut a.arrive.mine, [])
+    a.bake_all(v)
+}
+/// Notes in `lacks` that a tile asked for just now is not there yet.
+fn App.awaits(mut a: App, kind: u64, k: u64) { for w in a.want { if w.kind == kind && w.key == k { a.lacks = true } } }
+/// Makes the tiles that were asked for, a few per frame, and hands them to the graphics card. What a drawing that opens needs is made all at once, on every core.
+pub fn App.make_tiles(mut a: App, most: u64) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    let n: u64 = 0
+    if a.want.len() == 0 { return }
+    let clock = GInfo {}
+    Host.info(mut clock)
+    let from = clock.ms
+    let racing = a.races()
+    // What only the brush in hand asks for is made on the other thread, so choosing a brush holds up nothing. Should the pen come down before it is
+    // there, it is made on the spot after all (hand_tiles).
+    if !a.opening && a.scribe.there && a.drag == .None && a.arrive.mine.len() == 0 {
+        let mine: Vec<Want> = []
+        let rest: Vec<Want> = []
+        for w in a.want { if w.hand { mine.push(w) } else { rest.push(w) } }
+        if mine.len() > 0 {
+            a.want = move rest
+            let was = a.arrive.oven
+            a.to_oven(mine)
+            if a.arrive.oven > was { a.arrive.mine = move mine }
+            a.frames = 3
+        }
+    }
+    // Small ones for the brush list are quick: as many as fit in a few milliseconds.
+    while a.want.len() > 0 && (n < most || clock.ms - from < 4.0) {
+        // What the drawing needs goes before previews, and what is in view before what has scrolled by.
+        let firm: Vec<Want> = []
+        let rest: Vec<Want> = []
+        for w in a.want { if (if w.kind == 0 { a.tip_at[w.slot].pin } else { a.grain_at[w.slot].pin }) { firm.push(w) } else { rest.push(w) } }
+        if firm.len() > 0 {
+            a.want = move rest
+            // While a drawing opens nobody waits for them here: they come back when they are made.
+            if a.opening && a.scribe.there && a.drag == .None {
+                a.to_oven(firm)
+                return
+            }
+            a.bake_all(firm)
+            // A stroke of the drawing waited for it. What only the brush in hand asked for changes nothing yet.
+            let shown = false
+            for w in firm { if !w.hand { shown = true } }
+            if shown { a.touch() }
+            n += firm.len()
+            Host.info(mut clock)
+            continue
+        }
+        let at = a.want.len()
+        let best: u64 = 0
+        for i in 0..a.want.len() {
+            let w = a.want[i]
+            // Big pictures wait while the list races by.
+            if racing && a.weighs(w) { continue }
+            let used = if w.kind == 0 { a.tip_at[w.slot].used } else { a.grain_at[w.slot].used }
+            if used >= best {
+                best = used
+                at = i
+            }
+        }
+        if at >= a.want.len() { break }
+        // While the pen is down only what it needs itself is made.
+        if a.drag == .Ink { break }
+        let w = a.want.remove(at) ?? Want {}
+        n += 1
+        a.bake_all([w])
+        Host.info(mut clock)
+    }
+}
+/// Whether a list goes by too fast to look at. One that was closed on the way no longer counts.
+pub fn App.races(a: App) -> bool { (a.fling < 99 || (a.down && a.scrolling)) && a.now - a.fling_t < 100.0 && std.f32.abs(a.fling_v) > 0.5 * a.dpi }
+/// Whether a small tile is still slow to make, because its picture is large or has to be drawn from scratch.
+fn App.weighs(a: App, w: Want) -> bool {
+    if w.key < LITTLE { return true }
+    let k = w.key - LITTLE
+    if w.kind == 1 {
+        if k < USER_GRAIN || k - USER_GRAIN >= a.grains.len() { return true }
+        let q = a.grains[k - USER_GRAIN].size()
+        return q.0 * q.1 > 300000
+    }
+    if k >= PS_KEY {
+        let t = k - PS_KEY
+        return t < USER_TIP || t - USER_TIP >= a.tips.len() || a.tips[t - USER_TIP].w * a.tips[t - USER_TIP].h > 300000
+    }
+    k < HARD_KEY
+}
+/// Readies the samples of the app's own brushes while nothing else happens, one tile at a time.
+pub fn App.warm_up(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    if a.warm >= 36 || a.want.len() > 0 { return }
+    let k = a.warm
+    if a.grain_at.len() == 0 {
+        // Settling pigment looks for the first paper in the first place.
+        let _ = a.grain_slot(1, true)
+        a.make_tiles(1)
+        return
+    }
+    if a.scribe.there {
+        // All of them at once, on the other thread: one by one here, a pen that came down just then had to wait for the one being made.
+        for i in k..36 { let _ = if i < 24 { a.tip_slot(LITTLE + i, false) } else { a.grain_slot(LITTLE + i - 23, false) } }
+        a.warm = 36
+        let all = std.mem.replace(mut a.want, [])
+        let was = a.frames
+        a.to_oven(all)
+        a.frames = was
+        return
+    }
+    a.warm += 1
+    let _ = if k < 24 { a.tip_slot(LITTLE + k, false) } else { a.grain_slot(LITTLE + k - 23, false) }
+    let was = a.frames
+    a.make_tiles(1)
+    a.frames = was
+}
+/// The same as the big tiles, with fewer pixels.
+fn App.little_tile(mut a: App, w: Want) needs { Host, std.sys.Fs } {
+    let k = w.key - LITTLE
+    let at = w.slot.to_u32()
+    if w.kind == 0 && k >= PAPER_KEY && k < PAPER_KEY + PAPERS.len() {
+        if paper_tile(mut a.small, k - PAPER_KEY) is .Some(px) { let _ = Host.tile(0, at, 192, 192, px) } else { a.want.push(w) }
+        return
+    }
+    if w.kind == 0 && k == SCAN_TILE {
+        let _ = Host.tile(0, at, SCAN_SIDE.to_u32(), SCAN_SIDE.to_u32(), scan_tile(a.scan))
+        return
+    }
+    if w.kind == 0 && k >= MINE_KEY && k < HARD_KEY {
+        for q in a.mine { if q.id == k - MINE_KEY { let _ = Host.tile(0, at, 192, 192, mine_tile(q, TILE_IN)) } }
+        return
+    }
+    if w.kind == 0 && k >= STAMP_KEY && k < STAMP_KEY + STAMP_NAMES.len() {
+        let seed = a.seed_of(k - STAMP_KEY)
+        if stamp_tile(mut a.batch, k - STAMP_KEY, seed) is .Some(px) { let _ = Host.tile(0, at, 192, 192, px) } else { a.want.push(w) }
+        return
+    }
+    if w.kind == 1 {
+        if k < USER_GRAIN {
+            let _ = Host.tile(1, at, 256, 256, grain_draw_at(k, 2))
+            return
+        }
+        if k - USER_GRAIN >= a.grains.len() { return }
+        let q = a.grains[k - USER_GRAIN].size()
+        let px = pic_px(a.grains[k - USER_GRAIN], a.data)
+        if px.len() != q.0 * q.1 { return }
+        let f = fmax(fmax(q.0.to_f32(), q.1.to_f32()) / 512.0, 1.0)
+        let tw = fmax(q.0.to_f32() / f, 1.0).to_u64()
+        let th = fmax(q.1.to_f32() / f, 1.0).to_u64()
+        // The tones that guided() adds are for zooming in, which a list never does.
+        let o: Vec<u8> = []
+        for v in shrink(px, q.0, q.1, tw, th) {
+            o.push(v)
+            o.push(v)
+        }
+        let _ = Host.tile(1, at, tw.to_u32(), th.to_u32(), o)
+        return
+    }
+    if k >= PS_KEY {
+        let t = k - PS_KEY
+        if t >= USER_TIP && t - USER_TIP < a.tips.len() && a.tips[t - USER_TIP].w > 0 {
+            let w0 = a.tips[t - USER_TIP].w
+            let h0 = a.tips[t - USER_TIP].h
+            let px = pic_px(a.tips[t - USER_TIP], a.data)
+            if px.len() != w0 * h0 { return }
+            let f = fmax(fmax(w0.to_f32(), h0.to_f32()) / 128.0, 1.0)
+            let tw = fmax(w0.to_f32() / f, 1.0).to_u64()
+            let th = fmax(h0.to_f32() / f, 1.0).to_u64()
+            let q = tip_layers_by(ringed(shrink(px, w0, h0, tw, th), tw, th, 0), tw + 4, th + 4, 1)
+            let _ = Host.tile(0, at, q.1.to_u32(), q.2.to_u32(), q.0)
+            return
+        }
+        let e = a.tip_exact(t)
+        let tw = if e.1 > 132 { 132 } else { e.1 }
+        let th = if e.2 > 132 { 132 } else { e.2 }
+        let q = tip_layers_by(shrink(e.0, e.1, e.2, tw, th), tw, th, 1)
+        let _ = Host.tile(0, at, q.1.to_u32(), q.2.to_u32(), q.0)
+        return
+    }
+    if k < USER_TIP {
+        let _ = Host.tile(0, at, 128, 128, tip_tile(Tone { n: 128, v: tip_draw_at(k, 128) }))
+        return
+    }
+    let v = if k >= HARD_KEY { hard_tone((k - HARD_KEY).to_f32()) } else { a.tip_tone(k) }
+    // Averages first, then the outline: that is the slow part, and it goes with the number of pixels.
+    let n: u64 = 128
+    let s = v.n / n
+    if s > 1 && v.n == n * s {
+        let o: Vec<f32> = Vec.filled(n * n, 0.0)
+        for y in 0..v.n { for x in 0..v.n { o[(y / s) * n + x / s] += v.v[y * v.n + x] } }
+        let share = 1.0 / (s * s).to_f32()
+        for i in 0..n * n { o[i] = o[i] * share }
+        v = Tone { n: n, v: move o, cut: v.cut }
+    }
+    let side = v.n.to_u32()
+    let _ = Host.tile(0, at, side, side, tip_tile(v))
+}
+/// Rebuilds one shape's triangles and uploads them, reusing its GPU range when it still fits.
+pub fn App.rebuild(mut a: App, i: u64) needs { Host } { a.put_worked(i, worked_out(a.pool[i], i, a.art)) }
+pub fn needs_art(b: Brush) -> bool { b.mode == MODE_ART || b.mode == MODE_PATTERN || b.mode == MODE_STAMP }
+/// A stroke worked out: its corners or dabs, and the box they lie in.
+struct Worked { m: Mesh = Mesh {}, lo: P = P {}, hi: P = P {} }
+fn worked_out(e: Ent, i: u64, art: Vec<Art>) -> Worked { with_box(shape_mesh(e.sh, (SLOTS + i * ROWS).to_u32(), art)) }
+fn with_box(move m: Mesh) -> Worked {
+    let lo = pt(1.0e9, 1.0e9)
+    let hi = pt(-1.0e9, -1.0e9)
+    // A dab is one entry that stands for a whole square.
+    for g in m.segs {
+        let e = seg_box(m.v, g)
+        lo = pt(fmin(lo.x, e.0.x), fmin(lo.y, e.0.y))
+        hi = pt(fmax(hi.x, e.1.x), fmax(hi.y, e.1.y))
+    }
+    Worked { m: move m, lo: lo, hi: hi }
+}
+/// The same for many. Working them out takes no graphics chip, so that is done on every core at once, a handful at a time to stay small.
+/// The cores look at the strokes where they are: a piece of a cut line brings along the whole of it, too much to copy every time.
+pub fn App.rebuild_all(mut a: App, ids: [u64]) needs { Host, std.tasks.Tasks } {
+    let at: u64 = 0
+    while at < ids.len() {
+        let to = if at + 48 < ids.len() { at + 48 } else { ids.len() }
+        if to - at < 4 {
+            for k in at..to { a.rebuild(ids[k]) }
+            return
+        }
+        let pool: view Vec<Ent> = a.pool
+        let art: view Vec<Art> = a.art
+        // Each core takes the next one when it is free: strokes differ a hundredfold in what they take.
+        let done = std.tasks.par_map_dynamic(ids[at..to], 1, { i => worked_out(pool[i], i, art) })
+        for k in at..to { a.put_worked(ids[k], done[k - at]) }
+        at = to
+    }
+}
+pub fn App.alloc_all(mut a: App, move v: Vec<Shape>) -> Vec<u64> needs { Host, std.tasks.Tasks } {
+    let ids: Vec<u64> = []
+    for s in v {
+        ids.push(a.place(s.clone()))
+    }
+    a.rebuild_all(ids)
+    ids
+}
+fn App.put_worked(mut a: App, i: u64, w: Worked) needs { Host } {
+    let m: view Mesh = w.m
+    let lo = w.lo
+    let hi = w.hi
+    let n = m.v.len()
+    if n > a.pool[i].cap {
+        if a.pool[i].cap > 0 { a.rooms.give(a.pool[i].start, a.pool[i].cap) }
+        let r = a.room_for(n)
+        a.pool[i].start = r.0
+        a.pool[i].cap = r.1
+    }
+    let keep: u32 = 0
+    for g in m.segs { if g.kind == K_MIX { keep = 1 } }
+    if n > 0 { let _ = Host.verts(a.pool[i].start, m.v, keep) }
+    a.made += 1
+    a.pool[i].ver = a.made
+    a.pool[i].bare = false
+    a.pool[i].lo = lo
+    a.pool[i].hi = hi
+    a.pool[i].segs = m.segs.clone()
+    a.oil_place(i)
+    a.table_row(i)
+    if a.pool[i].sh.area.len() > 0 {
+        let r = a.pool[i].sh.area.clone()
+        let g = a.pool[i].sh.grow
+        a.put_mask(i, r, g)
+    }
+}
+pub fn App.alloc(mut a: App, move s: Shape) -> u64 needs { Host } {
+    let i = a.place(move s)
+    a.rebuild(i)
+    i
+}
+
+// ---- History
+pub fn App.mark(mut a: App) {
+    a.marks += 1
+    a.undo.push(a.doc.clone())
+    if a.undo.len() > 400 { let _ = a.undo.remove(0) ?? Doc {} }
+    a.redo.clear()
+    a.changed = true
+}
+priv fn settle(mut a: App, was: Doc) {
+    a.wake()
+    let rubbing = (a.tool == .Eraser || a.tool == .Brush) && a.picky()
+    let had = if a.sel.len() > 0 { a.sel.clone() } else { a.only.clone() }
+    // The canvas has its other size again: show all of it.
+    if was.w != a.doc.w || was.h != a.doc.h || was.x != a.doc.x || was.y != a.doc.y { a.fit_view() }
+    if a.cur >= a.doc.layers.len() { a.cur = a.doc.layers.len() - 1 }
+    let keep: Vec<u64> = []
+    if a.sel.len() < 8 { for i in a.sel { if a.layer_of(i) is .Some(_) { keep.push(i) } } } else {
+        let at = a.homes()
+        for i in a.sel { if at[i] > 0 { keep.push(i) } }
+    }
+    a.sel = move keep
+    if rubbing { a.sel_again(had) }
+    a.tie_trust()
+    a.nodes.clear()
+    if a.inside_of().is_none() { a.within = .None }
+    a.sync_dirty()
+    a.touch()
+}
+pub fn App.sync_dirty(mut a: App) { while a.dirty.len() < 64 { a.dirty.push(true) } }
+pub fn App.do_undo(mut a: App) {
+    // While a path is being drawn, undo takes back its last point.
+    if a.pen_live { return a.pen_back() }
+    if a.lift.on { return }
+    if (try a.undo.pop()).ok() is .Some(d) {
+        a.changed = true
+        if a.marks > 0 { a.marks -= 1 }
+        let ph = a.doc.photo.clone()
+        let sk = a.doc.skin.clone()
+        let st = a.doc.sheet
+        a.redo.push(std.mem.replace(mut a.doc, move d))
+        let was = Doc { w: a.redo[a.redo.len() - 1].w, h: a.redo[a.redo.len() - 1].h, x: a.redo[a.redo.len() - 1].x, y: a.redo[a.redo.len() - 1].y }
+        a.doc.photo = move ph
+        a.doc.skin = move sk
+        a.doc.sheet = st
+        settle(mut a, was)
+    }
+}
+pub fn App.do_redo(mut a: App) {
+    if a.lift.on { return }
+    if (try a.redo.pop()).ok() is .Some(d) {
+        a.changed = true
+        a.marks += 1
+        let ph = a.doc.photo.clone()
+        let sk = a.doc.skin.clone()
+        let st = a.doc.sheet
+        a.undo.push(std.mem.replace(mut a.doc, move d))
+        let was = Doc { w: a.undo[a.undo.len() - 1].w, h: a.undo[a.undo.len() - 1].h, x: a.undo[a.undo.len() - 1].x, y: a.undo[a.undo.len() - 1].y }
+        a.doc.photo = move ph
+        a.doc.skin = move sk
+        a.doc.sheet = st
+        settle(mut a, was)
+    }
+}
+/// The layer a shape is on. A copy of a layer shares its shapes until they change: then the layer in use counts.
+pub fn App.layer_of(a: App, id: u64) -> Option<u64> {
+    if a.cur < a.doc.layers.len() && a.doc.layers[a.cur].items.contains(id) { return .Some(a.cur) }
+    for k in 0..a.doc.layers.len() { if a.doc.layers[k].items.contains(id) { return .Some(k) } }
+    .None
+}
+pub fn App.soil(mut a: App, l: u64) {
+    if l < a.doc.layers.len() { a.dirty[a.doc.layers[l].tex % 64] = true }
+}
+pub fn App.add(mut a: App, move s: Shape) -> u64 needs { Host } {
+    let i = a.alloc(move s)
+    // The host notices added strokes by itself, so the layer needn't be redrawn.
+    a.doc.layers[a.cur].items.push(i)
+    a.nav_new = true
+    i
+}
+/// The same for a stroke whose corners were worked out for the very number it gets.
+pub fn App.add_ready(mut a: App, move s: Shape, move m: Mesh) -> u64 needs { Host } {
+    a.pool.push(Ent { sh: move s })
+    let i = a.pool.len() - 1
+    a.put_worked(i, with_box(move m))
+    a.doc.layers[a.cur].items.push(i)
+    a.nav_new = true
+    i
+}
+/// The same for a stroke whose dabs were laid while it was drawn.
+pub fn App.add_made(mut a: App, move s: Shape, move m: Mesh) -> u64 needs { Host } {
+    let i = a.place(move s)
+    m.owned((SLOTS + i * ROWS + 1).to_u32())
+    if a.pool[i].sh.atop { mark_atop(mut m.segs, 0) }
+    a.put_worked(i, with_box(move m))
+    a.doc.layers[a.cur].items.push(i)
+    a.nav_new = true
+    i
+}
+pub fn App.can_draw(mut a: App) -> bool {
+    if a.doc.layers[a.cur].locked || !a.doc.layers[a.cur].visible || a.doc.layers[a.cur].ghost {
+        a.say("This layer is locked or hidden")
+        return false
+    }
+    true
+}
+/// Swaps one shape for others at the same depth.
+pub fn App.swap_in(mut a: App, id: u64, by: Vec<u64>) {
+    if a.layer_of(id) is .Some(l) {
+        let out: Vec<u64> = []
+        for q in a.doc.layers[l].items { if q == id { for b in by { out.push(b) } } else { out.push(q) } }
+        a.doc.layers[l].items = move out
+        if a.doc.layers[l].groups.len() > 0 { a.doc.layers[l].follow(id, by) }
+        a.book.follow(id, by)
+        a.soil(l)
+    }
+}
+/// The same for whoever changes them right away and then calls refresh_sel: only then are they worked out, once instead of twice.
+/// Should one be left over, the next frame sees to it, see fill_bare.
+pub fn App.edit_sel_soon(mut a: App) {
+    a.mark()
+    let out: Vec<u64> = []
+    for k in 0..a.sel.len() {
+        let id = a.sel[k]
+        let lo = a.pool[id].lo
+        let hi = a.pool[id].hi
+        let n = a.place(a.pool[id].sh.clone())
+        a.pool[n].lo = lo
+        a.pool[n].hi = hi
+        a.pool[n].bare = true
+        a.born(n, id)
+        out.push(n)
+    }
+    a.raw.append_copy(out)
+    a.swap_ones(a.sel.clone(), out)
+    a.sel = move out
+}
+/// Gives every selected shape a fresh pool entry, ready to change in place. Records undo.
+pub fn App.edit_sel(mut a: App) needs { Host, std.tasks.Tasks } {
+    a.mark()
+    let v: Vec<Shape> = []
+    for id in a.sel { v.push(a.pool[id].sh.clone()) }
+    let out = a.alloc_all(move v)
+    for k in 0..out.len() { a.born(out[k], a.sel[k]) }
+    a.swap_ones(a.sel.clone(), out)
+    a.sel = move out
+}
+pub fn App.refresh_sel(mut a: App) needs { Host, std.tasks.Tasks } {
+    let ids = a.sel.clone()
+    a.rebuild_all(ids)
+    if a.lifted() is .Some(k) { ids.retain { i => i != k } }
+    a.soil_all(ids)
+    a.hand_redo()
+}
+pub fn App.sel_box(a: App) -> (P, P) {
+    let lo = pt(1.0e9, 1.0e9)
+    let hi = pt(-1.0e9, -1.0e9)
+    for i in a.sel {
+        let e = a.pool[i].lo
+        let f = a.pool[i].hi
+        lo = pt(fmin(lo.x, e.x), fmin(lo.y, e.y))
+        hi = pt(fmax(hi.x, f.x), fmax(hi.y, f.y))
+    }
+    (lo, hi)
+}
+pub fn App.delete_sel(mut a: App) {
+    if a.sel.len() == 0 { return }
+    a.mark()
+    a.swap_all(a.sel.clone(), Vec.filled(a.sel.len(), []))
+    a.sel.clear()
+    a.nodes.clear()
+}
+pub fn App.new_layer(mut a: App, name: str) {
+    if a.doc.layers.len() >= 60 { return }
+    let t: u64 = 0
+    while t < 63 {
+        let used = false
+        for l in a.doc.layers { if l.tex == t { used = true } }
+        // Layers waiting in undo keep their texture id too.
+        if !used { break }
+        t += 1
+    }
+    a.book.layers.retain { q => q != t }
+    let at = if a.doc.layers.len() == 0 { 0 } else { a.cur + 1 }
+    let l = Layer { name: name.clone(), tex: t }
+    a.doc.layers.insert(at, move l) ?? ()
+    a.cur = at
+    a.sync_dirty()
+    a.touch()
+}
+pub fn App.reset(mut a: App) {
+    a.placing = .None
+    a.pool.clear()
+    a.frees.clear()
+    a.drowsy.clear()
+    a.drowsy_at = 0
+    a.fresh_ents = 0
+    a.naps = 0
+    a.masks.clear()
+    a.mask_at = Map.new()
+    a.fence = Fence {}
+    a.wets.clear()
+    a.ponds.clear()
+    a.drops.clear()
+    a.snaps.clear()
+    a.wet_live = false
+    a.oils = OilSheet {}
+    a.oil_room.clear()
+    a.oil_live.clear()
+    a.carry.clear()
+    a.bed = Bed {}
+    a.table.clear()
+    a.wview = Map.new()
+    a.spot = .None
+    a.tune = Tune {}
+    a.undo.clear()
+    a.redo.clear()
+    a.sel.clear()
+    a.only.clear()
+    a.kin.clear()
+    a.tie_trust()
+    a.tying = false
+    a.grad = GradEdit {}
+    a.within = .None
+    a.book.shut()
+    a.nodes.clear()
+    a.end = a.base_at
+    a.rooms = Rooms {}
+    a.spent = 0
+    a.bares = false
+    a.raw.clear()
+    a.pushed = Pushed {}
+    a.lift = Lift {}
+    a.cur = 0
+    a.doc = Doc { w: a.doc.w, h: a.doc.h, dpi: a.doc.dpi }
+    a.new_layer("Layer 1")
+    a.changed = false
+}
+
+// ---- Shape operations
+/// A shape as closed paths: its fill, or what its stroke covers.
+priv fn solid(s: Shape) -> Vec<Path> { within_area(s, if s.fill { s.paths.clone() } else { solid_paths(s) }) }
+pub fn App.bool_sel(mut a: App, op: BoolOp) needs { Host } {
+    if a.sel.len() < 2 { return a.say("Select two or more shapes first") }
+    for i in a.sel { if !a.pool[i].sh.tex.is_empty() { return a.say("Texture shapes stay whole: use Erase or Clip to layer below") } }
+    if op == .Unite {
+        // Said once; a second tap means it.
+        if a.merge_loses() && a.now - a.warned > 6000.0 {
+            a.warned = a.now
+            return a.say("One flat colour: textures and other colours go. Tap again to unite")
+        }
+        a.warned = -100000.0
+        if a.big_merge() { return a.merge_begin() }
+    }
+    a.mark()
+    // Back to front, so Subtract removes the front shapes from the one behind.
+    let order: Vec<u64> = []
+    for l in a.doc.layers { for i in l.items { if a.sel.contains(i) { order.push(i) } } }
+    let acc = solid(a.pool[order[0]].sh)
+    let rest: Vec<Vec<Path>> = []
+    for k in 1..order.len() { rest.push(solid(a.pool[order[k]].sh)) }
+    match op {
+        .Unite => {
+            rest.push(acc.clone())
+            acc = unite_all(rest)
+        }
+        .Subtract => acc = combine_paths(acc, unite_all(rest), op, true)
+        // What an odd number of shapes covers stays, whatever the order: all of them in one go. One after the other took 15 s for 580 strokes.
+        .Exclude => {
+            for v in rest { for q in v { acc.push(q.clone()) } }
+            acc = combine_paths(acc, [], .Unite, true)
+        }
+        // Once there is nothing left in common there won't be any more.
+        .Intersect => for v in rest { if acc.len() > 0 { acc = combine_paths(acc, v, op, true) } }
+    }
+    let base = a.pool[order[0]].sh.clone()
+    if !base.fill {
+        base.fc = base.sc
+        base.stroke = false
+    }
+    base.fill = true
+    base.area.clear()
+    base.paths = acc.clone()
+    for k in 1..order.len() { a.swap_in(order[k], []) }
+    if acc.len() == 0 {
+        a.swap_in(order[0], [])
+        a.sel.clear()
+        return a.say("Nothing left after that operation")
+    }
+    let n = a.alloc(move base)
+    a.swap_in(order[0], [n])
+    a.sel = [n]
+}
+pub fn App.outline_sel(mut a: App) needs { Host, std.tasks.Tasks } {
+    let any = false
+    for id in a.sel { if a.pool[id].sh.stroke { any = true } }
+    if !any { return a.say("Select lines to turn into shapes") }
+    a.mark()
+    let out: Vec<u64> = []
+    let v: Vec<Shape> = []
+    for id in a.sel { v.push(a.pool[id].sh.clone()) }
+    let solid = std.tasks.par_map_dynamic(v, 1, { s => if s.stroke { solid_paths(s) } else { [] } })
+    for k in 0..a.sel.len() {
+        let id = a.sel[k]
+        let s = a.pool[id].sh.clone()
+        if !s.stroke {
+            out.push(id)
+            continue
+        }
+        let n = a.alloc(s.as_fill(solid[k].clone()))
+        if s.fill {
+            // The inside stays, as a shape of its own under the line.
+            let under = a.alloc(Shape { stroke: false, ..s.clone() })
+            a.swap_in(id, [under, n])
+            out.push(under)
+        } else { a.swap_in(id, [n]) }
+        out.push(n)
+    }
+    a.sel = move out
+}
+pub fn App.map_sel(mut a: App, m: Mat) needs { Host, std.tasks.Tasks } {
+    a.edit_sel_soon()
+    for k in 0..a.sel.len() {
+        let id = a.sel[k]
+        a.pool[id].sh.map(m)
+        a.moved_by(id, m, true)
+    }
+    a.refresh_sel()
+    // The picture there is, moved the same way, stands in until it is painted.
+    if a.hand.state == 4 && a.hand.shown { a.hand_down(m) }
+}
+pub fn App.duplicate_sel(mut a: App) needs { Host, std.tasks.Tasks } {
+    a.mark()
+    let d = 24.0 * a.px() * a.dpi
+    a.sel = a.sel_in_order()
+    let was = a.groups_among(a.sel)
+    let in_it = a.inside_of().is_some()
+    let home: Vec<u64> = []
+    for q in was { home.push(a.layer_of(a.sel[q.items[0]]) ?? a.cur) }
+    // By whole dots of the screen: then the picture of the copy is that of the first, see hand.blood.
+    let by = a.whole_dots(pt(d, d))
+    let seen = a.hand.shown
+    let v: Vec<Shape> = []
+    for i in a.sel { v.push(a.pool[i].sh.clone()) }
+    a.tie_copies(mut v)
+    for s in mut v { s.map(Mat.shift(by.x, by.y)) }
+    let at = a.homes()
+    let out = a.alloc_all(move v)
+    for k in 0..out.len() {
+        let l = if at[a.sel[k]] > 0 { at[a.sel[k]].to_u64() - 1 } else { a.cur }
+        a.doc.layers[l].items.push(out[k])
+        a.soil(l)
+    }
+    if in_it { a.keep_in_group(out) } else { for k in 0..was.len() { a.regroup(home[k], [was[k].clone()], out, false) } }
+    a.sel = move out
+    if seen { a.hand_copied(by) }
+}
+pub fn App.order_sel(mut a: App, front: bool) {
+    a.mark()
+    if a.inside_of() is .Some(q) {
+        // Within its group.
+        let l = q.0
+        let mine = a.doc.layers[l].groups[q.1].items.clone()
+        let hit: Vec<u64> = []
+        let rest: Vec<u64> = []
+        let on = a.ticked(a.sel)
+        let member = a.ticked(mine)
+        for i in mine { if on[i] { hit.push(i) } else { rest.push(i) } }
+        if front { rest.append_copy(hit) } else {
+            hit.append_copy(rest)
+            rest = move hit
+        }
+        let at: u64 = 0
+        for k in 0..a.doc.layers[l].items.len() { if member[a.doc.layers[l].items[k]] {
+            a.doc.layers[l].items[k] = rest[at]
+            at += 1
+        } }
+        a.doc.layers[l].groups[q.1].items = move rest
+        return a.soil(l)
+    }
+    let on = a.ticked(a.sel)
+    for l in 0..a.doc.layers.len() {
+        let hit: Vec<u64> = []
+        let rest: Vec<u64> = []
+        for i in a.doc.layers[l].items { if on[i] { hit.push(i) } else { rest.push(i) } }
+        if hit.len() == 0 { continue }
+        if front {
+            rest.append_copy(hit)
+            a.doc.layers[l].items = move rest
+        } else {
+            hit.append_copy(rest)
+            a.doc.layers[l].items = move hit
+        }
+        a.doc.layers[l].knit()
+        a.soil(l)
+    }
+}
+/// Welds the end of one path to the start of the next. Ends that already meet become one node.
+priv fn weld(mut acc: Path, q: Path) {
+    let n = acc.a.len() - 1
+    let e = acc.a[n]
+    let s = q.a[0]
+    let from: u64 = 0
+    let marked = acc.marked() || q.marked()
+    let ws: Vec<Wp> = []
+    let fs: Vec<Fp> = []
+    if marked {
+        let u = acc.clone()
+        let v = q.clone()
+        own_marks(mut u)
+        own_marks(mut v)
+        let l0 = ruler(acc).len
+        let l1 = ruler(q).len
+        let gap = if e.p.dist(s.p) < near_enough(acc) { 0.0 } else { e.p.dist(s.p) }
+        let all = l0 + gap + l1
+        shift_marks(mut u, 0.0, l0 / all)
+        shift_marks(mut v, (l0 + gap) / all, l1 / all)
+        // Two points on one spot would make a step.
+        let skip: u64 = if gap == 0.0 { 1 } else { 0 }
+        ws = u.ws.clone()
+        fs = u.fs.clone()
+        for k in skip..v.ws.len() { ws.push(v.ws[k]) }
+        for k in skip..v.fs.len() { fs.push(v.fs[k]) }
+    }
+    if e.p.dist(s.p) < near_enough(acc) {
+        let p = e.p.mix(s.p, 0.5)
+        let i = e.i.add(p.sub(e.p))
+        let o = s.o.add(p.sub(s.p))
+        acc.a[n] = Anchor { p: p, i: i, o: o, w: (e.w + s.w) * 0.5, smooth: p.sub(i).unit().dot(o.sub(p).unit()) > 0.99, ..e }
+        from = 1
+    }
+    for k in from..q.a.len() { acc.a.push(q.a[k]) }
+    if marked {
+        acc.ws = move ws
+        acc.fs = move fs
+    }
+}
+priv fn near_enough(q: Path) -> f32 {
+    let v: Vec<P> = []
+    for e in q.a { v.push(e.p) }
+    let b = bounds([move v])
+    clampf(fmax(b.1.x - b.0.x, b.1.y - b.0.y) * 0.004, 0.002, 0.5)
+}
+priv fn close_up(mut q: Path) {
+    let n = q.a.len()
+    if n > 2 && q.a[0].p.dist(q.a[n - 1].p) < near_enough(q) {
+        let l = q.a[n - 1]
+        let p = q.a[0].p
+        let i = l.i.add(p.sub(l.p))
+        q.a[0].i = i
+        q.a[0].smooth = p.sub(i).unit().dot(q.a[0].o.sub(p).unit()) > 0.99
+        q.a.truncate(n - 1)
+        let c = q.ws.len()
+        if c > 2 && q.ws[c - 1].at > 0.999 && q.ws[0].at < 0.001 { q.ws.truncate(c - 1) }
+    } else { if q.marked() && n > 1 {
+        // The closing piece is new length at the end.
+        let l = ruler(q).len
+        let gap = q.a[0].p.dist(q.a[n - 1].p)
+        shift_marks(mut q, 0.0, l / (l + gap))
+    } }
+    q.closed = true
+}
+/// Which other line has an end nearest to one of this one's, how far that is, and which two ends: 0 last to first, 1 last to last, 2 first to first, 3 first to last.
+@derive(Copy)
+struct Pair { d: f32 = 1.0e30, to: u64 = 0, how: u64 = 0 }
+priv fn ends_apart(p: Path, q: Path) -> Pair {
+    let a0 = p.a[0].p
+    let a1 = p.a[p.a.len() - 1].p
+    let b0 = q.a[0].p
+    let b1 = q.a[q.a.len() - 1].p
+    let d: [f32; 4] = [a1.dist(b0), a1.dist(b1), a0.dist(b0), a0.dist(b1)]
+    let o = Pair {}
+    for k in 0..4u64 { if d[k] < o.d { o = Pair { d: d[k], how: k } } }
+    o
+}
+priv fn nearest_end(open: Vec<Path>, there: Vec<bool>, i: u64) -> Pair {
+    let o = Pair {}
+    for j in i + 1..open.len() { if there[j] {
+        let e = ends_apart(open[i], open[j])
+        if e.d < o.d { o = Pair { to: j, ..e } }
+    } }
+    o
+}
+/// Joins open paths end to end, always the nearest ends first. Closed ones are left alone.
+pub fn join_paths(ps: Vec<Path>) -> Vec<Path> {
+    let open: Vec<Path> = []
+    let out: Vec<Path> = []
+    for q in ps { if q.closed || q.a.len() < 2 { out.push(q.clone()) } else { open.push(q.clone()) } }
+    if open.len() == 1 { close_up(mut open[0]) }
+    if open.len() < 2 {
+        for q in open { out.push(q.clone()) }
+        return out
+    }
+    // Of every line its nearest later one. Joining two changes that for only a few, so the rest is not looked up again.
+    let n = open.len()
+    let there: Vec<bool> = Vec.filled(n, true)
+    let near: Vec<Pair> = []
+    for i in 0..n { near.push(nearest_end(open, there, i)) }
+    for _ in 1..n {
+        let bi: u64 = 0
+        let best: f32 = 1.0e30
+        for i in 0..n { if there[i] && near[i].d < best {
+            best = near[i].d
+            bi = i
+        } }
+        if best >= 1.0e30 { break }
+        let bj = near[bi].to
+        let how = near[bi].how
+        let q = std.mem.replace(mut open[bj], Path {})
+        let acc = std.mem.replace(mut open[bi], Path {})
+        if how == 1 || how == 3 { flip_path(mut q) }
+        if how >= 2 { flip_path(mut acc) }
+        weld(mut acc, q)
+        open[bi] = move acc
+        there[bj] = false
+        for i in 0..n {
+            if !there[i] { continue }
+            if i == bi || near[i].d < 1.0e30 && (near[i].to == bi || near[i].to == bj) {
+                near[i] = nearest_end(open, there, i)
+                continue
+            }
+            if i > bi { continue }
+            let e = ends_apart(open[i], open[bi])
+            if e.d < near[i].d || e.d == near[i].d && bi < near[i].to { near[i] = Pair { to: bi, ..e } }
+        }
+    }
+    for i in 0..n { if there[i] { out.push(open[i].clone()) } }
+    out
+}
+pub fn App.join_sel(mut a: App) needs { Host } {
+    let all: Vec<Path> = []
+    if a.sel.len() == 0 { return }
+    let size = fmax(a.pool[a.sel[0]].sh.brush.size, 0.01)
+    let open: u64 = 0
+    // Trimmed lines keep the width they show, so their tapers become width points of their own.
+    let cut = false
+    for i in a.sel { for q in a.pool[i].sh.paths { if q.whole.len() > 0 { cut = true } } }
+    for i in a.sel { for q in a.pool[i].sh.paths {
+        let c = if cut { tapers_in(q, a.pool[i].sh.brush) } else { q.clone() }
+        // Every line keeps its own thickness under the first one's brush.
+        let k = a.pool[i].sh.brush.size / size
+        for e in mut c.a { e.w = e.w * k }
+        for e in mut c.ws { e.w = e.w * k }
+        if !c.closed && c.a.len() > 1 { open += 1 }
+        all.push(move c)
+    } }
+    if open == 0 { return a.say("These paths are closed already") }
+    a.mark()
+    let s = a.pool[a.sel[0]].sh.clone()
+    s.paths = join_paths(all)
+    if cut {
+        s.brush.taper_in = 0.0
+        s.brush.taper_out = 0.0
+    }
+    let n = a.alloc(move s)
+    for k in 1..a.sel.len() { a.swap_in(a.sel[k], []) }
+    a.swap_in(a.sel[0], [n])
+    a.sel = [n]
+}
+pub fn flip_path(mut q: Path) {
+    let_go(mut q)
+    for w in mut q.whole {
+        let k = w.lead
+        w.lead = w.rest
+        w.rest = k
+    }
+    q.a.reverse()
+    for k in 0..q.a.len() {
+        let e = q.a[k]
+        q.a[k] = Anchor { i: e.o, o: e.i, ..e }
+    }
+    q.ws.reverse()
+    q.fs.reverse()
+    for e in mut q.ws { e.at = 1.0 - e.at }
+    for e in mut q.fs { e.at = 1.0 - e.at }
+}
+pub fn App.mirrors(a: App) -> Vec<Mat> {
+    let c = a.doc.middle()
+    let out: Vec<Mat> = [Mat {}]
+    match a.sym {
+        1 => out.push(Mat.scale_at(c, -1.0, 1.0))
+        2 => out.push(Mat.scale_at(c, 1.0, -1.0))
+        3 => {
+            out.push(Mat.scale_at(c, -1.0, 1.0))
+            out.push(Mat.scale_at(c, 1.0, -1.0))
+            out.push(Mat.scale_at(c, -1.0, -1.0))
+        }
+        4 => {
+            let n = std.f32.round(a.sym_n).to_u64()
+            for k in 1..n { out.push(Mat.turn_at(c, k.to_f32() / n.to_f32() * 6.2831853)) }
+        }
+        _ => {}
+    }
+    out
+}

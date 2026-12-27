@@ -1,0 +1,225 @@
+/// Names and help for everything in the interface: the small name next to a button without words, and the help mode of the
+/// ? button, where a tap explains a control and does not use it. The texts are in words.blood.
+namespace drawslop
+
+/// The control under the pointer this frame, the one whose name is on the screen, and the one the help card is about.
+pub struct Tell {
+    id: u64 = 0, label: str = "", box: Zone = Zone {}, bare: bool = false
+    seen: u64 = 0, since: f32 = 0.0, lifted: P = P { x: -9999.0 }
+    shown: u64 = 0, name: str = "", at: Zone = Zone {}, last: f32 = -9999.0, until: f32 = -9999.0
+    ask: u64 = 0, about: str = "", spot: Zone = Zone {}, home: Zone = Zone {}, poke: u64 = 0, new: bool = false
+}
+/// Ids of the help button, the card's own buttons, and the places that are no button.
+pub const T_HELP: u64 = 6
+pub const T_OPEN: u64 = 7
+pub const T_CLOSE: u64 = 8
+pub const T_PAD: u64 = 60
+pub const T_CIRCLE: u64 = 61
+pub const T_CANVAS: u64 = 62
+/// The page buttons of Brush Studio.
+pub const T_PAGES: u64 = 7140
+/// How long a mouse rests, or a finger holds, before the name comes.
+const REST: f32 = 550.0
+const PRESS: f32 = 480.0
+const STAY: f32 = 1500.0
+
+/// Notes which control lies here. The last one drawn is on top, so it wins.
+pub fn App.mean(mut a: App, id: u64, x: f32, y: f32, w: f32, h: f32, label: str) {
+    let m = a.mouse
+    if a.clipped && (m.x < a.clip.x || m.y < a.clip.y || m.x > a.clip.x + a.clip.w || m.y > a.clip.y + a.clip.h) { return }
+    if m.x < x || m.y < y || m.x >= x + w || m.y >= y + h { return }
+    a.tell.id = id
+    a.tell.label = label.clone()
+    a.tell.bare = false
+    a.tell.box = Zone { x: x, y: y, w: w, h: h }
+}
+/// The words on the control that was just drawn.
+pub fn App.reads(mut a: App, id: u64, label: str) { if a.tell.id == id { a.tell.label = label.clone() } }
+/// The control that was just drawn is a picture without words: it shows its name.
+pub fn App.bare(mut a: App, id: u64) { if a.tell.id == id { a.tell.bare = true } }
+/// True when a press lands on something that is dragged. In help mode nothing is.
+pub fn App.grabs(mut a: App, id: u64, x: f32, y: f32, w: f32, h: f32, label: str) -> bool {
+    a.mean(id, x, y, w, h, label)
+    a.press && !a.help && a.over(x, y, w, h)
+}
+pub fn App.set_help(mut a: App, on: bool) {
+    a.help = on
+    a.tell = Tell { lifted: a.mouse, new: true }
+    a.frames = 3
+}
+/// Before anything is drawn. In help mode the canvas belongs to the interface, so nothing can be drawn by accident.
+pub fn App.tell_begin(mut a: App) {
+    if a.zen { a.help = false }
+    a.tell.id = 0
+    a.tell.bare = false
+    a.tell.label = ""
+    if a.help { a.zones.push(Zone { w: a.w, h: a.h }) }
+}
+/// After everything is drawn: the name, or the help card.
+pub fn App.tell_end(mut a: App) {
+    if a.naming.what > 0 || a.zen { return }
+    if a.help { return a.help_card() }
+    if a.rel { a.tell.lifted = a.mouse }
+    let id = if a.tell.bare { a.tell.id } else { 0 }
+    let touch = a.own_dev != 0
+    if a.down {
+        // The size and opacity sliders are dragged, and show their value.
+        if id == 50 || id == 51 { id = 0 }
+        // A held finger or pen asks for the name, and then the button does nothing more. A mouse has the name already.
+        if a.press {
+            a.tell.seen = id
+            a.tell.since = a.now
+            a.tell.shown = 0
+        }
+        if id == 0 || id != a.tell.seen || a.scrolling || !touch { a.tell.seen = 0 } else { if a.now - a.tell.since < PRESS { a.frames = 3 } else {
+            // Holding an eye or an arrow means something itself: that goes on.
+            if a.hold_id != id { a.hot = 0 }
+            a.show_name(id)
+            a.tell.until = a.now + STAY
+        } }
+    } else {
+        // A pen that lifted, and a mouse that just clicked, are not resting on anything.
+        let still = a.mouse.dist(a.tell.lifted) < 1.5 * a.dpi
+        if !still { a.tell.lifted = P { x: -9999.0 } }
+        if a.hover && id != 0 && !still {
+            if a.tell.seen != id {
+                a.tell.seen = id
+                a.tell.since = a.now
+            }
+            // Going along a row of buttons, the next name comes at once.
+            if a.now - a.tell.since >= (if a.now - a.tell.last < 500.0 { 0.0 } else { REST }) {
+                a.show_name(id)
+                a.tell.last = a.now
+                a.tell.until = a.now
+            } else { a.frames = 3 }
+        } else {
+            a.tell.seen = 0
+            if a.now >= a.tell.until { a.tell.shown = 0 } else { a.frames = 3 }
+        }
+    }
+    if a.tell.shown == 0 { return }
+    let d = a.dpi
+    let t = a.theme()
+    let s = a.tell.name.clone()
+    let h = 26.0 * d
+    let w = a.text_w(3, s) + 20.0 * d
+    let p = a.beside_box(a.tell.at, w, h)
+    a.shadow(p.x, p.y, w, h, 8.0 * d)
+    a.box(p.x, p.y, w, h, 8.0 * d, t.panel.mix(t.ink, 0.12))
+    a.text_mid(3, p.x + w * 0.5, p.y + h * 0.5, s, t.ink)
+}
+fn App.show_name(mut a: App, id: u64) {
+    let s = explain(id, a.tell.label, a.tool).0
+    if s.is_empty() { return }
+    a.tell.shown = id
+    a.tell.name = s
+    a.tell.at = a.tell.box
+}
+/// A place next to a control, on the side where there is room and no hand: under the top bar, beside the side bars, else above.
+fn App.beside_box(a: App, z: Zone, w: f32, h: f32) -> P {
+    let d = a.dpi
+    let g = 8.0 * d
+    let x = z.x + z.w * 0.5 - w * 0.5
+    let y = z.y - h - g
+    if z.y + z.h <= 56.0 * d { y = z.y + z.h + g } else {
+        if z.x + z.w > a.w - 60.0 * d {
+            x = z.x - w - g
+            y = z.y + z.h * 0.5 - h * 0.5
+        } else { if z.x + z.w <= 60.0 * d {
+            x = z.x + z.w + g
+            y = z.y + z.h * 0.5 - h * 0.5
+        } else { if y < 58.0 * d {
+            y = z.y + z.h + g
+            // As tall as the screen: beside it, wherever there is more room.
+            if y + h > a.h - g {
+                x = if z.x > a.w - z.x - z.w { z.x - w - g } else { z.x + z.w + g }
+                y = z.y + z.h * 0.5 - h * 0.5
+            }
+        } } }
+    }
+    pt(clampf(x, g, fmax(a.w - w - g, g)), clampf(y, 58.0 * d, fmax(a.h - h - g, 58.0 * d)))
+}
+/// Cuts text into lines that fit a width.
+pub fn App.lines_of(a: App, f: u64, s: str, w: f32) -> Vec<str> {
+    let v: Vec<str> = []
+    let now = ""
+    for q in s.split(" ") {
+        let next = if now.is_empty() { q.clone() } else { "$now $q" }
+        if !now.is_empty() && a.text_w(f, next) > w {
+            v.push(now.clone())
+            now = q.clone()
+        } else { now = next }
+    }
+    if !now.is_empty() { v.push(now) }
+    v
+}
+/// Whether using a control only opens something, so that the card may offer it.
+fn opens(id: u64) -> bool {
+    match id {
+        1 | 10 | 11 | 16 | 17 | 30 | 31 | 40 | 41 | 42 | 47 | 48 | 100 | 402 | 409 | 590 | 645 | 912 | 973 | 4890 | 4891 => true
+        _ => id >= 5000 && id < 6000 || id >= T_PAGES && id < T_PAGES + 13
+    }
+}
+fn App.help_card(mut a: App) {
+    let d = a.dpi
+    let t = a.theme()
+    if a.scrolling { a.tell.ask = T_CLOSE }
+    let id = if a.tell.ask == 0 { T_HELP } else { a.tell.ask }
+    let q = explain(id, a.tell.about, a.tool)
+    let w = fmin(310.0 * d, a.w - 16.0 * d)
+    let lines = a.lines_of(0, q.1, w - 36.0 * d)
+    let more = opens(id)
+    a.tell.poke = 0
+    let h = (54.0 + (if more { 50.0 } else { 0.0 })) * d + lines.len().to_f32() * 19.0 * d
+    let z = if id == T_HELP || id == T_CANVAS { a.tell.home } else { a.tell.spot }
+    let p = a.beside_box(z, w, h)
+    // The side bar stays free, to go on asking.
+    if z.x + z.w <= a.w - 60.0 * d { p.x = fmin(p.x, fmax(a.w - 60.0 * d - w, 8.0 * d)) }
+    let there = id != T_CLOSE
+    let on_card = there && a.mouse.x >= p.x && a.mouse.y >= p.y && a.mouse.x < p.x + w && a.mouse.y < p.y + h
+    let under = a.tell.id
+    let label = a.tell.label.clone()
+    let box = a.tell.box
+    if there {
+        if id != T_HELP && id != T_CANVAS { for k in 0..4u64 {
+            let g = (1.5 + k.to_f32() * 0.5) * d
+            a.ring(z.x - g, z.y - g, z.w + g * 2.0, z.h + g * 2.0, 9.0 * d, t.on)
+        } }
+        // A shade lighter than a panel, as it often lies on one.
+        a.panel(p.x, p.y, w, h)
+        a.box(p.x, p.y, w, h, 14.0 * d, t.panel.mix(t.ink, 0.1))
+        a.ring(p.x, p.y, w, h, 14.0 * d, t.ink.fade(0.3))
+        a.text(1, p.x + 18.0 * d, p.y + 24.0 * d, if q.0.is_empty() { a.fitted(1, a.tell.about, w - 36.0 * d) } else { q.0.clone() }, t.ink)
+        for k in 0..lines.len() { a.text(0, p.x + 18.0 * d, p.y + 50.0 * d + k.to_f32() * 19.0 * d, lines[k], t.ink.fade(0.8)) }
+        if more && a.btn(T_OPEN, p.x + 18.0 * d, p.y + h - 58.0 * d, 96.0 * d, 44.0 * d, "Open it", true) {
+            // The tools with a menu open it on the second tap.
+            if id >= 10 && id < 20 { a.tool = tool_at(id - 10) }
+            a.tell.poke = id
+            a.tell.ask = T_CLOSE
+            a.frames = 3
+            return
+        }
+    }
+    // The tap that turned help on asks nothing yet.
+    if a.tell.new {
+        a.tell.new = false
+        return
+    }
+    if !a.rel || a.scrolling { return }
+    if on_card {
+        a.tell.ask = T_CLOSE
+        a.frames = 3
+        return
+    }
+    a.frames = 3
+    if under == T_HELP { return a.set_help(false) }
+    a.tell.about = label
+    a.tell.spot = box
+    a.tell.ask = under
+    if under == 0 {
+        // Bare canvas has a card too; the empty parts of a panel only put the last one away.
+        let on: u64 = 0
+        for k in 1..a.zones.len() { if a.over(a.zones[k].x, a.zones[k].y, a.zones[k].w, a.zones[k].h) { on += 1 } }
+        a.tell.ask = if on == 0 { T_CANVAS } else { T_CLOSE }
+    }
+}

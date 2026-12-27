@@ -1,0 +1,1398 @@
+/// The Fill tool: finds the space around a tap and fills it, a little of the work per frame, so nothing ever waits for it.
+///
+/// Which space is meant is found out on a grid of cells about as large as a pixel on the screen: a ball as wide as the
+/// widest gap that counts as closed is rolled from the tap, then the corners it can't get into are added. That always
+/// takes about the same time, however much was drawn. The edge itself comes from the exact outlines of the lines around
+/// it, welded into one, with a hair laid over every gap; it then goes under the lines, as deep as they are thick there.
+namespace drawslop
+
+const POUR_CELLS: f32 = 1200000.0
+const PAINT: u8 = 1
+/// Not paint, but outside what was tapped on.
+const BESIDE: u8 = 2
+const FAR: u16 = 60000
+
+@derive(Copy)
+struct Cell { x: u64 = 0, y: u64 = 0 }
+/// The outline of one shape, for as long as it stays as it is.
+struct Brim { ver: u32 = 0, looked: bool = false, faint: bool = false, tol: f32 = 0.0, rings: Vec<Vec<P>> = [] }
+/// One tap, waiting or being worked on.
+@derive(Copy)
+struct Tap { p: P = P {}, here: bool = false, col: Col = Col {}, col2: Col = Col {}, look: Look = Look {} }
+pub struct Pour {
+    on: bool = false, tap: Tap = Tap {}, more: Vec<Tap> = [], phase: u64 = 0, at: u64 = 0, since: f32 = 0.0, sign: u64 = 0, stop: Zone = Zone {}
+    brims: Vec<Brim> = []
+    // The drawing, its last change and the fineness for which all of those are ready
+    rest_for: u64 = 0, rest_made: u32 = 0, rest_tol: f32 = 0.0
+    // What closes the space in: shapes with their layers, what rubs out, and the shape the tap is on
+    walls: Vec<(u64, u64)> = [], under: Option<u64> = .None, hold: Vec<Vec<P>> = []
+    // Filling on this layer: 1 looks at this layer and those above it, 2 at everything, with what lies under the tap (on another layer) as the ground
+    turn: u64 = 0
+    // The grid: where it lies, how large a cell is, which sides are the edge of the page, and how far around the screen it reaches
+    lo: P = P {}, cell: f32 = 1.0, w: u64 = 0, h: u64 = 0, shut: [bool; 4] = [true, true, true, true], level: u64 = 0
+    wall: Vec<u8> = [], one: Vec<u8> = [], dist: Vec<u16> = [], mark: Vec<u8> = [], neck: Vec<u16> = [], q: Vec<u32> = [], next: Vec<u32> = []
+    seed: P = P {}, ball: u16 = 1, count: u64 = 0, free: u64 = 0, cuts: Vec<u32> = [], loose: f32 = 0.0
+    lo_c: Cell = Cell {}, hi_c: Cell = Cell {}, page: bool = false
+    raw: Vec<Vec<P>> = [], own: Vec<u64> = [], met: u64 = 0, first: Option<u64> = .None, to: Cell = Cell {}, flat: Vec<Vec<P>> = [], net: Weld = Weld {}, weld: Weld = Weld {}, face: Vec<Vec<P>> = [], rough: bool = false, over: bool = false, tries: u64 = 0, salt: u64 = 0, bare: u64 = 0, lack: f32 = 0.0, miss: f32 = 0.0, deep: Vec<f32> = [], ring: u64 = 0, paths: Vec<Path> = []
+}
+
+/// Paint the Fill tool stops at.
+priv fn blocks(s: Shape) -> bool { (s.stroke || s.fill) && !s.atop && !s.wipe && s.tex.is_empty() && s.burn.len() == 0 && !erases(s) && !smears(s) }
+/// Some brushes leave nothing to see with a light hand or without their picture. A stroke like that must not stop the colour,
+/// so a brush made of dabs is painted by itself once, small. True when it did so.
+priv fn App.look_at(mut a: App, id: u64) -> bool needs { Host } {
+    if a.pour.brims[id].looked { return false }
+    let s = a.pool[id].sh.clone()
+    if s.fill || !s.stroke || erases(s) || s.brush.mode != MODE_DAB {
+        a.pour.brims[id].looked = true
+        return false
+    }
+    // Pictures of tips that are still on their way would say it is empty.
+    if a.want.len() > 0 { return false }
+    a.pour.brims[id].looked = true
+    let lo = a.pool[id].lo
+    let hi = a.pool[id].hi
+    let k = clampf(200.0 / fmax(fmax(hi.x - lo.x, hi.y - lo.y), 0.01), 0.02, 8.0)
+    let p = a.shot([id], lo, hi, k, false)
+    if p.bad || p.w == 0 { return true }
+    let ink: f32 = 0.0
+    for i in 0..p.w * p.h { ink += p.px[i * 4 + 3].to_f32() / 255.0 }
+    let size: f32 = 0.0
+    for r in a.pour.brims[id].rings { size += area(r) }
+    a.pour.brims[id].faint = ink < size * k * k * 0.03
+    true
+}
+/// Fine enough for how large the drawing is on the screen now.
+priv fn App.brim_tol(a: App) -> f32 { clampf(0.25 * a.px(), 0.004, 0.12) }
+priv fn corners_of(a: Vec<Vec<P>>) -> u64 {
+    let n: u64 = 0
+    for r in a { n += r.len() }
+    n
+}
+/// Everything but the space inside `r`, as paint: a box around it with a hole.
+fn around_of(r: Vec<Vec<P>>, by: f32) -> Vec<Vec<P>> {
+    let b = bounds(r)
+    let v: Vec<Vec<P>> = [corners4(b.0.sub(pt(by, by)), b.1.add(pt(by, by)))]
+    for q in r {
+        let z = q.clone()
+        z.reverse()
+        v.push(move z)
+    }
+    v
+}
+priv fn corners4(lo: P, hi: P) -> Vec<P> { [lo, pt(hi.x, lo.y), hi, pt(lo.x, hi.y)] }
+/// The outline of shape `id` as it is painted, from memory when it is there. False when there was nothing to do.
+priv fn App.brim(mut a: App, id: u64) -> bool {
+    while a.pour.brims.len() <= id { a.pour.brims.push(Brim {}) }
+    let tol = a.brim_tol()
+    if a.pour.brims[id].ver == a.pool[id].ver && a.pour.brims[id].tol > 0.0 && a.pour.brims[id].tol <= tol * 2.0 { return false }
+    let s = a.pool[id].sh.clone()
+    let r: Vec<Vec<P>> = []
+    if s.stroke || erases(s) { for q in ink_rings_by(s, 0.0, tol, 2) { r.push(fewer(q, tol * 0.4)) } }
+    if s.fill {
+        let f = rings(s, tol)
+        let g = if corners_of(f) < 400 { combine(f, [], .Unite) } else { tidy(f) }
+        for q in g { r.push(q.clone()) }
+        if s.stroke { r = weld_rings(r, []).0 }
+    }
+    if s.area.len() > 0 && r.len() > 0 { r = weld_rings(r, around_of(s.area, 9000.0)).0 }
+    let same = a.pour.brims[id].ver == a.pool[id].ver
+    a.pour.brims[id] = Brim { ver: a.pool[id].ver, looked: same && a.pour.brims[id].looked, faint: same && a.pour.brims[id].faint, tol: tol, rings: move r }
+    true
+}
+/// A number that changes with every edit: each gives a shape a new place in the pool.
+@overflow(wrap) priv fn App.sheet_sign(a: App) -> u64 {
+    let h: u64 = 1469598103934665603
+    for l in a.doc.layers {
+        h = (h ^ (if l.visible { 1u64 } else { 0u64 }) ^ (if l.ghost { 2u64 } else { 0u64 }) ^ (if l.locked { 4u64 } else { 0u64 })) * 1099511628211
+        for i in l.items { h = (h ^ i) * 1099511628211 }
+    }
+    h
+}
+
+// ---- Taps
+/// A tap with the Fill tool. The work starts right away and goes on in the frames after it.
+pub fn App.pour_tap(mut a: App, p: P) needs { Host, std.tasks.Tasks } {
+    if a.inp.here && !a.can_draw() { return }
+    if p.x < a.doc.x || p.y < a.doc.y || p.x > a.doc.far().x || p.y > a.doc.far().y { return a.say("Tap on the page to fill") }
+    let t = Tap { p: p, here: a.inp.here, col: a.col, col2: a.col2, look: a.fill_look }
+    if a.pour.on {
+        if a.pour.more.len() < 12 { a.pour.more.push(t) }
+        return
+    }
+    a.pour_begin(t)
+    a.pour_step(12.0)
+}
+priv fn App.pour_begin(mut a: App, t: Tap) needs { Host } {
+    let info = GInfo {}
+    Host.info(mut info)
+    let brims = std.mem.replace(mut a.pour.brims, [])
+    let more = std.mem.replace(mut a.pour.more, [])
+    a.pour = Pour { on: true, tap: t, brims: move brims, more: move more, since: info.ms, sign: a.sheet_sign() }
+    a.frames = 3
+}
+/// Ends the work on this tap and goes on with the next one.
+priv fn App.pour_end(mut a: App) needs { Host } {
+    let more = std.mem.replace(mut a.pour.more, [])
+    let brims = std.mem.replace(mut a.pour.brims, [])
+    a.pour = Pour { brims: move brims }
+    if more.len() > 0 {
+        let t = more.remove(0) ?? Tap {}
+        a.pour.more = move more
+        a.pour_begin(t)
+    }
+    a.frames = 3
+}
+pub fn App.pour_stop(mut a: App) {
+    let brims = std.mem.replace(mut a.pour.brims, [])
+    a.pour = Pour { brims: move brims }
+    a.frames = 3
+}
+priv fn part_of(k: f32, n: u64) -> f32 { clampf(k / fmax(n.to_f32(), 1.0), 0.0, 1.0) }
+pub fn App.pour_part(a: App) -> f32 {
+    let k = a.pour.at.to_f32()
+    match a.pour.phase {
+        0 => 0.3 * part_of(k, a.pool.len())
+        1 | 2 => 0.3 + 0.1 * part_of(k, a.pour.walls.len())
+        3 | 4 => 0.42
+        5 | 6 | 7 | 8 => 0.5
+        9 | 10 | 11 => 0.55 + 0.1 * part_of(k, a.pour.walls.len())
+        12 => 0.65 + 0.05 * a.pour.weld.phase.to_f32()
+        13 | 14 | 16 => 0.8
+        _ => 0.85 + 0.03 * a.pour.weld.phase.to_f32()
+    }
+}
+/// Works for about `ms`; below zero: until it is done.
+pub fn App.pour_step(mut a: App, ms: f32) needs { Host, std.tasks.Tasks } {
+    if !a.pour.on { return }
+    a.frames = 3
+    let info = GInfo {}
+    Host.info(mut info)
+    let until = info.ms + ms
+    if a.tool != .Fill || a.pour.sign != a.sheet_sign() { return a.pour_stop() }
+    while a.pour.on {
+        a.pour_bit()
+        Host.info(mut info)
+        if ms >= 0.0 && info.ms > until { return }
+    }
+}
+/// While the Fill tool is chosen the outlines are made ready, so that a tap only has to use them.
+pub fn App.pour_idle(mut a: App) needs { Host, std.tasks.Tasks } {
+    if a.pour.on { return a.pour_step(9.0) }
+    if a.tool != .Fill || a.drag != .None { return }
+    // Everything was ready, and nothing was drawn, moved or zoomed since.
+    let sign = a.sheet_sign()
+    let tol = a.brim_tol()
+    if a.pour.rest_for == sign && a.pour.rest_made == a.made && a.pour.rest_tol <= tol { return }
+    let info = GInfo {}
+    Host.info(mut info)
+    let until = info.ms + 4.0
+    for l in 0..a.doc.layers.len() { for k in 0..a.doc.layers[l].items.len() {
+        let id = a.doc.layers[l].items[k]
+        if !a.doc.layers[l].visible || !blocks(a.pool[id].sh) && !erases(a.pool[id].sh) { continue }
+        if !a.brim(id) && !a.look_at(id) { continue }
+        a.frames = 3
+        Host.info(mut info)
+        if info.ms > until { return }
+    } }
+    if a.want.len() > 0 { return }
+    a.pour.rest_for = sign
+    a.pour.rest_made = a.made
+    a.pour.rest_tol = tol
+}
+
+// ---- The grid
+priv fn Pour.at_cell(j: Pour, p: P) -> (u64, u64) {
+    let x = clampf((p.x - j.lo.x) / j.cell, 0.0, j.w.to_f32() - 1.0).to_u64()
+    let y = clampf((p.y - j.lo.y) / j.cell, 0.0, j.h.to_f32() - 1.0).to_u64()
+    (x, y)
+}
+priv fn Pour.mid(j: Pour, i: u64) -> P { pt(j.lo.x + ((i % j.w).to_f32() + 0.5) * j.cell, j.lo.y + ((i / j.w).to_f32() + 0.5) * j.cell) }
+/// Marks the cells whose middle lies in the rings, and with `v` also every cell their edges touch, so that thin lines hold.
+priv fn lay_cells(mut g: Vec<u8>, w: u64, h: u64, lo: P, cell: f32, rs: Vec<Vec<P>>, v: u8, edges: bool) {
+    let x: Vec<u64> = []
+    let fw = w.to_f32()
+    let fh = h.to_f32()
+    for r in rs {
+        let n = r.len()
+        for i in 0..n {
+            let a = pt((r[i].x - lo.x) / cell, (r[i].y - lo.y) / cell)
+            let e = r[if i + 1 < n { i + 1 } else { 0 }]
+            let b = pt((e.x - lo.x) / cell, (e.y - lo.y) / cell)
+            if fmax(a.y, b.y) < 0.0 || fmin(a.y, b.y) > fh { continue }
+            if a.y != b.y {
+                let from = clampf(std.f32.ceil(fmin(a.y, b.y) - 0.5), 0.0, fh).to_u64()
+                let to = clampf(std.f32.ceil(fmax(a.y, b.y) - 0.5), 0.0, fh).to_u64()
+                let k = (b.x - a.x) / (b.y - a.y)
+                for y in from..to { x.push(y * 4294967296 + clampf(std.f32.ceil(a.x + k * (y.to_f32() + 0.5 - a.y) - 0.5), 0.0, fw).to_u64()) }
+            }
+            if !edges || fmax(a.x, b.x) < 0.0 || fmin(a.x, b.x) > fw { continue }
+            // The part of the edge on the grid only.
+            let t0: f32 = 0.0
+            let t1: f32 = 1.0
+            let d = b.sub(a)
+            for s in [(a.x, d.x, fw), (a.y, d.y, fh)] { if std.f32.abs(s.1) > 0.000001 {
+                let u = (0.0 - s.0) / s.1
+                let z = (s.2 - s.0) / s.1
+                t0 = fmax(t0, fmin(u, z))
+                t1 = fmin(t1, fmax(u, z))
+            } }
+            if t1 < t0 { continue }
+            let m = std.f32.ceil(d.len() * (t1 - t0) * 2.0).to_u64() + 1
+            let was: (u64, u64) = (999999, 999999)
+            for k in 0..=m {
+                let p = a.add(d.mul(t0 + (t1 - t0) * k.to_f32() / m.to_f32()))
+                if p.x < 0.0 || p.y < 0.0 || p.x >= fw || p.y >= fh { continue }
+                let c = (p.x.to_u64(), p.y.to_u64())
+                g[c.1 * w + c.0] = v
+                // Never only corner to corner: the ball would slip through.
+                if was.0 != 999999 && was.0 != c.0 && was.1 != c.1 { g[was.1 * w + c.0] = v }
+                was = c
+            }
+        }
+    }
+    if x.len() == 0 { return }
+    x.sort_by { p, q => if p < q { Ordering.Less } else { if p > q { Ordering.Greater } else { Ordering.Equal } } }
+    let k: u64 = 0
+    while k + 1 < x.len() {
+        let y = x[k] / 4294967296
+        for c in x[k] % 4294967296..x[k + 1] % 4294967296 { g[y * w + c] = v }
+        k += 2
+    }
+}
+/// Lays the grid over what is on the screen, or more of the page around it.
+priv fn App.pour_grid(mut a: App, mut j: Pour) {
+    let from = a.doc.corner()
+    let page = a.doc.far()
+    let lo = pt(1.0e9, 1.0e9)
+    let hi = pt(-1.0e9, -1.0e9)
+    for s in [pt(0.0, 0.0), pt(a.w, 0.0), pt(a.w, a.h), pt(0.0, a.h)] {
+        let p = a.world(s)
+        lo = pt(fmin(lo.x, p.x), fmin(lo.y, p.y))
+        hi = pt(fmax(hi.x, p.x), fmax(hi.y, p.y))
+    }
+    if j.level == 1 {
+        let d = hi.sub(lo)
+        lo = lo.sub(d)
+        hi = hi.add(d)
+    }
+    if j.level >= 2 {
+        lo = from
+        hi = page
+    }
+    // A tap from elsewhere, or a page that is almost off the screen.
+    lo = pt(clampf(fmin(lo.x, j.tap.p.x - 1.0), from.x, page.x), clampf(fmin(lo.y, j.tap.p.y - 1.0), from.y, page.y))
+    hi = pt(clampf(fmax(hi.x, j.tap.p.x + 1.0), from.x, page.x), clampf(fmax(hi.y, j.tap.p.y + 1.0), from.y, page.y))
+    let d = hi.sub(lo)
+    j.cell = fmax(1.5 * a.px(), std.f32.sqrt(d.x * d.y / POUR_CELLS))
+    j.lo = lo
+    j.w = std.f32.ceil(d.x / j.cell).to_u64() + 1
+    j.h = std.f32.ceil(d.y / j.cell).to_u64() + 1
+    j.shut = [lo.x <= from.x, lo.y <= from.y, hi.x >= page.x, hi.y >= page.y]
+    j.wall = Vec.filled(j.w * j.h, 0)
+}
+/// Distances to the nearest paint in thirds of a cell, row by row: down, then up.
+priv fn Pour.far_row(mut j: Pour, y: u64, up: bool) {
+    let w = j.w
+    let beside = if up { j.shut[3] && y + 1 == j.h } else { j.shut[1] && y == 0 }
+    let has = if up { y + 1 < j.h } else { y > 0 }
+    for i in 0..w {
+        let x = if up { w - 1 - i } else { i }
+        let c = y * w + x
+        if j.wall[c] != 0 {
+            j.dist[c] = 0
+            continue
+        }
+        let d = j.dist[c]
+        if beside && d > 3 { d = 3 }
+        if x == 0 && j.shut[0] && d > 3 || x + 1 == w && j.shut[2] && d > 3 { d = 3 }
+        if has {
+            let o = if up { c + w } else { c - w }
+            if j.dist[o] + 3 < d { d = j.dist[o] + 3 }
+            if x > 0 { if j.dist[o - 1] + 4 < d { d = j.dist[o - 1] + 4 } }
+            if x + 1 < w { if j.dist[o + 1] + 4 < d { d = j.dist[o + 1] + 4 } }
+        }
+        if up { if x + 1 < w { if j.dist[c + 1] + 3 < d { d = j.dist[c + 1] + 3 } } } else { if x > 0 { if j.dist[c - 1] + 3 < d { d = j.dist[c - 1] + 3 } } }
+        j.dist[c] = d
+    }
+}
+/// The free cell a tap means, and from there uphill to the middle of the space around it. `gap` is half the widest gap, in cells.
+priv fn Pour.settle(mut j: Pour, gap: f32) -> bool {
+    let c = j.at_cell(j.tap.p)
+    let at = c.1 * j.w + c.0
+    if j.dist[at] == 0 {
+        // On the edge of a line: the nearest free cell close by.
+        let best: f32 = 1.0e9
+        for y in (if c.1 > 4 { c.1 - 4 } else { 0 })..(if c.1 + 5 < j.h { c.1 + 5 } else { j.h }) { for x in (if c.0 > 4 { c.0 - 4 } else { 0 })..(if c.0 + 5 < j.w { c.0 + 5 } else { j.w }) {
+            let k = y * j.w + x
+            if j.dist[k] > 0 && j.mid(k).dist(j.tap.p) < best {
+                best = j.mid(k).dist(j.tap.p)
+                at = k
+            }
+        } }
+        if j.dist[at] == 0 { return false }
+    }
+    while true {
+        let x = at % j.w
+        let y = at / j.w
+        let best = at
+        for n in 0..8u64 {
+            let u = [0u64, 1, 2, 0, 2, 0, 1, 2][n]
+            let v = [0u64, 0, 0, 1, 1, 2, 2, 2][n]
+            if x + u < 1 || y + v < 1 || x + u > j.w || y + v > j.h { continue }
+            let k = (y + v - 1) * j.w + x + u - 1
+            if j.dist[k] > j.dist[best] { best = k }
+        }
+        if best == at { break }
+        at = best
+    }
+    j.seed = j.mid(at)
+    let top = j.dist[at].to_f32()
+    // An opening is only a gap when it is clearly narrower than the space itself: in a small space the ball is smaller.
+    j.ball = fmax(fmin(clampf(gap * 3.0, 1.0, 50000.0), top * 0.6), 1.0).to_u16()
+    j.mark = Vec.filled(j.w * j.h, 0)
+    j.mark[at] = 1
+    j.q = [at.to_u32()]
+    true
+}
+/// One round of the ball: every free neighbour it fits in.
+priv fn Pour.roll(mut j: Pour, own: u8, most: u64) -> bool {
+    let n: u64 = 0
+    while n < most {
+        let c = (try j.q.pop()).ok() ?? return true
+        let i = c.to_u64()
+        n += 1
+        let x = i % j.w
+        for k in 0..4u64 {
+            if k == 0 && x == 0 || k == 1 && x + 1 == j.w || k == 2 && i < j.w || k == 3 && i + j.w >= j.mark.len() { continue }
+            let o = match k {
+                0 => i - 1
+                1 => i + 1
+                2 => i - j.w
+                _ => i + j.w
+            }
+            if j.mark[o] != 0 || j.dist[o] < j.ball { continue }
+            j.mark[o] = own
+            j.q.push(o.to_u32())
+        }
+    }
+    false
+}
+/// From all balls outwards at once into the corners. Not through a neck into a wider place: that is another space.
+priv fn Pour.spread(mut j: Pour, most: u64) -> bool {
+    let n: u64 = 0
+    while n < most {
+        if j.at >= j.q.len() {
+            if j.next.len() == 0 { return true }
+            j.q = std.mem.replace(mut j.next, [])
+            j.at = 0
+        }
+        let i = j.q[j.at].to_u64()
+        j.at += 1
+        n += 1
+        let x = i % j.w
+        let m = j.neck[i]
+        for k in 0..4u64 {
+            if k == 0 && x == 0 || k == 1 && x + 1 == j.w || k == 2 && i < j.w || k == 3 && i + j.w >= j.mark.len() { continue }
+            let o = match k {
+                0 => i - 1
+                1 => i + 1
+                2 => i - j.w
+                _ => i + j.w
+            }
+            let d = j.dist[o]
+            if j.mark[o] != 0 || d == 0 || d > m * 2 + 9 { continue }
+            j.mark[o] = j.mark[i]
+            j.neck[o] = if d < m { d } else { m }
+            j.next.push(o.to_u32())
+        }
+    }
+    false
+}
+/// Counts what was found, its reach, and the cells where it goes on into another space. False when it runs off the grid.
+priv fn Pour.measure(mut j: Pour) -> bool {
+    let lo = Cell { x: j.w, y: j.h }
+    let hi = Cell {}
+    let open = false
+    for y in 0..j.h { for x in 0..j.w {
+        let c = y * j.w + x
+        if j.wall[c] == 0 { j.free += 1 }
+        if j.mark[c] != 1 { continue }
+        j.count += 1
+        lo = Cell { x: if x < lo.x { x } else { lo.x }, y: if y < lo.y { y } else { lo.y } }
+        hi = Cell { x: if x > hi.x { x } else { hi.x }, y: if y > hi.y { y } else { hi.y } }
+        for k in 0..4u64 {
+            let out = k == 0 && x == 0 || k == 1 && y == 0 || k == 2 && x + 1 == j.w || k == 3 && y + 1 == j.h
+            if out {
+                if j.shut[k] { j.page = true } else { open = true }
+                continue
+            }
+            let o = match k {
+                0 => c - 1
+                1 => c - j.w
+                2 => c + 1
+                _ => c + j.w
+            }
+            if j.wall[o] == 0 && j.mark[o] != 1 {
+                j.cuts.push(c.to_u32())
+                break
+            }
+        }
+    } }
+    j.lo_c = lo
+    j.hi_c = hi
+    !open
+}
+/// How much of the found space's border is only the edge of what was tapped on.
+priv fn Pour.beside(j: Pour) -> f32 {
+    let all: f32 = 1.0
+    let side: f32 = 0.0
+    for y in j.lo_c.y..=j.hi_c.y { for x in j.lo_c.x..=j.hi_c.x {
+        let c = y * j.w + x
+        if j.mark[c] != 1 { continue }
+        for k in 0..4u64 {
+            if k == 0 && x == 0 || k == 1 && y == 0 || k == 2 && x + 1 == j.w || k == 3 && y + 1 == j.h { continue }
+            let o = match k {
+                0 => c - 1
+                1 => c - j.w
+                2 => c + 1
+                _ => c + j.w
+            }
+            if j.wall[o] != 0 { all += 1.0 }
+            if j.wall[o] == BESIDE { side += 1.0 }
+        }
+    } }
+    side / all
+}
+
+// ---- The exact edge
+/// The point of any edge nearest to `p` within `r`; with `by` only near that point.
+priv fn Weld.nearest(w: Weld, p: P, r: f32, by: Option<(P, f32)>) -> Option<P> {
+    if w.w == 0 { return .None }
+    let best = r
+    let out: Option<P> = .None
+    let c = p
+    let s = r
+    if by is .Some(b) { if b.1 < r {
+        c = b.0
+        s = b.1
+    } }
+    for y in cell_of(((c.y - s).to_f64() - w.y) / w.cell, w.h)..=cell_of(((c.y + s).to_f64() - w.y) / w.cell, w.h) {
+        for x in cell_of(((c.x - s).to_f64() - w.x) / w.cell, w.w)..=cell_of(((c.x + s).to_f64() - w.x) / w.cell, w.w) {
+            let q = y * w.w + x
+            for z in w.from[q].to_u64()..w.from[q + 1].to_u64() {
+                let e = w.e[w.list[z].to_u64()]
+                let d = e.b.sub(e.a)
+                let n = e.a.add(d.mul(clampf(p.sub(e.a).dot(d) / fmax(d.dot(d), 0.0000001), 0.0, 1.0)))
+                if n.dist(p) >= best { continue }
+                if by is .Some(b) { if n.dist(b.0) > b.1 { continue } }
+                best = n.dist(p)
+                out = .Some(n)
+            }
+        }
+    }
+    out
+}
+/// Two points on edges, moved along them to where the edges are closest together.
+priv fn Weld.closest(w: Weld, a: P, b: P) -> (P, P) {
+    let p = a
+    let q = b
+    let far = a.dist(b)
+    for _ in 0..5u64 {
+        let d = p.dist(q)
+        if d < 0.001 { break }
+        p = w.nearest(q, d + 0.001, .Some((p, d * 0.45))) ?? p
+        q = w.nearest(p, p.dist(q) + 0.001, .Some((q, d * 0.45))) ?? q
+    }
+    // Both slid along one line to the same place: then the ends were better.
+    if p.dist(q) < far * 0.05 { (a, b) } else { (p, q) }
+}
+/// How far paint reaches from `p` along `d`, at most `r`.
+priv fn Weld.depth(w: Weld, p: P, d: P, r: f32) -> f32 {
+    let best = r
+    let hit = false
+    let out = false
+    let q = p.add(d.mul(r))
+    let j0 = cell_of((fmin(p.y, q.y).to_f64() - w.y) / w.cell, w.h)
+    let j1 = cell_of((fmax(p.y, q.y).to_f64() - w.y) / w.cell, w.h)
+    for y in j0..=j1 {
+        // The stretch of the ray within this row of cells, a hair wider.
+        let u: f32 = 0.0
+        let v = r
+        if j1 > j0 && std.f32.abs(d.y) > 0.00001 {
+            let top = (w.y + y.to_f64() * w.cell).to_f32() - 0.01
+            let end = top + w.cell.to_f32() + 0.02
+            let s = (top - p.y) / d.y
+            let t = (end - p.y) / d.y
+            u = fmax(fmin(s, t), 0.0)
+            v = fmin(fmax(s, t), r)
+        }
+        let a = p.x + d.x * u
+        let b = p.x + d.x * v
+        for x in cell_of((fmin(a, b).to_f64() - 0.01 - w.x) / w.cell, w.w)..=cell_of((fmax(a, b).to_f64() + 0.01 - w.x) / w.cell, w.w) {
+            let c = y * w.w + x
+            for z in w.from[c].to_u64()..w.from[c + 1].to_u64() {
+                let e = w.e[w.list[z].to_u64()]
+                let g = e.b.sub(e.a)
+                let k = d.cross(g)
+                if std.f32.abs(k) < 0.0000001 { continue }
+                let o = e.a.sub(p)
+                let t = o.cross(g) / k
+                let s = o.cross(d) / k
+                if t > 0.0 && t < best && s >= 0.0 && s <= 1.0 {
+                    best = t
+                    out = k > 0.0
+                    hit = true
+                }
+            }
+        }
+    }
+    // Paint lies to the left of every edge: the first one crossed has to be a way out of it.
+    if hit { return if out { best } else { 0.0 } }
+    if w.around(p.x.to_f64(), p.y.to_f64(), w.e.len(), false).0 != 0 { best } else { 0.0 }
+}
+/// Lays a hair over every gap, at its narrowest.
+priv fn Pour.bridge(mut j: Pour, gap: f32) {
+    let seen: Vec<u32> = std.mem.replace(mut j.cuts, [])
+    let left: Map<u32, bool> = Map.new()
+    for c in seen { left.insert(c, true) }
+    let hairs: Vec<Vec<P>> = []
+    for c in seen {
+        if !(left.lookup(c) ?? false) { continue }
+        left.insert(c, false)
+        // One gap: all its cells hang together. Its ends are where they meet paint.
+        let run: Vec<u32> = [c]
+        let ends: Vec<P> = []
+        let k: u64 = 0
+        while k < run.len() {
+            let i = run[k].to_u64()
+            k += 1
+            let x = i % j.w
+            let y = i / j.w
+            let near = false
+            for v in 0..5u64 { for u in 0..5u64 {
+                if x + u < 2 || y + v < 2 || x + u - 2 >= j.w || y + v - 2 >= j.h { continue }
+                let o = (y + v - 2) * j.w + x + u - 2
+                if u > 0 && v > 0 && u < 4 && v < 4 && j.wall[o] != 0 { near = true }
+                if u > 0 && v > 0 && u < 4 && v < 4 && (left.lookup(o.to_u32()) ?? false) {
+                    left.insert(o.to_u32(), false)
+                    run.push(o.to_u32())
+                }
+            } }
+            if x == 0 && j.shut[0] || y == 0 && j.shut[1] || x + 1 == j.w && j.shut[2] || y + 1 == j.h && j.shut[3] { near = true }
+            if near { ends.push(j.mid(i)) }
+        }
+        j.loose += run.len().to_f32() * (gap * 2.0 / j.cell + 4.0) + 12.0
+        if ends.len() < 2 { continue }
+        let a = ends[0]
+        for _ in 0..2u64 { for e in ends { if e.dist(ends[0]) > a.dist(ends[0]) { a = e } } }
+        let b = a
+        for e in ends { if e.dist(a) > b.dist(a) { b = e } }
+        let .Some(p) = j.net.nearest(a, j.cell * 5.0, .None) else { continue }
+        let .Some(q) = j.net.nearest(b, j.cell * 5.0, .None) else { continue }
+        let z = j.net.closest(p, q)
+        p = z.0
+        q = z.1
+        if p.dist(q) < j.cell * 0.2 {
+            // Hardly wider than a cell: what lies on the other side of it.
+            q = j.net.nearest(a, j.cell * 5.0, .Some((a.mul(2.0).sub(p), fmax(a.dist(p), j.cell * 0.5) * 1.5))) ?? q
+            p = j.net.nearest(q, p.dist(q) + 0.001, .Some((p, p.dist(q) * 0.6))) ?? p
+        }
+        j.hair(p, q)
+    }
+}
+/// A line as thin as a hair from paint to paint.
+priv fn Pour.hair(mut j: Pour, p: P, q: P) {
+    let d = q.sub(p).unit()
+    if d.len() < 0.5 { return }
+    let more = d.mul(fmax(0.02, j.cell * 0.1))
+    let n = d.perp().mul(fmax(j.cell * 0.01, 0.006))
+    let r: Vec<P> = [p.sub(more).sub(n), q.add(more).sub(n), q.add(more).add(n), p.sub(more).add(n)]
+    if area(r) < 0.0 { r.reverse() }
+    j.raw.push(move r)
+}
+/// Whether the free cell nearest to `p` belongs to the found space: 1 yes, 2 no, 0 there is none.
+priv fn Pour.side_of(j: Pour, p: P) -> u8 {
+    let x = (p.x - j.lo.x) / j.cell
+    let y = (p.y - j.lo.y) / j.cell
+    let best: f32 = 2.6
+    let out: u8 = 0
+    for v in 0..7u64 { for u in 0..7u64 {
+        let cx = std.f32.floor(x) + u.to_f32() - 3.0
+        let cy = std.f32.floor(y) + v.to_f32() - 3.0
+        if cx < 0.0 || cy < 0.0 || cx >= j.w.to_f32() || cy >= j.h.to_f32() { continue }
+        let c = cy.to_u64() * j.w + cx.to_u64()
+        let d = pt(cx + 0.5 - x, cy + 0.5 - y).len()
+        if j.wall[c] != 0 || d >= best { continue }
+        best = d
+        out = if j.mark[c] == 1 { 1 } else { 2 }
+    } }
+    out
+}
+/// Follows the exact edge to where it leaves the space the cells found, and lays hairs there. False when there is no such place.
+priv fn Pour.mend(mut j: Pour, rs: Vec<Vec<P>>) -> bool {
+    let ends: Vec<P> = []
+    for r in rs {
+        // Stretches of the edge along the space and beside it; short ones are only where cells meet a slanted line.
+        let n = r.len()
+        let side: Vec<u8> = []
+        let from: Vec<P> = []
+        let to: Vec<P> = []
+        let long: Vec<f32> = []
+        for k in 0..n {
+            let a = r[k]
+            let b = r[(k + 1) % n]
+            let step = a.dist(b)
+            let m = std.f32.ceil(step / j.cell * 3.0).to_u64() + 1
+            for i in 0..m {
+                let p = a.mix(b, i.to_f32() / m.to_f32())
+                let s = j.side_of(p)
+                if s == 0 { continue }
+                let e = side.len()
+                if e > 0 && side[e - 1] == s {
+                    to[e - 1] = p
+                    long[e - 1] += step / m.to_f32()
+                    continue
+                }
+                if e > 1 && long[e - 1] < j.cell * 2.5 && e > 2 {
+                    // The one before was too short: this goes on with the one before that.
+                    let _ = side.pop() ?? 0
+                    let _ = from.pop() ?? p
+                    let _ = to.pop() ?? p
+                    let _ = long.pop() ?? 0.0
+                    to[e - 2] = p
+                    continue
+                }
+                side.push(s)
+                from.push(p)
+                to.push(p)
+                long.push(0.0)
+            }
+        }
+        let e = side.len()
+        for k in 0..e { if side[k] == 1 {
+            if side[(k + 1) % e] != 1 { ends.push(to[k]) }
+            if side[(k + e - 1) % e] != 1 { ends.push(from[k]) }
+        } }
+    }
+    let used: Vec<bool> = Vec.filled(ends.len(), false)
+    let any = false
+    for i in 0..ends.len() {
+        if used[i] { continue }
+        let best = j.cell * 8.0
+        let at = i
+        for k in 0..ends.len() { if k != i && !used[k] && ends[k].dist(ends[i]) < best && ends[k].dist(ends[i]) > 0.0001 {
+            best = ends[k].dist(ends[i])
+            at = k
+        } }
+        if at == i { continue }
+        used[i] = true
+        used[at] = true
+        let z = j.net.closest(ends[i], ends[at])
+        j.hair(z.0, z.1)
+        any = true
+    }
+    any
+}
+priv fn within_side(side: u64, p: P, lo: P, hi: P) -> f32 {
+    match side {
+        0 => p.x - lo.x
+        1 => p.y - lo.y
+        2 => hi.x - p.x
+        _ => hi.y - p.y
+    }
+}
+/// Only the part of a ring in a box; far away it runs along the box.
+priv fn trimmed_to(r: Vec<P>, lo: P, hi: P) -> Vec<P> {
+    let v = r.clone()
+    let all = true
+    for p in r { if p.x < lo.x || p.y < lo.y || p.x > hi.x || p.y > hi.y { all = false } }
+    if all { return v }
+    for side in 0..4u64 {
+        let o: Vec<P> = []
+        let n = v.len()
+        for i in 0..n {
+            let a = v[i]
+            let b = v[if i + 1 < n { i + 1 } else { 0 }]
+            let s = within_side(side, a, lo, hi)
+            let t = within_side(side, b, lo, hi)
+            if s >= 0.0 { o.push(a) }
+            if (s >= 0.0) != (t >= 0.0) {
+                // Each at its own distance outside, as pieces lying exactly on one another can't be told apart.
+                let z = 0.02 + 0.5 * rand01(i * 4 + side + n * 4099)
+                let p = a.mix(b, s / (s - t))
+                o.push(match side {
+                    0 => pt(p.x - z, p.y)
+                    1 => pt(p.x, p.y - z)
+                    2 => pt(p.x + z, p.y)
+                    _ => pt(p.x, p.y + z)
+                })
+            }
+        }
+        v = move o
+    }
+    v
+}
+/// The smallest hole around `p` in the welded lines, with the islands in it, turned so that the space is on the left.
+priv fn hole_at(rs: Vec<Vec<P>>, p: P) -> Vec<Vec<P>> {
+    let at = rs.len()
+    let best: f32 = 1.0e30
+    let size: Vec<f32> = []
+    for r in rs { size.push(area(r)) }
+    for k in 0..rs.len() { if std.f32.abs(size[k]) < best && inside(rs[k], p) {
+        best = std.f32.abs(size[k])
+        at = k
+    } }
+    if at == rs.len() || size[at] > 0.0 { return [] }
+    let in_it: Vec<u64> = []
+    for k in 0..rs.len() { if k != at && std.f32.abs(size[k]) < best && inside(rs[at], rs[k][0]) { in_it.push(k) } }
+    let out: Vec<Vec<P>> = [rs[at].clone()]
+    for k in in_it {
+        if size[k] < 0.0 { continue }
+        let deep = false
+        for o in in_it { if size[o] < 0.0 && 0.0 - size[o] > size[k] && inside(rs[o], rs[k][0]) { deep = true } }
+        if !deep { out.push(rs[k].clone()) }
+    }
+    for r in mut out { r.reverse() }
+    out
+}
+/// Whether the exact space is the one the cells found.
+priv fn Pour.agrees(mut j: Pour) -> bool {
+    if j.face.len() == 0 { return false }
+    let g: Vec<u8> = Vec.filled(j.w * j.h, 0)
+    lay_cells(mut g, j.w, j.h, j.lo, j.cell, j.face, 1, false)
+    let miss: f32 = 0.0
+    let lack: f32 = 0.0
+    for c in 0..g.len() { if j.wall[c] == 0 && (g[c] == 1) != (j.mark[c] == 1) {
+        miss += 1.0
+        if g[c] == 0 { lack += 1.0 }
+    } }
+    j.miss = miss
+    j.lack = lack
+    miss <= 6.0 + j.count.to_f32() * 0.001 + j.loose * 0.6
+}
+priv fn lit(g: Vec<u8>, w: u64, x: i64, y: i64) -> bool { x >= 0 && y >= 0 && x < w.to_i64() && (y * w.to_i64() + x).to_u64() < g.len() && g[(y * w.to_i64() + x).to_u64()] == 1 }
+/// The edge of the cells themselves, smoothed: for when the lines leave no clean outline. A cell further under the paint.
+priv fn Pour.trace(mut j: Pour) {
+    let on: Vec<u8> = Vec.filled(j.mark.len(), 0)
+    for y in j.lo_c.y..=j.hi_c.y { for x in j.lo_c.x..=j.hi_c.x {
+        let c = y * j.w + x
+        if j.mark[c] != 1 { continue }
+        on[c] = 1
+        for v in 0..3u64 { for u in 0..3u64 {
+            if x + u < 1 || y + v < 1 || x + u > j.w || y + v > j.h { continue }
+            let o = (y + v - 1) * j.w + x + u - 1
+            if j.wall[o] == PAINT { on[o] = 1 }
+        } }
+    } }
+    // Follow every border with the space on the left.
+    let done: Vec<bool> = Vec.filled(on.len(), false)
+    let out: Vec<Vec<P>> = []
+    for c in 0..on.len() {
+        let sx = (c % j.w).to_i64()
+        let sy = (c / j.w).to_i64()
+        if on[c] == 0 || lit(on, j.w, sx, sy - 1) || done[c] { continue }
+        // Along the top edge of this cell; corners are whole numbers. d: 0 right, 1 down, 2 left, 3 up, with the space below, left, ...
+        let x = sx
+        let y = sy
+        let d: u64 = 0
+        let r: Vec<P> = []
+        while true {
+            if d == 0 { done[(y * j.w.to_i64() + x).to_u64()] = true }
+            let nx = match d {
+                0 => x + 1
+                2 => x - 1
+                _ => x
+            }
+            let ny = match d {
+                1 => y + 1
+                3 => y - 1
+                _ => y
+            }
+            r.push(pt(j.lo.x + (x + nx).to_f32() * 0.5 * j.cell, j.lo.y + (y + ny).to_f32() * 0.5 * j.cell))
+            x = nx
+            y = ny
+            // Ahead on the right-hand side of the walk lies the space.
+            let ahead = match d {
+                0 => (lit(on, j.w, x, y - 1), lit(on, j.w, x, y))
+                1 => (lit(on, j.w, x, y), lit(on, j.w, x - 1, y))
+                2 => (lit(on, j.w, x - 1, y), lit(on, j.w, x - 1, y - 1))
+                _ => (lit(on, j.w, x - 1, y - 1), lit(on, j.w, x, y - 1))
+            }
+            d = if ahead.0 && ahead.1 { (d + 3) % 4 } else { if ahead.1 { d } else { (d + 1) % 4 } }
+            if x == sx && y == sy && d == 0 { break }
+        }
+        if r.len() < 12 { continue }
+        for _ in 0..3u64 {
+            let was = r.clone()
+            let n = was.len()
+            for k in 0..n { r[k] = was[(k + n - 1) % n].add(was[(k + 1) % n]).mul(0.25).add(was[k].mul(0.5)) }
+        }
+        out.push(move r)
+    }
+    j.face = move out
+}
+
+// ---- Under the lines
+/// How deep the colour goes under the line at every point: a share of how thick the paint is there.
+priv fn Pour.sound(mut j: Pour, k: u64, tuck: f32, cap: f32, least: f32) {
+    let r = j.face[k].clone()
+    let n = r.len()
+    let v: Vec<f32> = []
+    for i in 0..n {
+        let u = r[i].sub(r[(i + n - 1) % n]).unit().perp().mul(-1.0)
+        let z = r[(i + 1) % n].sub(r[i]).unit().perp().mul(-1.0)
+        let d = cap
+        for q in [u, z, u.add(z).unit()] { if q.len() > 0.5 { d = fmin(d, j.net.depth(r[i].add(q.mul(0.004)), q, cap / fmax(tuck, 0.01)) * tuck) } }
+        v.push(fmax(d, least))
+    }
+    // Never a jump: next to a thin line it stays shallow.
+    for _ in 0..2u64 {
+        for i in 0..n { v[i] = fmin(v[i], v[(i + n - 1) % n] + r[i].dist(r[(i + n - 1) % n]) * 0.7) }
+        for i in 0..n {
+            let q = n - 1 - i
+            v[q] = fmin(v[q], v[(q + 1) % n] + r[q].dist(r[(q + 1) % n]) * 0.7)
+        }
+    }
+    let all: Vec<Vec<P>> = [r.clone()]
+    let e: f32 = 0.02
+    for i in 0..n {
+        let a = r[i]
+        let b = r[(i + 1) % n]
+        let d = b.sub(a).unit()
+        if d.len() < 0.5 { continue }
+        let o = d.perp().mul(-1.0)
+        let h = d.mul(e)
+        all.push([a.sub(h).sub(o.mul(e)), a.sub(h).add(o.mul(v[i])), b.add(h).add(o.mul(v[(i + 1) % n])), b.add(h).sub(o.mul(e))])
+        let g = r[(i + 2) % n].sub(b).unit()
+        if g.len() < 0.5 { continue }
+        let turn = std.f32.atan2(d.cross(g), d.dot(g))
+        if turn < 0.02 { continue }
+        // Outside a bend the two bands stand apart: a bit of a circle between them.
+        let m = std.f32.ceil(turn / 0.5).to_u64()
+        let w: Vec<P> = [b.sub(o.add(g.perp().mul(-1.0)).unit().mul(e))]
+        for s in 0..=m {
+            let t = turn * s.to_f32() / m.to_f32()
+            w.push(b.add(o.mul(std.f32.cos(t)).add(d.mul(std.f32.sin(t))).mul(v[(i + 1) % n])))
+        }
+        all.push(move w)
+    }
+    for q in 1..all.len() { if area(all[q]) < 0.0 { all[q].reverse() } }
+    all.retain { q => area(q) > 0.0000001 || area(q) < -0.0000001 }
+    j.weld.add(all, false)
+}
+
+// ---- Step by step
+priv fn App.pour_bit(mut a: App) needs { Host, std.tasks.Tasks } {
+    let j = std.mem.replace(mut a.pour, Pour {})
+    let brims = std.mem.replace(mut j.brims, [])
+    a.pour.brims = move brims
+    let go = a.pour_do(mut j)
+    let kept = std.mem.replace(mut a.pour.brims, [])
+    j.brims = move kept
+    a.pour = move j
+    if !go { a.pour_end() }
+}
+/// One small piece of work. False when this tap is done with.
+priv fn App.pour_do(mut a: App, mut j: Pour) -> bool needs { Host, std.tasks.Tasks } {
+    let px = a.px() * a.dpi
+    let gap = a.inp.gap * 0.5 * px
+    match j.phase {
+        // Outlines of everything that is drawn. Those there already cost nothing.
+        0 => {
+            let n: u64 = 0
+            for l in a.doc.layers { for id in l.items {
+                n += 1
+                if n <= j.at { continue }
+                j.at = n
+                if l.visible && !l.ghost && (blocks(a.pool[id].sh) || erases(a.pool[id].sh) || a.pool[id].sh.atop) { if a.brim(id) || a.look_at(id) { return true } }
+            } }
+            j.at = 0
+            j.phase = 1
+        }
+        // What the tap is on, and what lies above that.
+        1 => {
+            let hit: Option<u64> = .None
+            for k in 0..a.doc.layers.len() {
+                if !a.doc.layers[k].visible || a.doc.layers[k].ghost { continue }
+                if j.tap.here && k != a.cur { continue }
+                let mine: Option<u64> = .None
+                for id in a.doc.layers[k].items {
+                    let p = j.tap.p
+                    if p.x < a.pool[id].lo.x || p.y < a.pool[id].lo.y || p.x > a.pool[id].hi.x || p.y > a.pool[id].hi.y { continue }
+                    let s: view Shape = a.pool[id].sh
+                    if erases(s) {
+                        if s.brush.opacity > 0.5 && inside_all(a.pour.brims[id].rings, p) { mine = .None }
+                        continue
+                    }
+                    if !(blocks(s) || s.atop && mine.is_some()) || a.pour.brims[id].faint || a.doc.layers[k].locked { continue }
+                    if inside_all(a.pour.brims[id].rings, p) { mine = .Some(id) }
+                }
+                if mine is .Some(id) { hit = .Some(id) }
+            }
+            if hit.is_none() && j.tap.here {
+                if j.turn == 0 { j.turn = 1 }
+                if j.turn == 1 {
+                    // Colour on the layers below is no reason not to fill here, nor is what covers the spot from above.
+                    for k in a.cur..a.doc.layers.len() { if a.doc.layers[k].visible && !a.doc.layers[k].ghost { for id in a.doc.layers[k].items {
+                        let rub = erases(a.pool[id].sh)
+                        if rub && a.pool[id].sh.brush.opacity > 0.5 || blocks(a.pool[id].sh) && !a.pour.brims[id].faint && !inside_all(a.pour.brims[id].rings, j.tap.p) { j.walls.push((id, k)) }
+                    } } }
+                    a.pour_grid(mut j)
+                    j.phase = 2
+                    return true
+                }
+                for k in 0..a.doc.layers.len() { if a.doc.layers[k].visible && !a.doc.layers[k].ghost { for id in a.doc.layers[k].items {
+                    if blocks(a.pool[id].sh) && !a.pour.brims[id].faint && inside_all(a.pour.brims[id].rings, j.tap.p) { hit = .Some(id) }
+                } } }
+            }
+            j.under = hit
+            if hit is .Some(u) { j.hold = a.pour.brims[u].rings.clone() }
+            let past = hit.is_none()
+            for k in 0..a.doc.layers.len() { for id in a.doc.layers[k].items {
+                if hit == .Some(id) {
+                    past = true
+                    continue
+                }
+                if past && a.doc.layers[k].visible && !a.doc.layers[k].ghost && (blocks(a.pool[id].sh) && !a.pour.brims[id].faint || erases(a.pool[id].sh) && a.pool[id].sh.brush.opacity > 0.5) { j.walls.push((id, k)) }
+            } }
+            a.pour_grid(mut j)
+            j.phase = 2
+        }
+        // Everything onto the grid; what rubs out only does so in its own layer.
+        2 => {
+            if j.at < j.walls.len() {
+                let q = j.walls[j.at]
+                let rub = erases(a.pool[q.0].sh)
+                let far = a.pool[q.0].hi.x < j.lo.x || a.pool[q.0].hi.y < j.lo.y || a.pool[q.0].lo.x > j.lo.x + j.w.to_f32() * j.cell || a.pool[q.0].lo.y > j.lo.y + j.h.to_f32() * j.cell
+                if j.one.len() == 0 {
+                    // A layer in which something is rubbed out is laid by itself first.
+                    let any = false
+                    for z in j.walls { if z.1 == q.1 && erases(a.pool[z.0].sh) { any = true } }
+                    if any { j.one = Vec.filled(j.wall.len(), 0) }
+                }
+                if !far { if j.one.len() > 0 { lay_cells(mut j.one, j.w, j.h, j.lo, j.cell, a.pour.brims[q.0].rings, if rub { 0 } else { PAINT }, !rub) } else { lay_cells(mut j.wall, j.w, j.h, j.lo, j.cell, a.pour.brims[q.0].rings, PAINT, true) } }
+                j.at += 1
+                if j.one.len() > 0 && (j.at == j.walls.len() || j.walls[j.at].1 != q.1) {
+                    for c in 0..j.wall.len() { if j.one[c] != 0 { j.wall[c] = PAINT } }
+                    j.one.clear()
+                }
+                return true
+            }
+            if j.under.is_some() {
+                let g: Vec<u8> = Vec.filled(j.wall.len(), 0)
+                lay_cells(mut g, j.w, j.h, j.lo, j.cell, j.hold, 1, false)
+                for c in 0..g.len() { if g[c] == 0 && j.wall[c] == 0 { j.wall[c] = BESIDE } }
+            }
+            // The last cells may lie past the edge of the page.
+            for c in 0..j.wall.len() { if c % j.w + 2 >= j.w || c / j.w + 2 >= j.h {
+                let p = j.mid(c)
+                if p.x > a.doc.far().x || p.y > a.doc.far().y { j.wall[c] = PAINT }
+            } }
+            j.dist = Vec.filled(j.wall.len(), FAR)
+            j.at = 0
+            j.phase = 3
+        }
+        3 | 4 => {
+            for _ in 0..16u64 { if j.at < j.h {
+                if j.phase == 3 { j.far_row(j.at, false) } else { j.far_row(j.h - 1 - j.at, true) }
+                j.at += 1
+            } }
+            if j.at >= j.h {
+                j.at = 0
+                j.phase += 1
+            }
+        }
+        5 => {
+            if !j.settle(gap / j.cell) {
+                if j.turn == 1 {
+                    j = Pour { on: true, tap: j.tap, more: j.more.clone(), since: j.since, sign: j.sign, stop: j.stop, turn: 2, phase: 1 }
+                    return true
+                }
+                if j.turn == 2 { a.say("Paint on another layer leaves no room here. Hide that layer, or zoom in and tap again") } else { if j.under is .Some(u) { a.refill(u, j.tap) } else { a.say("There is no room to fill here. Zoom in and tap again") } }
+                return false
+            }
+            j.phase = 6
+        }
+        6 => if j.roll(1, 20000) {
+            // The other spaces: wherever a larger ball fits in. The rest may still be a corner of this one.
+            let most = (j.ball.to_u64() * 5 / 3).to_u16()
+            for c in 0..j.mark.len() { if j.mark[c] == 0 && j.dist[c] >= most {
+                j.mark[c] = 2
+                j.q.push(c.to_u32())
+            } }
+            j.phase = 7
+        }
+        7 => if j.roll(2, 20000) {
+            j.neck = Vec.filled(j.mark.len(), 0)
+            for c in 0..j.mark.len() { if j.mark[c] != 0 {
+                j.neck[c] = j.dist[c]
+                // Only the rim of a ball has somewhere to go.
+                if j.dist[c] < j.ball + 5 { j.next.push(c.to_u32()) }
+            } }
+            j.q.clear()
+            j.at = 0
+            j.phase = 8
+        }
+        8 => if j.spread(20000) {
+            if !j.measure() && j.level < 2 {
+                // It goes on outside the screen: again with more of the page.
+                let next = Pour { on: true, tap: j.tap, more: j.more.clone(), since: j.since, sign: j.sign, stop: j.stop, walls: j.walls.clone(), under: j.under, hold: j.hold.clone(), level: j.level + 1, turn: j.turn, phase: 2 }
+                a.pour_grid(mut next)
+                j = move next
+                return true
+            }
+            if j.turn == 1 && j.page {
+                // Nothing closed on this layer: lines on the others count too.
+                j = Pour { on: true, tap: j.tap, more: j.more.clone(), since: j.since, sign: j.sign, stop: j.stop, turn: 2, phase: 1 }
+                return true
+            }
+            if j.turn == 0 { if j.under is .Some(u) {
+                // The whole of what was tapped on, or a line with nothing closed on it: a plain change of colour.
+                let e = pt(j.lo.x + j.w.to_f32() * j.cell, j.lo.y + j.h.to_f32() * j.cell)
+                let here = a.pool[u].lo.x >= j.lo.x - j.cell || j.shut[0]
+                here = here && (a.pool[u].lo.y >= j.lo.y - j.cell || j.shut[1]) && (a.pool[u].hi.x <= e.x + j.cell || j.shut[2]) && (a.pool[u].hi.y <= e.y + j.cell || j.shut[3])
+                if here && (j.free - j.count).to_f32() < j.free.to_f32() * 0.05 + 4.0 || !a.pool[u].sh.fill && j.beside() > 0.04 {
+                    a.refill(u, j.tap)
+                    return false
+                }
+            } }
+            j.at = 0
+            j.phase = 9
+        }
+        // The outlines around the found space, without what was rubbed out of them.
+        9 => {
+            let pad = j.cell * 6.0 + gap * 2.0 + 24.0 * px
+            let lo = pt(j.lo.x + j.lo_c.x.to_f32() * j.cell - pad, j.lo.y + j.lo_c.y.to_f32() * j.cell - pad)
+            let hi = pt(j.lo.x + (j.hi_c.x + 1).to_f32() * j.cell + pad, j.lo.y + (j.hi_c.y + 1).to_f32() * j.cell + pad)
+            if j.at < j.walls.len() {
+                let q = j.walls[j.at]
+                j.at += 1
+                if erases(a.pool[q.0].sh) || a.pool[q.0].hi.x < lo.x || a.pool[q.0].hi.y < lo.y || a.pool[q.0].lo.x > hi.x || a.pool[q.0].lo.y > hi.y { return true }
+                let own: Vec<Vec<P>> = []
+                for r in a.pour.brims[q.0].rings {
+                    let b = trimmed_to(r, lo, hi)
+                    if b.len() > 2 { own.push(move b) }
+                }
+                let cut: Vec<Vec<P>> = []
+                for k in j.at..j.walls.len() {
+                    let z = j.walls[k]
+                    if z.1 != q.1 || !erases(a.pool[z.0].sh) || a.pool[z.0].hi.x < a.pool[q.0].lo.x || a.pool[z.0].hi.y < a.pool[q.0].lo.y || a.pool[z.0].lo.x > a.pool[q.0].hi.x || a.pool[z.0].lo.y > a.pool[q.0].hi.y { continue }
+                    for r in a.pour.brims[z.0].rings {
+                        let b = trimmed_to(r, lo, hi)
+                        if b.len() > 2 { cut.push(move b) }
+                    }
+                }
+                if cut.len() > 0 { own = weld_rings(own, cut).0 }
+                for r in own {
+                    j.raw.push(r.clone())
+                    j.own.push(j.at - 1)
+                }
+                return true
+            }
+            // The edge of the page is a line too, and so is the edge of what was tapped on.
+            if j.page { for r in around_of([corners4(a.doc.corner(), a.doc.far())], 2.0) { j.raw.push(r.clone()) } }
+            if j.under.is_some() {
+                let v: Vec<Vec<P>> = []
+                for r in j.hold {
+                    let b = trimmed_to(r, lo, hi)
+                    if b.len() > 2 { v.push(move b) }
+                }
+                for r in around_of(v, pad * 2.0 + 10.0) { j.raw.push(r.clone()) }
+            }
+            // A frame around it all, so that every space has an edge.
+            let far = pad + j.cell * 4.0
+            for r in around_of([corners4(lo.sub(pt(far, far)), hi.add(pt(far, far)))], pad) { j.raw.push(r.clone()) }
+            j.bare = j.raw.len()
+            j.phase = if j.cuts.len() > 0 { 10 } else { 11 }
+        }
+        10 => {
+            j.net.add(j.raw, false)
+            if j.net.e.len() > 2 {
+                j.net.lay_grid()
+                j.bridge(fmax(gap, j.cell))
+            }
+            j.net = Weld {}
+            j.phase = 11
+        }
+        11 => {
+            j.weld.salt = j.salt
+            j.weld.add(j.raw, false)
+            j.phase = 12
+        }
+        12 => if j.weld.step(3000) {
+            if j.weld.gap > j.cell * 0.2 && j.salt < 3 {
+                j.salt += 1
+                j.weld = Weld {}
+                j.phase = 11
+                return true
+            }
+            let out = std.mem.replace(mut j.weld.out, [])
+            j.weld = Weld {}
+            j.face = hole_at(out, j.seed)
+            j.net.add(out, false)
+            if j.net.e.len() > 2 { j.net.lay_grid() }
+            let same = j.agrees()
+            if !same && j.lack > j.miss * 0.2 && j.raw.len() > j.bare && j.tries < 5 {
+                // A hair cut off some of the space itself: without them, and then only where the edge leaves it.
+                j.raw.truncate(j.bare)
+                j.tries += 1
+                j.net = Weld {}
+                j.phase = 11
+                return true
+            }
+            if !same && j.tries < 5 && j.mend(out) {
+                // Openings smaller than a cell: closed too, and once more.
+                j.tries += 1
+                j.net = Weld {}
+                j.phase = 11
+                return true
+            }
+            if !same {
+                j.rough = true
+                j.trace()
+            }
+            if !a.pour_place(mut j) { return false }
+            // How deep it can go is up to the paint that will lie over it; the edge of the page and what it lies on don't hide it.
+            // Over a rough line it only laps a little: up to where that line is full.
+            let rough = false
+            for q in j.walls { if a.pool[q.0].sh.stroke && a.pool[q.0].sh.brush.mode != MODE_RIBBON { rough = true } }
+            j.over = j.over && rough
+            let over: Vec<Vec<P>> = []
+            for k in 0..j.own.len() {
+                let q = j.walls[j.own[k]]
+                let above = j.over || q.1 > j.to.x
+                if q.1 == j.to.x { for i in j.to.y..a.doc.layers[q.1].items.len() { if a.doc.layers[q.1].items[i] == q.0 { above = true } } }
+                if above { over.push(j.raw[k].clone()) }
+            }
+            if over.len() < j.own.len() || j.page || j.under.is_some() {
+                j.net = Weld {}
+                j.weld.add(over, false)
+            }
+            j.at = 0
+            j.phase = 13
+        }
+        13 => {
+            if j.weld.e.len() > 0 {
+                if !j.weld.step(3000) { return true }
+                j.net = Weld {}
+                j.net.add(j.weld.out, false)
+                j.weld = Weld {}
+                if j.net.e.len() > 2 { j.net.lay_grid() }
+            }
+            j.phase = 16
+        }
+        16 => {
+            if j.at >= j.face.len() {
+                j.flat = j.face.clone()
+                j.phase = 14
+                return true
+            }
+            let r = fewer(j.face[j.at], if j.rough { j.cell * 0.15 } else { clampf(0.1 * a.px(), 0.002, 0.08) })
+            j.face[j.at] = move r
+            // Rough brushes have holes near their edge, so there the colour goes on to the middle of the line.
+            let cap = 10.0 * px
+            for q in j.walls { if a.pool[q.0].sh.stroke && a.pool[q.0].sh.brush.mode != MODE_RIBBON { cap = fmax(cap, a.pool[q.0].sh.brush.size * a.inp.tuck) } }
+            j.weld.salt = j.salt
+            let share = if j.over { fmin(a.inp.tuck, 0.2) } else { a.inp.tuck }
+            if j.net.e.len() < 3 { j.weld.add([j.face[j.at].clone()], false) } else { j.sound(j.at, share, if j.over { 5.0 * px } else { fmin(cap, 24.0 * px / fmax(share, 0.1)) }, 0.35 * a.px()) }
+            j.at += 1
+        }
+        14 => if j.weld.step(3000) {
+            let out = std.mem.replace(mut j.weld.out, [])
+            j.weld = Weld {}
+            // Slivers between the pieces go; what is left is the space and the islands in it.
+            let top: f32 = 0.0
+            for r in out { top = fmax(top, area(r)) }
+            let v: Vec<Vec<P>> = []
+            for r in out {
+                let s = area(r)
+                let run: f32 = 0.0
+                for k in 0..r.len() { run += r[k].dist(r[(k + 1) % r.len()]) }
+                if s < 0.0 && (0.0 - s) < run * 0.03 || s > 0.0 && s < top { continue }
+                let q: Vec<P> = []
+                for p in r {
+                    let z = pt(clampf(p.x, a.doc.x, a.doc.far().x), clampf(p.y, a.doc.y, a.doc.far().y))
+                    if q.len() == 0 || q[q.len() - 1].dist(z) > 0.0001 { q.push(z) }
+                }
+                v.push(move q)
+            }
+            j.face = move v
+            // Should pieces have been lost on the way, the plain edge has to do.
+            let g: Vec<u8> = Vec.filled(j.mark.len(), 0)
+            lay_cells(mut g, j.w, j.h, j.lo, j.cell, j.face, 1, false)
+            let lost: u64 = 0
+            for c in 0..g.len() { if j.mark[c] == 1 && g[c] == 0 { lost += 1 } }
+            if lost > 6 + j.count / 500 + (j.loose * 0.6).to_u64() {
+                if j.salt < 6 {
+                    j.salt += 1
+                    j.face = j.flat.clone()
+                    j.at = 0
+                    j.phase = 16
+                    return true
+                }
+                j.face = std.mem.replace(mut j.flat, [])
+            }
+            j.at = 0
+            j.phase = 15
+        }
+        15 => {
+            if j.at < j.face.len() {
+                let q = ring_path(j.face[j.at], if j.rough { j.cell * 0.4 } else { clampf(0.25 * a.px(), 0.004, 1.0) })
+                if q.a.len() > 1 { j.paths.push(move q) }
+                j.at += 1
+                return true
+            }
+            if j.paths.len() == 0 { a.say("There is no room to fill here. Zoom in and tap again") } else { a.pour_out(mut j) }
+            return false
+        }
+        _ => return false
+    }
+    true
+}
+/// Another colour for what is there.
+priv fn App.refill(mut a: App, id: u64, t: Tap) needs { Host, std.tasks.Tasks } {
+    if a.is_fixed(id) { return a.say("This group is locked") }
+    a.used(t.col)
+    a.sel = [id]
+    a.edit_sel()
+    let n = a.sel[0]
+    if a.pool[n].sh.fill {
+        a.pool[n].sh.fc = t.col
+        a.pool[n].sh.fc2 = t.col2
+        a.pool[n].sh.flook = t.look
+        a.pool[n].sh.grad = Grad {}
+    } else {
+        a.pool[n].sh.sc = t.col
+        a.pool[n].sh.sc2 = t.col2
+    }
+    a.refresh_sel()
+    a.sel.clear()
+}
+/// Whether the found space comes up to this shape.
+priv fn Pour.meets(j: Pour, rs: Vec<Vec<P>>) -> bool {
+    for r in rs { for k in 0..r.len() {
+        let a = r[k]
+        let b = r[(k + 1) % r.len()]
+        let m = std.f32.ceil(a.dist(b) / j.cell).to_u64() + 1
+        for i in 0..m {
+            let p = a.mix(b, i.to_f32() / m.to_f32())
+            let x = (p.x - j.lo.x) / j.cell
+            let y = (p.y - j.lo.y) / j.cell
+            if x < j.lo_c.x.to_f32() - 2.0 || y < j.lo_c.y.to_f32() - 2.0 || x > j.hi_c.x.to_f32() + 3.0 || y > j.hi_c.y.to_f32() + 3.0 { continue }
+            for v in 0..5u64 { for u in 0..5u64 {
+                let cx = x + u.to_f32() - 2.0
+                let cy = y + v.to_f32() - 2.0
+                if cx < 0.0 || cy < 0.0 || cx >= j.w.to_f32() || cy >= j.h.to_f32() { continue }
+                if j.mark[cy.to_u64() * j.w + cx.to_u64()] == 1 { return true }
+            } }
+        }
+    } }
+    false
+}
+/// Finds where the new shape goes: under the lowest line that borders it.
+priv fn App.pour_place(mut a: App, mut j: Pour) -> bool {
+    let t = j.tap
+    let to: Option<(u64, u64)> = .None
+    for q in j.walls {
+        if erases(a.pool[q.0].sh) || t.here && q.1 != a.cur || a.doc.layers[q.1].locked { continue }
+        if t.here && to.is_some() || !j.meets(a.pour.brims[q.0].rings) { continue }
+        j.met += 1
+        if to.is_some() { continue }
+        for k in 0..a.doc.layers[q.1].items.len() { if a.doc.layers[q.1].items[k] == q.0 { to = .Some((q.1, k)) } }
+        j.first = .Some(q.0)
+    }
+    if to.is_none() {
+        // Nothing borders it: on the chosen layer, right above what was tapped on, or at the bottom of an empty space.
+        if j.turn == 0 { if j.under is .Some(u) { if a.layer_of(u) is .Some(l) { for k in 0..a.doc.layers[l].items.len() { if a.doc.layers[l].items[k] == u { to = .Some((l, k + 1)) } } } } }
+        if to.is_none() {
+            if !a.can_draw() { return false }
+            to = .Some((a.cur, a.doc.layers[a.cur].items.len()))
+        }
+    }
+    let at = to ?? (0, 0)
+    j.to = Cell { x: at.0, y: at.1 }
+    // What was rubbed out here in that layer would rub out the colour too: it goes over that.
+    for k in at.1..a.doc.layers[at.0].items.len() {
+        let id = a.doc.layers[at.0].items[k]
+        if erases(a.pool[id].sh) && id < a.pour.brims.len() && j.meets(a.pour.brims[id].rings) {
+            j.to.y = k + 1
+            j.over = true
+        }
+    }
+    true
+}
+/// Puts the new shape in the drawing.
+priv fn App.pour_out(mut a: App, mut j: Pour) needs { Host, std.tasks.Tasks } {
+    let t = j.tap
+    a.used(t.col)
+    let first = j.first
+    if first is .Some(id) { if a.is_fixed(id) { first = .None } }
+    if first is .Some(id) { if j.met == 1 && !t.here && !j.page && !j.rough && j.paths.len() == 1 && j.under.is_none() {
+        // One closed outline with nothing else in it: the shape itself gets the fill.
+        if a.pool[id].sh.stroke && !a.pool[id].sh.fill && a.pool[id].sh.paths.len() == 1 && a.pool[id].sh.paths[0].closed && a.pool[id].sh.area.len() == 0 {
+            let own = rings(a.pool[id].sh, 0.1)
+            let edge: f32 = 0.0
+            for k in 0..own[0].len() { edge += own[0][k].dist(own[0][(k + 1) % own[0].len()]) }
+            let size = std.f32.abs(area(own[0]))
+            if inside(own[0], t.p) && std.f32.abs(size - area(j.face[0])) < edge * a.pool[id].sh.brush.size * 0.55 + size * 0.01 {
+                a.sel = [id]
+                a.edit_sel()
+                let n = a.sel[0]
+                a.pool[n].sh.fill = true
+                a.pool[n].sh.fc = t.col
+                a.pool[n].sh.fc2 = t.col2
+                a.pool[n].sh.flook = t.look
+                a.pool[n].sh.grad = Grad {}
+                a.refresh_sel()
+                a.sel.clear()
+                return
+            }
+        }
+    } }
+    let ps = std.mem.replace(mut j.paths, [])
+    a.mark()
+    let n = a.alloc(Shape { paths: move ps, fill: true, fc: t.col, fc2: t.col2, flook: t.look, stroke: false, seed: a.next_seed })
+    if a.grad_new > 0 {
+        let s = a.pool[n].sh.clone()
+        a.grad_fresh(mut s)
+        a.pool[n].sh = move s
+        a.rebuild(n)
+    }
+    a.insert_at(j.to.x, j.to.y, n)
+    a.soil(j.to.x)
+    a.nav_new = true
+    if j.page && j.under.is_none() && j.met > 0 { a.say(if a.inp.gap < 39.0 { "Filled up to the edge of the page. Line not closed? Raise Close gaps" } else { "Filled up to the edge of the page" }) }
+}
+
+// ---- On the screen
+/// Shown when a fill takes longer than half a second: how far it is, and a way out.
+pub fn App.pour_bar(mut a: App) {
+    a.pour.stop = Zone {}
+    if !a.pour.on || a.now - a.pour.since < 500.0 { return }
+    let t = a.theme()
+    let d = a.dpi
+    let w = 300.0 * d
+    let x = (a.w - w) * 0.5
+    let y = 66.0 * d
+    let k = a.pour_part()
+    a.panel(x, y, w, 60.0 * d)
+    a.text(1, x + 18.0 * d, y + 20.0 * d, "Filling: ${(k * 100.0).to_i64()}%", t.ink)
+    a.box(x + 18.0 * d, y + 40.0 * d, 150.0 * d, 6.0 * d, 3.0 * d, t.field)
+    a.box(x + 18.0 * d, y + 40.0 * d, fmax(150.0 * d * k, 6.0 * d), 6.0 * d, 3.0 * d, t.on)
+    let s = Zone { x: x + w - 108.0 * d, y: y + 8.0 * d, w: 100.0 * d, h: 44.0 * d }
+    a.pour.stop = s
+    a.box(s.x, s.y, s.w, s.h, 9.0 * d, t.field)
+    a.text_mid(1, s.x + s.w * 0.5, s.y + s.h * 0.5, "Cancel", t.ink)
+}
+/// Cancel, Escape and undo stop a fill that is still being worked out; all else goes on as usual.
+pub fn App.pour_event(mut a: App, e: Ev) -> bool {
+    if !a.pour.on { return false }
+    let z = a.pour.stop
+    if e.kind == 1 && z.w > 0.0 && e.x >= z.x && e.y >= z.y && e.x < z.x + z.w && e.y < z.y + z.h || e.kind == 5 && (e.key == 27 || e.key == 90 && (e.flags & 24) == 8) {
+        a.pour_stop()
+        a.say("Not filled")
+        return true
+    }
+    false
+}

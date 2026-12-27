@@ -1,0 +1,67 @@
+namespace drawslop
+
+/// Outlines as grain has them: small and large, round, ragged and with corners, one after the other.
+fn ragged(kind: u64) -> Rings {
+    let r = Rings {}
+    for z in 0..6u64 {
+        let n = 5 + (kind * 7 + z * 31) % 220
+        let v: Vec<P> = []
+        for i in 0..n {
+            let g = i.to_f32() / n.to_f32() * 6.2831855
+            let far = 2.0 + n.to_f32() * 0.12 + rand01(kind * 977 + z * 131 + i / 5) * 2.5
+            let p = pt(std.f32.cos(g) * far, std.f32.sin(g) * far)
+            if z % 3 == 2 { p = pt(clampf(p.x, -2.5, 4.0), clampf(p.y, -3.0, 2.0)) }
+            v.push(p.add(pt(300.0 + z.to_f32() * 90.0, 40.0 + kind.to_f32() * 17.0)))
+        }
+        // A point about every pixel, as a border on pixels has.
+        for i in 0..n {
+            let q = v[(i + 1) % n]
+            let m = std.f32.ceil(v[i].dist(q) / 0.8).to_u64()
+            for j in 0..m { r.p.push(v[i].mix(q, j.to_f32() / m.to_f32())) }
+        }
+        r.ends.push(r.p.len())
+    }
+    r
+}
+test "outlines written with t come back where they were" (seed: u64) {
+    let r = ragged(seed)
+    for how in [(5.0f32, false), (12.0, false), (5.0, true)] {
+        let o = std.bytes.Bytes.new()
+        let c = std.bytes.Bytes.new()
+        if how.1 { put_edge(mut o, r, how.0, 0.6) } else { put_splines(mut o, r, how.0, 0.6) }
+        put_rings(mut c, r, how.0, 0.6)
+        let t = o.to_str() ?? ""
+        // Nothing but what every program that reads an SVG knows, and well under what it took before.
+        for b in t.chars() { assert b >= 48 && b <= 57 || b == 45 || b == 32 || b == 109 || b == 113 || b == 116 || b == 122 }
+        if !how.1 { assert o.len() * 10 < c.len() * 7 }
+        let back = parse_path(t)
+        assert back.len() == r.ends.len()
+        let k = 1.0 / (how.0 * (if how.1 { 4.0 } else { 1.0 }))
+        let from: u64 = 0
+        for z in 0..back.len() {
+            let v: Vec<P> = []
+            for s in flatten(back[z], 0.02, 6) { v.push(s.p.mul(k)) }
+            assert back[z].closed || v[0].dist(v[v.len() - 1]) < 0.001
+            for i in from..r.ends[z] {
+                let d: f32 = 1.0e30
+                for j in 1..v.len() { d = fmin(d, seg_dist(r.p[i], v[j - 1], v[j])) }
+                // Points closer than half a pixel to the one before are left out of the fit.
+                assert d < (if how.1 { 0.36 } else { 0.6 }) + 0.25
+            }
+            // It goes round the same way, or holes would fill up.
+            let old: Vec<P> = []
+            for i in from..r.ends[z] { old.push(r.p[i]) }
+            assert area(v) * area(old) > 0.0 && std.f32.abs(area(v) - area(old)) < 1.0 + std.f32.abs(area(old)) * 0.06
+            from = r.ends[z]
+        }
+    }
+}
+test "specks without a size write nothing that breaks the path" {
+    let r = Rings { p: [pt(1.0, 1.0), pt(1.0, 1.0), pt(1.0, 1.0), pt(5.0, 5.0), pt(9.0, 5.0), pt(9.0, 9.0), pt(5.0, 9.0)], ends: [3, 7] }
+    let o = std.bytes.Bytes.new()
+    put_splines(mut o, r, 5.0, 0.6)
+    assert parse_path(o.to_str() ?? "").len() == 1
+    let e = std.bytes.Bytes.new()
+    put_splines(mut e, Rings {}, 5.0, 0.6)
+    assert e.len() == 0
+}

@@ -1,0 +1,179 @@
+/// Shapes of your own on the shelf: any selection, kept as outlines in one colour, each in a file of its own in the folder Shapes.
+namespace drawslop
+
+/// id is the number in its file name, aspect its width for a height of one.
+@derive(std.Json)
+pub struct Keepsake { v: u64 = 1, id: u64 = 0, name: str = "", aspect: f32 = 1.0, tex: str = "" }
+pub const MINE_KEY: u64 = 6000
+/// Most pixels along the longer side when a selection is taken as it was painted.
+const TAKE: f32 = 2000.0
+
+/// Outlines of what is strong enough in a picture, as a texture shape. Specks under `least` pixels are left out.
+pub fn trace_px(a: Vec<u8>, w: u64, h: u64, least: f32) -> str {
+    let r = Rack {}
+    let v = borders(over_tone(a, w, h, 127.5), a, Shot { w: w, h: h }, Tinted {}, least)
+    let from: u64 = 0
+    for end in v.ends {
+        let o = kept_thin(v.p, from, end)
+        from = end
+        if o.len() < 3 { continue }
+        for e in mut o { e = pt(e.x / w.to_f32(), e.y / h.to_f32()) }
+        r.ring(o)
+    }
+    r.pack()
+}
+/// One ring of a tracing without the points its line can do without.
+pub fn kept_thin(p: Vec<P>, from: u64, end: u64) -> Vec<P> {
+    let o: Vec<P> = []
+    for i in from..end {
+        let m = o.len()
+        if m > 1 && i + 1 < end && seg_dist(p[i], o[m - 1], p[i + 1]) < 0.16 && p[i].dist(o[m - 1]) < 6.0 { continue }
+        o.push(p[i])
+    }
+    o
+}
+pub fn Rack.pack(r: Rack) -> str { pack_parts([Part { tone: 1.0, q: r.q.clone(), n: r.n.clone() }]) }
+/// The outlines of plain shapes together, exact. Where they overlap they are one.
+pub fn joined(v: Vec<Shape>, tol: f32) -> Vec<Vec<P>> {
+    let all: Vec<Vec<P>> = []
+    for s in v {
+        if !s.tex.is_empty() { for r in combine(stamp_rings(s), [], .Unite) { all.push(r.clone()) } }
+        if s.fill && s.tex.is_empty() { for r in combine(rings(s, tol), [], .Unite) { all.push(r.clone()) } }
+        if s.stroke { for r in solid_stroke(s) { all.push(r.clone()) } }
+    }
+    resolve(all)
+}
+/// Outlines in their own box: the text to keep and how wide it is for its height.
+pub fn boxed(rs: Vec<Vec<P>>) -> Option<(str, f32)> {
+    let b = bounds(rs)
+    let w = b.1.x - b.0.x
+    let h = b.1.y - b.0.y
+    if rs.len() == 0 || w < 0.01 || h < 0.01 { return .None }
+    let r = Rack {}
+    for q in rs {
+        if q.len() < 3 { continue }
+        let o: Vec<P> = []
+        for p in q { o.push(pt((p.x - b.0.x) / w, (p.y - b.0.y) / h)) }
+        r.ring(o)
+    }
+    .Some((r.pack(), w / h))
+}
+pub fn App.save_shape(mut a: App) needs { Host, std.sys.Fs } {
+    if a.sel.len() == 0 { return }
+    let ids = a.sel_in_order()
+    let e = a.sel_box()
+    let side = fmax(e.1.x - e.0.x, e.1.y - e.0.y)
+    let plain = ids.len() < 60
+    for i in ids { if way_of(a.pool[i].sh) != .Plain { plain = false } }
+    let made: Option<(str, f32)> = .None
+    if plain {
+        let v: Vec<Shape> = []
+        for i in ids { v.push(a.pool[i].sh.clone()) }
+        made = boxed(joined(v, side / 4000.0))
+    } else {
+        // Grain, erasing and crowds: as it was painted, seen large.
+        let k = fmin(TAKE / side, 16.0)
+        let s = a.shot(ids, e.0, e.1, k, false)
+        let nil: Vec<u8> = []
+        let _ = Host.paint_piece(GFrame {}, [], [], mut nil)
+        a.touch()
+        if s.w > 1 && s.h > 1 {
+            let px: Vec<u8> = Vec.filled(s.w * s.h, 0)
+            // Paint that is thin all over still makes a full shape.
+            let top: u8 = 0
+            for i in 0..px.len() {
+                px[i] = s.px[i * 4 + 3]
+                if px[i] > top { top = px[i] }
+            }
+            if top > 8 && top < 250 { for i in 0..px.len() { px[i] = (px[i].to_u32() * 255 / top.to_u32()).to_u8() } }
+            if top > 8 { made = .Some((trace_px(px, s.w, s.h, 2.0), s.w.to_f32() / s.h.to_f32())) }
+        }
+    }
+    let .Some(q) = made else { return a.say("There is nothing in that to keep") }
+    a.keep_shape(q.0, q.1, "")
+}
+/// Puts a shape on the shelf and in its file.
+pub fn App.keep_shape(mut a: App, tex: str, aspect: f32, name: str) needs { Host, std.sys.Fs } {
+    a.load_mine()
+    let id: u64 = 1
+    for q in a.mine { if q.id >= id { id = q.id + 1 } }
+    let q = Keepsake { id: id, name: if name.is_empty() { "Shape $id" } else { name.clone() }, aspect: aspect, tex: tex.clone() }
+    let _ = try std.sys.Fs.create_dir("${a.data}/Shapes")
+    if !(try std.sys.write_text("${a.data}/Shapes/$id.slopshape", std.json.encode(q))).is_ok() { return a.say("Could not keep that shape") }
+    a.mine.push(move q)
+    a.say("Kept: Shapes, Textures, Mine")
+}
+/// Reads the kept shapes the first time they are wanted, so the app starts as fast as ever.
+pub fn App.load_mine(mut a: App) needs { Host, std.sys.Fs } {
+    if a.mine_read || a.data.is_empty() { return }
+    a.mine_read = true
+    let b: Vec<u8> = Vec.filled(65536, 0)
+    let n = Host.files("${a.data}/Shapes", mut b)
+    if n <= 0 { return }
+    b.truncate(n.to_u64())
+    for l in (std.text.from_utf8(b) ?? "").lines() {
+        if !l.ends_with(".slopshape") { continue }
+        let .Some(t) = (try std.sys.Fs.read_text("${a.data}/Shapes/$l")).ok() else { continue }
+        let .Some(q) = (try std.json.decode<Keepsake>(t)).ok() else { continue }
+        if q.tex.is_empty() || !(q.aspect > 0.001 && q.aspect < 1000.0) || q.id == 0 || q.id > 9000 { continue }
+        a.mine.push(q.clone())
+    }
+    a.mine.sort_by { x, y => if x.id < y.id { Ordering.Less } else { if x.id > y.id { Ordering.Greater } else { Ordering.Equal } } }
+}
+/// Takes a kept shape off the shelf. What was drawn with it stays.
+fn App.drop_mine(mut a: App, id: u64) needs { std.sys.Fs } {
+    if a.sure != id || a.now - a.sure_at > 5000.0 {
+        a.sure = id
+        a.sure_at = a.now
+        return a.say("Tap the bin again to throw this shape away")
+    }
+    a.sure = 0
+    let _ = try std.sys.Fs.remove("${a.data}/Shapes/$id.slopshape")
+    a.mine.retain { q => q.id != id }
+    a.say("Thrown away")
+}
+/// The small picture of a kept shape, as large as fits in a square.
+pub fn mine_tile(q: Keepsake, side: u64) -> Vec<u8> {
+    let r = Rack {}
+    let u = if q.aspect > 1.0 { 1.0 } else { q.aspect }
+    let v = if q.aspect > 1.0 { 1.0 / q.aspect } else { 1.0 }
+    for p in unpack_parts(q.tex) {
+        for k in 0..p.q.len() / 2 {
+            r.q.push(((p.q[k * 2].to_f32() - STAMP_Q * 0.5) * u + STAMP_Q * 0.5).to_i32())
+            r.q.push(((p.q[k * 2 + 1].to_f32() - STAMP_Q * 0.5) * v + STAMP_Q * 0.5).to_i32())
+        }
+        for n in p.n { r.n.push(n) }
+    }
+    let on: Vec<u8> = Vec.filled(side * side, 0)
+    flip_rows(mut on, r, side)
+    tile_of(on, side)
+}
+/// Mine, below the groups of the app. Returns how tall it is.
+pub fn App.mine_part(mut a: App, x: f32, y: f32, cw: f32, cols: u64, top: f32, bottom: f32) needs { Host, std.sys.Fs } {
+    let d = a.dpi
+    let t = a.theme()
+    let ch = cw + 20.0 * d
+    a.text(1, x + 6.0 * d, y + 22.0 * d, "Mine", t.ink)
+    let bw = 126.0 * d
+    if a.btn(4298, x + cw * cols.to_f32() - bw - 4.0 * d, y, bw, 44.0 * d, "From a photo", false) { return a.scan_photo() }
+    if a.mine.len() == 0 { a.text(0, x + 6.0 * d, y + 66.0 * d, "Select anything you drew, then tap Save as shape.", t.dim) }
+    let pick: Option<u64> = .None
+    let gone: u64 = 0
+    for i in 0..a.mine.len() {
+        let bx = x + (i % cols).to_f32() * cw
+        let by = y + 48.0 * d + (i / cols).to_f32() * ch
+        if by > bottom || by + ch < top { continue }
+        a.box(bx + 3.0 * d, by + 3.0 * d, cw - 6.0 * d, cw - 6.0 * d, 9.0 * d, if a.over(bx, by, cw, ch) && !a.scrolling { t.field } else { t.panel.mix(t.ink, 0.05) })
+        a.stamp_ui(MINE_KEY - STAMP_KEY + a.mine[i].id, bx + cw * 0.5, by + cw * 0.5, cw * 0.5 - 8.0 * d, t.ink)
+        a.text_mid(3, bx + cw * 0.5, by + cw + 6.0 * d, a.fitted(3, plain(a.mine[i].name), cw), t.dim)
+        a.icon(I_TRASH, bx + cw - 18.0 * d, by + 18.0 * d, 15.0 * d, if a.sure == a.mine[i].id { rgb(0xf2614a) } else { t.dim })
+        if a.tap(4300 + i * 2, bx, by, cw, ch) { pick = .Some(i) }
+        if a.tap(4301 + i * 2, bx + cw - 44.0 * d, by, 44.0 * d, 44.0 * d) { gone = a.mine[i].id }
+    }
+    if gone > 0 { return a.drop_mine(gone) }
+    if pick is .Some(i) {
+        let q = a.mine[i].clone()
+        a.place_ink(q.tex, q.aspect, STAMP_NAMES.len())
+    }
+}
+pub fn App.mine_tall(a: App, cw: f32, cols: u64) -> f32 { 54.0 * a.dpi + (if a.mine.len() == 0 { 60.0 * a.dpi } else { ((a.mine.len() + cols - 1) / cols).to_f32() * (cw + 20.0 * a.dpi) }) }

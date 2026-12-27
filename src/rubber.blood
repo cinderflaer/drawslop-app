@@ -1,0 +1,91 @@
+/// The two ways to erase. Cut takes lines away for real: what stays are lines of their own. Rub out hides paint, as softly as you like, and
+/// leaves the lines whole underneath. Neither ever turns into the other by itself.
+/// erase_how: 1 cut a part, 2 cut the whole line, 0 rub out with a hard round edge, 3 rub out with the brush in hand.
+namespace drawslop
+
+pub fn App.cuts(a: App) -> bool { a.erase_how == 1 || a.erase_how == 2 }
+/// What the round button says it does with the brush in hand.
+pub fn App.round_word(a: App) -> str { if a.tool == .Brush { if a.cuts() { "Cut" } else { "Rub out" } } else { circle_word(a.tool) } }
+pub fn App.no_half(mut a: App) { a.say("Cut takes lines away completely. For part of the paint, use Rub out") }
+/// Said when the eraser is picked up, so nobody has to open the menu to know.
+pub fn App.tell_eraser(mut a: App) {
+    if a.picky() { return a.say(if a.erase_how == 3 || a.erase_how == 0 && a.erase_op <= 0.99 { "Eraser: rubs out only what is selected" } else { "Eraser: only what is selected" }) }
+    a.say(match a.erase_how {
+        1 => "Eraser: cuts lines"
+        2 => "Eraser: takes away whole lines"
+        3 => "Eraser: rubs out with your brush"
+        _ => "Eraser: rubs out paint"
+    })
+}
+pub fn App.erase_menu(mut a: App) {
+    let d = a.dpi
+    // The menu says it all; the message would lie over it.
+    if a.toast.starts_with("Eraser: ") { a.toast_t = -9999.0 }
+    let t = a.theme()
+    let w = 320.0 * d
+    let x = fmax(a.w * 0.5 - 184.0 * d - w * 0.5, 62.0 * d)
+    let cut = a.cuts()
+    let y = a.tall_panel(x, a.top() + 8.0 * d, w, if cut { 196.0 * d } else { 246.0 * d })
+    let ix = x + 18.0 * d
+    let iw = w - 36.0 * d
+    let bw = (iw - 8.0 * d) * 0.5
+    if a.btn(660, ix, y + 14.0 * d, bw, 44.0 * d, "Cut", cut) && !cut { a.erase_how = 1 }
+    if a.btn(661, ix + bw + 8.0 * d, y + 14.0 * d, bw, 44.0 * d, "Rub out", !cut) && cut { a.erase_how = 0 }
+    a.text(3, ix, y + 74.0 * d, if cut { "Takes lines away for real. What stays is still a line." } else { "Hides paint, also softly. The lines stay whole underneath." }, t.dim)
+    let by = y + 90.0 * d
+    if cut {
+        if a.btn(663, ix, by, bw, 36.0 * d, "Part of a line", a.erase_how == 1) { a.erase_how = 1 }
+        if a.btn(665, ix + bw + 8.0 * d, by, bw, 36.0 * d, "Whole line", a.erase_how == 2) { a.erase_how = 2 }
+        a.eraser = a.slider(662, ix, by + 50.0 * d, iw, "Size", a.eraser, 1.0, SIZE_MAX, SIZE_CURVE, 3)
+        return
+    }
+    if a.btn(666, ix, by, bw, 36.0 * d, "Hard edge", a.erase_how == 0) { a.erase_how = 0 }
+    if a.btn(667, ix + bw + 8.0 * d, by, bw, 36.0 * d, "My brush", a.erase_how == 3) { a.erase_how = 3 }
+    if a.erase_how == 3 {
+        a.brush.size = a.slider(662, ix, by + 50.0 * d, iw, "Size", a.brush.size, 1.0, SIZE_MAX, SIZE_CURVE, 3)
+        a.brush.opacity = a.slider(664, ix, by + 100.0 * d, iw, "Opacity", a.brush.opacity, 0.02, 1.0, 1.0, 0)
+        return
+    }
+    a.eraser = a.slider(662, ix, by + 50.0 * d, iw, "Size", a.eraser, 1.0, SIZE_MAX, SIZE_CURVE, 3)
+    a.erase_op = a.slider(664, ix, by + 100.0 * d, iw, "Opacity", a.erase_op, 0.02, 1.0, 1.0, 0)
+}
+/// A line thicker than the eraser, cut where the eraser went right across it. .None when it only nibbled at its edge.
+pub fn split_wide(s: Shape, trail: [P], r: f32) -> Option<Vec<Shape>> {
+    let size = s.brush.size
+    let out: Vec<Shape> = []
+    let any = false
+    for q in s.paths {
+        let parts: Vec<Path> = [q.clone()]
+        let v = flatten(q, fmax(size * 0.01, 0.05), 4)
+        for i in 1..v.len() { for k in 1..trail.len() {
+            let a = v[i - 1].p
+            let b = v[i].p
+            let .Some(c) = cross_at(a, b, trail[k - 1], trail[k]) else { continue }
+            let at = a.mix(b, c.0)
+            let along = b.sub(a).unit()
+            let half = size * 0.5 * v[i].w
+            // Both sides of the line have to be reached, near this place.
+            let left = false
+            let right = false
+            for p in trail {
+                let g = p.sub(at)
+                if std.f32.abs(g.dot(along)) > half * 2.0 + r { continue }
+                let side = along.cross(g)
+                if side > half * 0.7 - r { left = true }
+                if side < r - half * 0.7 { right = true }
+            }
+            if !left || !right { continue }
+            let next: Vec<Path> = []
+            for z in parts { match cut_path(z, at, at, r + size * 0.12, size * 0.38) {
+                .Some(w) => {
+                    any = true
+                    for y in w { next.push(y.clone()) }
+                }
+                .None => next.push(z.clone())
+            } }
+            parts = next
+        } }
+        for z in parts { out.push(piece_of(s, q, z)) }
+    }
+    if any { .Some(out) } else { .None }
+}

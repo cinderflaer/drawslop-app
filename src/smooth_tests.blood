@@ -1,0 +1,121 @@
+namespace drawslop
+
+/// The colour and strength of a made-up painting: 0 nothing, 1 even grey, 2 a gradient of both, 3 a strip with a crisp edge, 4 two colours as light as each other.
+fn paint_there(kind: u64, x: f32, y: f32) -> [f32; 4] {
+    match kind {
+        0 => [0.0, 0.0, 0.0, 0.0]
+        1 => [0.0, 0.0, 0.0, 0.8]
+        2 => [0.9 - (x - 92.0) * 0.007, 0.5, 0.1 + (y - 188.0) * 0.008, 0.3 + (x - 92.0) * 0.005]
+        4 => if x < 143.3 { [0.9, 0.3, 0.3, 1.0] } else { [0.3, 0.66, 0.3, 1.0] }
+        _ => [0.2, 0.4, 0.8, clampf((x - 150.0 - (y - 240.0) * 0.3) * 8.0, 0.0, 1.0) * (0.4 + (x - 92.0) * 0.004)]
+    }
+}
+/// A picture as large as a square with its room around it, painted by `f` from the place on the page.
+fn painted_square(kind: u64) -> Shot {
+    let n: u64 = 832
+    let s = Shot { px: Vec.filled(n * n * 4, 0), w: n, h: n, x: 92.0, y: 188.0, k: 8.0 }
+    for y in 0..n { for x in 0..n {
+        let c = paint_there(kind, 92.0 + (x.to_f32() + 0.5) / 8.0, 188.0 + (y.to_f32() + 0.5) / 8.0)
+        for m in 0..3u64 { s.px[(y * n + x) * 4 + m] = (c[m] * c[3] * 255.0 + 0.5).to_u8() }
+        s.px[(y * n + x) * 4 + 3] = (c[3] * 255.0 + 0.5).to_u8()
+    } }
+    s
+}
+/// The value of a mesh at a place, or below zero where it has none.
+fn mesh_at(b: Vec<u8>, n: u64, m: u64, x: f32, y: f32) -> f32 {
+    let raw = (try std.compress.deflate.inflate_zlib(b, std.compress.deflate.Options { max_out: 100000000 })).ok() ?? []
+    let row = band(n, false)
+    let c = 5 + n
+    let v: Vec<u8> = Vec.filled(row, 0)
+    let at: u64 = 0
+    let found: f32 = -1.0
+    while at + row < raw.len() {
+        for k in 0..row { v[k] = ((v[k].to_u64() + raw[at + 1 + k].to_u64()) & 255).to_u8() }
+        at += row + 1
+        for i in 0..SIDE {
+            let a = i * 2 * c
+            let d = a + 3 * c
+            let x0 = (v[a + 1].to_u64() * 256 + v[a + 2].to_u64()).to_f32() / 8.0
+            let y0 = (v[a + 3].to_u64() * 256 + v[a + 4].to_u64()).to_f32() / 8.0
+            let x1 = (v[d + 1].to_u64() * 256 + v[d + 2].to_u64()).to_f32() / 8.0
+            let y1 = (v[d + 3].to_u64() * 256 + v[d + 4].to_u64()).to_f32() / 8.0
+            if x < x0 || x >= x1 || y < y0 || y >= y1 { continue }
+            let u = (x - x0) / (x1 - x0)
+            let w = (y - y0) / (y1 - y0)
+            let p = v[a + 5 + m].to_f32() * (1.0 - u) + v[a + 2 * c + 5 + m].to_f32() * u
+            let q = v[a + c + 5 + m].to_f32() * (1.0 - u) + v[d + 5 + m].to_f32() * u
+            found = p * (1.0 - w) + q * w
+        }
+    }
+    found
+}
+test "a gradient becomes a mesh that is nowhere more than two steps of 255 off" {
+    let t = square_from(painted_square(2), Cover {})
+    assert t.tones.over.len() == 0 && t.tint.over.len() == 0
+    for i in 0..30u64 {
+        let x = 97.0 + i.to_f32() * 3.1
+        let y = 194.0 + i.to_f32() * 2.9
+        let c = paint_there(2, x, y)
+        assert std.f32.abs(mesh_at(t.tones.base, 1, 0, x, y) - c[3] * 255.0) < 2.0
+        for m in 0..3u64 { assert std.f32.abs(mesh_at(t.tint.base, 3, m, x, y) - c[m] * 255.0) < 3.0 }
+    }
+    // Hardly any corners are needed for it.
+    assert t.tones.base.len() < 2000
+}
+test "a crisp edge becomes an outline with even paint on both sides, not a steep mesh" {
+    let t = square_from(painted_square(3), Cover {})
+    assert t.tones.clip.len() > 0 && t.tint.over.len() == 0
+    assert mesh_at(t.tones.base, 1, 0, 149.0, 240.0) < 0.5
+    assert std.f32.abs(mesh_at(t.tones.over, 1, 0, 150.4, 240.0) - paint_there(3, 151.0, 240.0)[3] * 255.0) < 3.0
+    // Away from the edge the lower mesh goes on alone.
+    assert std.f32.abs(mesh_at(t.tones.base, 1, 0, 170.0, 240.0) - paint_there(3, 170.0, 240.0)[3] * 255.0) < 2.0
+}
+/// The outlines of even paint as text.
+fn even_text(z: Skin) -> str { std.text.from_utf8(inflated(z.even)) ?? "" }
+test "two colours that meet crisply are two plain filled shapes and no mesh" {
+    let t = square_from(painted_square(4), Cover {})
+    assert t.tint.even.len() > 0 && t.tint.base.len() == 0 && t.tint.over.len() == 0 && t.tones.base.len() == 0
+    let s = even_text(t.tint)
+    assert s.contains("0.902 0.302 0.302 rg") && s.contains("0.302 0.659 0.302 rg")
+    assert t.tint.even.len() + t.tones.even.len() < 1000
+}
+test "nothing painted makes no shape, and a mask that cuts is turned round" {
+    assert square_from(painted_square(0), Cover {}).is_empty()
+    let z = strength_skin(painted_square(1), [32, 32, 800, 800], Cover {}, true)
+    assert z.base.len() == 0 && even_text(z).contains("0.2 g")
+}
+test "a soft edge gets no rim of another strength, and a far one keeps its own" {
+    // Full paint with an edge five pixels wide, and strength 200 far from it.
+    let w: u64 = 80
+    let f = Field { v: Vec.filled(w * w, 0), n: 1, wt: Vec.filled(w * w, 255), w: w, h: w }
+    for y in 0..w { for x in 0..w { f.v[y * w + x] = if x < 20 { 255 } else { if x < 24 { (255 - (x - 19) * 51).to_u8() } else { if x > 60 { 200 } else { 0 } } } } }
+    let v = strengths_of(f, [200, 255])
+    for x in 0..w { assert v[40 * w + x] == (if x < 22 { 255u8 } else { if x > 60 { 200 } else { 0 } }) }
+}
+test "solid paint goes far under the next square, a border only a little" {
+    let w: u64 = 160
+    let v: Vec<u8> = Vec.filled(w * w, 7)
+    for y in 0..60u64 { for x in 0..w { v[y * w + x] = 3 } }
+    let o = drawn(v, w, w, [32, 32, 128, 128])
+    assert o[100 * w + 32 - UNDER_NEXT] == 1 && o[60 * w + 28] == 1 && o[60 * w + 20] == 0
+}
+test "wet strokes that follow each other are one object" {
+    provide { Host, std.sys.Host } {
+        let a = App {}
+        a.reset()
+        let b = Brush { size: 40.0, mode: MODE_WATER }
+        for y in [100.0f32, 120.0] { let _ = a.add(Shape { paths: [Path { a: [Anchor { ..corner_at(pt(100.0, y)) }, Anchor { ..corner_at(pt(300.0, y)) }] }], brush: b }) }
+        let v = a.pieces(0)
+        assert v.len() == 1 && v[0].ids.len() == 2
+    }
+}
+test "soft grain between two strengths stays a mesh" {
+    let s = painted_square(1)
+    // Even paint with gentle hills all over: never steep, and none of it is one strength.
+    for y in 0..s.h { for x in 0..s.w {
+        let v = (200.0 + 24.0 * std.f32.sin(x.to_f32() * 0.35) * std.f32.sin(y.to_f32() * 0.35)).to_u8()
+        s.px[(y * s.w + x) * 4 + 3] = v
+    } }
+    let z = strength_skin(s, [32, 32, 800, 800], Cover {}, false)
+    assert z.even.len() == 0 && z.base.len() > 0
+}

@@ -1,0 +1,299 @@
+/// Illustrator files to go on with: every stroke a live line, with a brush of its own where ours is more than a line.
+namespace drawslop
+
+priv fn blank() -> App needs { Host } {
+    let a = App {}
+    a.presets = presets()
+    a.sync_dirty()
+    a.reset()
+    a
+}
+priv fn holds_it(v: Vec<u8>, s: str) -> bool { finds(v, 0, v.len(), s) is .Some(_) }
+priv fn times(v: Vec<u8>, s: str) -> u64 { (std.text.from_utf8(v.clone()) ?? "").split(s).len() - 1 }
+/// Whether every group that opens also closes.
+priv fn even_groups(v: Vec<u8>) -> bool {
+    let n: i64 = 0
+    for l in (std.text.from_utf8(v.clone()) ?? "").split("\n") {
+        if l == "u" || l == "%_u" { n += 1 }
+        if l == "U" || l == "%_U" { n -= 1 }
+        if n < 0 { return false }
+    }
+    n == 0
+}
+priv fn across(b: Brush, y: f32) -> Shape { Shape { paths: [Path { a: [corner_at(pt(100.0, y)), corner_at(pt(500.0, y))] }], brush: b } }
+priv fn ai_words(mut a: App, set: ExportSet) -> Vec<u8> needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    let j = a.pens_begin(set)
+    while a.pens_step(mut j) {}
+    let o = std.bytes.Bytes.new()
+    for q in a.stroke_blocks(j, set, a.export_area(set), a.doc.w, a.doc.h) { o.push_bytes(inflated(q)) }
+    std.bytes.Bytes.into_vec(move o)
+}
+priv fn rubber_of() -> Brush { Brush { size: 30.0, min_size: 1.0, mode: MODE_DAB, dab: Dab { tool: 3 } } }
+
+test "every stroke is one live line with its name, plain or not" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = blank()
+        let n: u64 = 0
+        for p in a.presets.clone() {
+            if p.b.mode == MODE_DAB && p.b.dab.tool == 3 { continue }
+            n += 1
+            let _ = a.add(across(p.b, 20.0 * n.to_f32()))
+        }
+        let w = ai_words(mut a, ExportSet { kind: OUT_AI, paper: false })
+        assert times(w, "\n%_N\n") + times(w, "\nS\n") == n
+        assert holds_it(w, "(Studio_Ink) ; (AI10_ArtUID)") && holds_it(w, "(Rough_Ink) ; (AI10_ArtUID)")
+        // Groups open and close as often.
+        assert even_groups(w) && holds_it(w, "%%EOF")
+    }
+}
+test "a flat nib is a calligraphic brush, and each brush is there once" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = blank()
+        let nib = Brush { size: 30.0, min_size: 1.0, round: 0.2, angle: 0.5 }
+        let _ = a.add(across(nib, 100.0))
+        let _ = a.add(across(Brush { size: 60.0, ..nib }, 200.0))
+        let w = ai_words(mut a, ExportSet { kind: OUT_AI })
+        assert times(w, "%AI8_BeginPluginObject\n(Adobe Calligraphic Brush Tool)\n") == 1
+        assert times(w, "(Adobe Calligraphic Brush Tool) /PluginObject ; (Brush)") == 2
+        assert holds_it(w, "20 /Real (Roundness)") && holds_it(w, "/Real (Angle)")
+        // The app cuts such a line off straight, so what a nib reaches past its ends is hidden.
+        assert times(w, "(Softness)") == 2
+    }
+}
+test "the ends of a flat nib are cut off, but never the stroke itself" {
+    let nib = Brush { size: 30.0, min_size: 1.0, round: 0.2 }
+    let line = paint_run(across(nib, 100.0).paths[0], nib)
+    let v = nib_ends(line, 15.0) ?? []
+    assert v.len() == 2
+    // From the end outward: nothing between 100 and 500 is covered.
+    for e in v { for q in e.q { for c in q.a { assert c.p.x < 100.01 || c.p.x > 499.99 } } }
+    // A line that comes back past its own beginning.
+    let hook = Path { a: [corner_at(pt(100.0, 100.0)), corner_at(pt(200.0, 100.0)), corner_at(pt(200.0, 140.0)), corner_at(pt(90.0, 140.0)), corner_at(pt(90.0, 60.0))] }
+    assert nib_ends(paint_run(hook, nib), 15.0).is_none()
+}
+test "artwork brushes bring their own artwork, stretched or repeated" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = blank()
+        a.art.push(Art { name: "Leafy", aspect: 4.0, parts: [to_part([[pt(-4.0, -1.0), pt(4.0, 0.0), pt(-4.0, 1.0)]], P {}, ART_Q, 1.0)] })
+        let b = Brush { size: 20.0, min_size: 1.0, mode: MODE_ART, tip: 5 + a.art.len() }
+        let _ = a.add(across(b, 100.0))
+        let _ = a.add(across(Brush { mode: MODE_PATTERN, ..b }, 200.0))
+        let w = ai_words(mut a, ExportSet { kind: OUT_AI })
+        assert times(w, "%AI8_BeginBrushPattern") == 2
+        assert times(w, "(Adobe ArtOnPath Brush Tool) /PluginObject") == 1 && times(w, "(Adobe PatternOnPath Brush Tool) /PluginObject") == 1
+    }
+}
+test "what is rubbed out is a mask on what was there, not on what came later" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = blank()
+        let ink = Brush { size: 10.0, min_size: 1.0 }
+        let _ = a.add(across(ink, 100.0))
+        let _ = a.add(across(rubber_of(), 100.0))
+        // This one is far away and may stay in the group; the next goes over the place that was rubbed out.
+        let _ = a.add(across(ink, 900.0))
+        assert times(ai_words(mut a, ExportSet { kind: OUT_AI }), "%_/Mask :") == 1
+        let _ = a.add(across(ink, 102.0))
+        let _ = a.add(across(rubber_of(), 900.0))
+        let w = ai_words(mut a, ExportSet { kind: OUT_AI })
+        assert times(w, "%_/Mask :") == 2 && even_groups(w)
+        // Nothing in a mask is drawn by Illustrator when it opens the file, so it has to look like something there.
+        assert !holds_it(w, "%_u\n%_U\n")
+    }
+}
+test "widths go along the line and end where it ends, for a piece that was cut too" {
+    let b = Brush { size: 20.0, min_size: 1.0, taper_in: 2.0, taper_out: 2.0 }
+    let q = across(b, 100.0).paths[0]
+    let r = paint_run(q, b)
+    let v = stops_of(r, 0.1)
+    assert v[0].0 == 0.0 && v[0].1 < 1.0 && v[v.len() - 1].0 == 1.0 && v[v.len() - 1].1 < 1.0
+    let half = sub_path(q, 0.5, 1.0)
+    let z = paint_run(half, b)
+    assert std.f32.abs(z[z.len() - 1].s - 200.0) < 1.0 && z[0].h > 9.0 && z[z.len() - 1].h < 1.0
+}
+test "a picture becomes outlines where they were, with few points when asked" {
+    let w: u64 = 120
+    let h: u64 = 40
+    let a: Vec<u8> = Vec.filled(w * h, 0)
+    for y in 10..30u64 { for x in 20..100u64 { a[y * w + x] = 255 } }
+    let v = trace_bits(a, w, h, 2.0, pt(5.0, 7.0), 500)
+    assert v.len() == 1 && v[0].op > 0.99 && v[0].q.len() == 1
+    let b = bounds(rings(Shape { paths: v[0].q.clone() }, 0.05))
+    assert std.f32.abs(b.0.x - 15.0) < 0.6 && std.f32.abs(b.1.x - 55.0) < 0.6 && std.f32.abs(b.0.y - 12.0) < 0.6 && std.f32.abs(b.1.y - 22.0) < 0.6
+    // Grain of single pixels.
+    for i in 0..a.len() { a[i] = if rand01(i) > 0.5 { 255 } else { 0 } }
+    assert anchors_of(trace_bits(a, w, h, 2.0, P {}, 300)) <= 400
+}
+test "texture that repeats goes on where it ended" {
+    let w: u64 = 50
+    let a: Vec<u8> = []
+    for x in 0..w { a.push((x * 4).to_u8()) }
+    let r = rejoined(a, w, 1, 10, 30, 8)
+    // The column after the last is the first again: 39 is followed by 40.
+    assert r.len() == 30 && r[0] == 160 && r[29] == 156
+}
+test "corners get rounded a little and everything else stays" {
+    let q = Path { a: [corner_at(pt(0.0, 0.0)), corner_at(pt(100.0, 0.0)), corner_at(pt(100.0, 100.0))] }
+    let e = eased_corners(q, 2.0)
+    assert e.a.len() == 4 && e.a[0].p.dist(pt(0.0, 0.0)) < 0.001 && e.a[3].p.dist(pt(100.0, 100.0)) < 0.001
+    assert e.a[1].p.dist(pt(98.0, 0.0)) < 0.2 && e.a[2].p.dist(pt(100.0, 2.0)) < 0.2
+    let far: f32 = 0.0
+    for s in flatten(e, 0.01, 8) { far = fmax(far, fmin(seg_dist(s.p, pt(0.0, 0.0), pt(100.0, 0.0)), seg_dist(s.p, pt(100.0, 0.0), pt(100.0, 100.0)))) }
+    assert far < 0.6
+}
+test "a file of older settings opens as editable strokes" {
+    let s = try std.json.decode<ExportSet>("{\"kind\":4,\"both\":true}")
+    assert (s.ok() ?? ExportSet { strokes: false }).strokes
+}
+test "strokes that run out thin get a brush without hairs past their ends, others keep the round end" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = blank()
+        let chalk = Brush { size: 20.0, min_size: 1.0, look: Look { mat: 2, rough: 0.2 } }
+        let thin = Brush { taper_in: 1.0, taper_out: 1.0, ..chalk }
+        assert thin_ends(across(chalk, 100.0)) == 0 && thin_ends(across(thin, 100.0)) == 3
+        let _ = a.add(across(thin, 100.0))
+        let _ = a.add(across(thin, 200.0))
+        let _ = a.add(across(chalk, 300.0))
+        let j = a.pens_begin(ExportSet { kind: OUT_AI })
+        assert j.kinds.len() == 2 && j.kinds[0].nose && j.kinds[0].tail && !j.kinds[1].nose && !j.kinds[1].tail
+        assert j.kinds[1].name == "${j.kinds[0].name}, full ends"
+    }
+}
+test "the message counts every stroke, and erasers apart" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = blank()
+        let _ = a.add(across(Brush { size: 10.0, min_size: 1.0 }, 100.0))
+        let _ = a.add(across(rubber_of(), 100.0))
+        assert a.pens_begin(ExportSet { kind: OUT_AI }).told().starts_with("2 strokes, 1 of them an eraser")
+    }
+}
+test "a group is one named group, also when something was rubbed out halfway in it" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = blank()
+        let ink = Brush { size: 10.0, min_size: 1.0 }
+        let v: Vec<u64> = []
+        v.push(a.add(across(ink, 100.0)))
+        v.push(a.add(across(ink, 104.0)))
+        v.push(a.add(across(rubber_of(), 100.0)))
+        // Painted over the rubbed out place: the mask has to end before it, in the middle of the group.
+        v.push(a.add(across(ink, 101.0)))
+        a.sel = [v[1], v[2], v[3]]
+        a.group_sel()
+        a.doc.layers[0].groups[0].name = "My dog"
+        let w = ai_words(mut a, ExportSet { kind: OUT_AI, paper: false })
+        // One mask on the line under the group and one in it.
+        assert even_groups(w) && times(w, "(My_dog) ; (AI10_ArtUID)") == 1 && times(w, "%_/Mask :") == 2 && times(w, "\nS\n") + times(w, "\n%_N\n") == 3
+        a.hide_group(a.doc.layers[0].groups[0].id, true)
+        let h = ai_words(mut a, ExportSet { kind: OUT_AI, paper: false })
+        assert even_groups(h) && !holds_it(h, "My_dog") && times(h, "\nS\n") + times(h, "\n%_N\n") == 1
+    }
+}
+test "a stroke is as strong in the file as by itself, also when it is cut by a space or only lies on paint" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = blank()
+        let b = Brush { size: 40.0, min_size: 1.0, look: Look { mat: 2, amount: 0.4 } }
+        let whole = a.add(across(b, 100.0))
+        // Kept in a space it hardly touches, and on paint that is not there.
+        let cut = a.add(Shape { area: [[pt(90.0, 95.0), pt(120.0, 95.0), pt(120.0, 105.0), pt(90.0, 105.0)]], seed: a.pool[whole].sh.seed, ..across(b, 100.0) })
+        let on = a.add(Shape { atop: true, seed: a.pool[whole].sh.seed, ..across(b, 100.0) })
+        let j = a.pens_begin(ExportSet { kind: OUT_AI })
+        while a.pens_step(mut j) {}
+        if j.strong.lookup(whole) is .Some(v) {
+            assert std.f32.abs((j.strong.lookup(cut) ?? 0.0) - v) < 0.03 && std.f32.abs((j.strong.lookup(on) ?? 0.0) - v) < 0.03
+        }
+    }
+}
+test "artwork that crosses itself is filled once, prints add up" {
+    let box = poly_path([pt(0.0, -5.0), pt(100.0, -5.0), pt(100.0, 5.0), pt(0.0, 5.0)])
+    let k = AiKind { how: LIVE_ART, bits: [AiBit { q: [move box], op: 0.5 }], long: 100.0, tall: 5.0, half: 5.0 }
+    // There and back over the same line.
+    let s = Shape { paths: [Path { a: [corner_at(pt(0.0, 0.0)), corner_at(pt(100.0, 0.0)), corner_at(pt(0.0, 0.0))] }], brush: Brush { size: 10.0, min_size: 1.0 } }
+    let once = laid_strength(laid_parts(k, s), 1.0)
+    assert once > 0.42 && once < 0.52
+    let dot = poly_path([pt(-5.0, -5.0), pt(5.0, -5.0), pt(5.0, 5.0), pt(-5.0, 5.0)])
+    let p = AiKind { how: LIVE_SCATTER, bits: [AiBit { q: [move dot], op: 0.1 }], long: 10.0, tall: 5.0, half: 5.0, gap: 0.2 }
+    let there = Shape { paths: [Path { a: [corner_at(pt(0.0, 0.0)), corner_at(pt(100.0, 0.0))] }], brush: s.brush }
+    let one = laid_strength(laid_parts(p, there), 1.0)
+    let two = laid_strength(laid_parts(p, s), 1.0)
+    assert one > 0.3 && two > one + 0.12
+}
+test "a line laid out straight is as long and as firm as it was" {
+    let q = Path { a: [Anchor { f: 0.2, ..corner_at(pt(0.0, 0.0)) }, Anchor { f: 0.9, ..corner_at(pt(30.0, 0.0)) }, corner_at(pt(30.0, 40.0))] }
+    let s = straightened(q, Brush { size: 10.0 })
+    assert s.a.len() == 3 && std.f32.abs(s.a[2].p.x - 70.0) < 0.1 && s.a[1].f == 0.9 && s.a[2].p.y == 0.0
+}
+priv fn square_at(x: f32) -> Path { Path { a: [corner_at(pt(x, 100.0)), corner_at(pt(x + 100.0, 100.0)), corner_at(pt(x + 100.0, 200.0)), corner_at(pt(x, 200.0))], closed: true } }
+test "gradients stay gradients: along and across a line, in a shape, and around a point" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = blank()
+        let two: Vec<Shade> = [Shade { at: 0.0, c: rgb(0xff0000) }, Shade { at: 1.0, c: Col { a: 0.5, ..rgb(0x0000ff) } }]
+        let _ = a.add(across(Brush { size: 20.0, min_size: 1.0, look: Look { mat: 7 } }, 50.0))
+        let _ = a.add(across(Brush { size: 20.0, min_size: 1.0, look: Look { mat: 8 } }, 80.0))
+        let _ = a.add(Shape { paths: [square_at(100.0)], fill: true, stroke: false, grad: Grad { kind: G_TURN, a: pt(150.0, 150.0), b: pt(200.0, 150.0), stops: two.clone() } })
+        let _ = a.add(Shape { paths: [square_at(300.0)], fill: true, stroke: false, flook: Look { mat: 7 } })
+        let w = ai_words(mut a, ExportSet { kind: OUT_AI, paper: false })
+        // The one that turns is one ring with colours along it, cut by the shape.
+        assert times(w, "1 /Int (BSGradStrokeType)") == 2 && times(w, "2 /Int (BSGradStrokeType)") == 1
+        assert times(w, "%AI5_BeginGradient: ") == 4 && holds_it(w, "\n4 Bn\n") && times(w, "\nh\nW\nn\n") == 1 && times(w, "\nq\n") == times(w, "\nQ\n")
+        assert times(w, "\n%_n\n") == 1 && even_groups(w)
+    }
+}
+test "an inside with a line is one object, each as strong as it was" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = blank()
+        let s = Shape { paths: [square_at(100.0)], fill: true, fc: Col { r: 1.0, a: 0.5 }, sc: Col { b: 1.0, a: 0.25 }, brush: Brush { size: 10.0, min_size: 1.0 } }
+        let _ = a.add(s.clone())
+        let w = ai_words(mut a, ExportSet { kind: OUT_AI, paper: false })
+        assert times(w, "\n%_n\n") == 1 && times(w, "(Fill) ; (AI10_ArtUID)") == 0
+        assert times(w, "/BlendStyle : 0 0.5 0 0 0 Xy") == 1 && times(w, "/BlendStyle : 0 0.25 0 0 0 Xy") == 1
+        // With a hole in it there are two.
+        let _ = a.add(Shape { paths: [square_at(300.0), square_at(320.0)], ..s })
+        assert times(ai_words(mut a, ExportSet { kind: OUT_AI, paper: false }), "(Fill) ; (AI10_ArtUID)") == 1
+    }
+}
+test "locked and hidden layers and groups are that in Illustrator too" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = blank()
+        let ink = Brush { size: 10.0, min_size: 1.0 }
+        let v: Vec<u64> = []
+        for i in 0..4u64 { v.push(a.add(across(ink, 100.0 + i.to_f32() * 40.0))) }
+        a.sel = [v[0], v[1]]
+        a.group_sel()
+        a.sel = [v[2], v[3]]
+        a.group_sel()
+        a.doc.layers[0].groups[0].lock = true
+        a.doc.layers[0].locked = true
+        a.hide_group(a.doc.layers[0].groups[1].id, true)
+        let w = ai_words(mut a, ExportSet { kind: OUT_AI, paper: false, hidden: true })
+        assert holds_it(w, "\n1 1 0 1 0 0 1") && times(w, "\n1 A\nu\n0 A\n") == 1 && times(w, "\n1 Xw\nu\n0 Xw\n") == 1
+        assert even_groups(w) && times(w, "\nS\n") + times(w, "\n%_N\n") == 4
+        // Without hidden things only what shows goes along.
+        let h = ai_words(mut a, ExportSet { kind: OUT_AI, paper: false })
+        assert times(h, "\nS\n") + times(h, "\n%_N\n") == 2 && !holds_it(h, "\n1 Xw\n")
+    }
+}
+test "a name that begins with a digit does not stop the file from opening" {
+    assert ai_name("3") == "_x33_" && ai_name("2 eyes") == "_x32__eyes" && ai_name("Dog 3") == "Dog_3" && ai_name("-1 (a)") == "_x2D_1__x28_a_x29_"
+}
+test "every brush in the file has a name of its own, or Illustrator does not open it" {
+    let j = StrokeJob {}
+    for n in ["Grit", "Grit 2", "Grit", "grit", "Grit 2", "", ""] { j.kinds.push(AiKind { name: n.clone() }) }
+    j.name_apart()
+    let v: Vec<str> = []
+    for k in j.kinds { v.push(k.name.lower()) }
+    for i in 0..v.len() { for k in 0..i { assert v[i] != v[k] } }
+    assert j.kinds[0].name == "Grit" && j.kinds[1].name == "Grit 2" && j.kinds[2].name == "Grit (2)"
+}
+test "a very grainy picture keeps to its number of points, however fine the grain is" {
+    let w: u64 = 1800
+    let h: u64 = 160
+    let seed: u32 = 7
+    let a: Vec<u8> = Vec.filled(w * h, 0)
+    for i in 0..a.len() {
+        seed = (seed * 1103 + 12345) % 65521
+        a[i] = if seed % 3 == 0 { 255 } else { (seed % 90).to_u8() }
+    }
+    for most in [800u64, 1200, 3700] {
+        let n = anchors_of(trace_bits(a, w, h, 2.0, P {}, most))
+        assert n > most / 3 && n <= most
+    }
+}

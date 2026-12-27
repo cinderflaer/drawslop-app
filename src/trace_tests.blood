@@ -1,0 +1,153 @@
+namespace drawslop
+
+/// A picture made by a rule: straight colour 0..255 and strength 0..1 for each pixel.
+priv fn picture(w: u64, h: u64, k: f32, kind: u64) -> Shot {
+    let s = Shot { px: Vec.filled(w * h * 4, 0), w: w, h: h, x: 10.0, y: 20.0, k: k }
+    for y in 0..h {
+        for x in 0..w {
+            let p = pt(x.to_f32() + 0.5, y.to_f32() + 0.5)
+            let r = p.dist(pt(w.to_f32() * 0.5, h.to_f32() * 0.5))
+            let c = Col { r: 200.0, g: 40.0, b: 30.0 }
+            // 0 a crisp disc, 1 a soft disc, 2 a crisp disc of two colours, 3 a ring
+            let a = match kind {
+                1 => clampf(1.2 - r / 30.0, 0.0, 1.0)
+                3 => clampf(30.5 - r, 0.0, 1.0) * clampf(r - 14.5, 0.0, 1.0)
+                _ => clampf(30.5 - r, 0.0, 1.0)
+            }
+            if kind == 2 && p.x > w.to_f32() * 0.5 { c = Col { r: 20.0, g: 60.0, b: 220.0 } }
+            let i = (y * w + x) * 4
+            s.px[i] = (c.r * a + 0.5).to_u8()
+            s.px[i + 1] = (c.g * a + 0.5).to_u8()
+            s.px[i + 2] = (c.b * a + 0.5).to_u8()
+            s.px[i + 3] = (255.0 * a + 0.5).to_u8()
+        }
+    }
+    s
+}
+priv fn traced(s: Shot, how: u64) -> (str, u64) {
+    let o = std.bytes.Bytes.new()
+    let n = put_shot(mut o, s, detail_of(how), "Stroke-1", "")
+    (o.to_str() ?? "", n)
+}
+priv fn covered(v: Shape) -> f32 {
+    let a: f32 = 0.0
+    for r in rings(v, 0.02) { a += area(r) }
+    std.f32.abs(a)
+}
+priv fn count_of(s: str, what: str) -> u64 { s.split(what).len() - 1 }
+
+test "a crisp disc becomes one path of the right size and place" {
+    let t = traced(picture(80, 80, 2.0, 0), 1)
+    assert t.1 == 1
+    assert count_of(t.0, "<path") == 1
+    assert !t.0.contains("opacity")
+    let v = import_svg(t.0)
+    assert v.len() == 1
+    assert std.f32.abs(v[0].fc.r - 0.784) < 0.01
+    // 30 pixels are 15 units, around 30, 40.
+    assert std.f32.abs(covered(v[0]) - 706.9) < 9.0
+    let b = bounds(rings(v[0], 0.02))
+    assert b.0.dist(pt(15.0, 25.0)) < 0.35 && b.1.dist(pt(45.0, 55.0)) < 0.35
+}
+test "a hole stays a hole" {
+    let t = traced(picture(80, 80, 2.0, 3), 1)
+    let v = import_svg(t.0)
+    assert v.len() == 1 && v[0].paths.len() == 2
+    let r = rings(v[0], 0.02)
+    assert area(r[0]) * area(r[1]) < 0.0
+    assert std.f32.abs(covered(v[0]) - 706.9 + 176.7) < 10.0
+}
+test "a soft disc is a stack of one colour, each shape inside the last" {
+    let t = traced(picture(100, 100, 2.0, 1), 1)
+    assert t.1 > 4
+    assert count_of(t.0, "fill=\"#") == 1
+    let v = import_svg(t.0)
+    let was: f32 = 1.0e9
+    for s in v {
+        let a = covered(s)
+        assert a < was
+        was = a
+    }
+}
+test "nested strengths add up to the tones they stand for" {
+    let v: Vec<f32> = [40.0, 100.0, 180.0, 255.0]
+    let ops = stack_ops(v)
+    let left: f32 = 1.0
+    for k in 0..4u64 {
+        left = left * (1.0 - ops[k])
+        assert std.f32.abs((1.0 - left) * 255.0 - v[k]) < 0.01
+    }
+}
+test "tones follow the picture: one for ink, many for a wash" {
+    let ink: Vec<f32> = Vec.filled(256, 0.0)
+    ink[255] = 5000.0
+    ink[120] = 5.0
+    let a = tones(ink, 12, 5.0)
+    assert a.len() == 1 && a[0] == 255.0
+    let wash: Vec<f32> = Vec.filled(256, 10.0)
+    let b = tones(wash, 40, 5.0)
+    assert b.len() > 8 && b.len() < 30
+    let none: Vec<f32> = Vec.filled(256, 0.0)
+    assert tones(none, 12, 5.0).len() == 0
+}
+test "two colours leave no gap: the first reaches under the second" {
+    let s = picture(80, 80, 2.0, 2)
+    let t = traced(s, 1)
+    assert t.1 == 2
+    let v = import_svg(t.0)
+    assert v.len() == 2
+    // Apart they cover more than the disc, by a strip along the border between them.
+    let sum = covered(v[0]) + covered(v[1])
+    assert sum > 706.9 + 12.0 && sum < 706.9 + 50.0
+    for y in 0..20u64 {
+        let p = pt(30.0, 31.0 + y.to_f32() * 0.9)
+        for j in 0..9u64 {
+            let q = pt(p.x - 0.8 + j.to_f32() * 0.2, p.y)
+            assert inside_all(rings(v[0], 0.02), q) || inside_all(rings(v[1], 0.02), q)
+        }
+    }
+}
+test "paint laid over what was there, and paint taken away" {
+    let under = picture(80, 80, 2.0, 0)
+    let now = picture(80, 80, 2.0, 2)
+    let r = lay_over(mut now, under)
+    // Along the soft rim a colour cannot be swapped by laying more over it, but that is a thread.
+    assert r.0 * 10 < r.1 && r.1 > 1200 && r.1 < 1600
+    // Only the changed half is left.
+    assert now.px[(40 * 80 + 30) * 4 + 3] == 0 && now.px[(40 * 80 + 50) * 4 + 3] == 255
+    let less = picture(80, 80, 2.0, 3)
+    let q = lay_over(mut less, under)
+    assert q.0 * 2 > q.1
+}
+priv fn dabbed(x: f32, y: f32, tool: u64, blend: u64) -> Shape {
+    Shape { paths: [Path { a: [Anchor { w: 10.0, ..corner_at(pt(x, y)) }, Anchor { w: 10.0, ..corner_at(pt(x + 100.0, y)) }] }], brush: Brush { size: 20.0, mode: MODE_DAB, dab: Dab { tool: tool, blend: blend } } }
+}
+test "strokes stay apart unless they mix" {
+    provide { Host, std.sys.Host } {
+        let a = App {}
+        a.sync_dirty()
+        a.reset()
+        let _ = a.add(dabbed(100.0, 100.0, 0, 0))
+        let _ = a.add(dabbed(100.0, 105.0, 0, 1))
+        let _ = a.add(dabbed(100.0, 110.0, 2, 0))
+        let _ = a.add(dabbed(150.0, 112.0, 1, 0))
+        let _ = a.add(dabbed(100.0, 400.0, 2, 0))
+        let _ = a.add(dabbed(100.0, 100.0, 3, 0))
+        let v = a.pieces(0)
+        assert v.len() == 4
+        assert v[0].way == .Alone && v[1].way == .Alone
+        assert v[2].way == .Mixed && v[2].ids.len() == 2
+        assert v[3].ids.len() == 1
+        // The eraser is carried by what it touches and is no object itself.
+        assert v[0].wipes.len() == 1 && v[2].wipes.len() == 1 && v[3].wipes.len() == 0
+        assert way_of(Shape { brush: Brush {} }) == .Plain
+    }
+}
+test "a painted piece becomes a png that says what it holds" {
+    let s = Shot { px: [255, 0, 0, 255, 0, 64, 0, 128], w: 2, h: 1 }
+    let p = png_of(s)
+    assert p[1] == 'P' && p[2] == 'N' && p[3] == 'G' && p[19] == 2 && p[23] == 1 && p[25] == 6
+    // The well-known check number of an empty end.
+    let n = p.len()
+    assert p[n - 4] == 0xae && p[n - 3] == 0x42 && p[n - 2] == 0x60 && p[n - 1] == 0x82
+}

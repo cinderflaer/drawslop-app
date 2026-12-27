@@ -1,0 +1,409 @@
+/// Photoshop's own brush model, so imported brushes move the way they do there. Every setting is worked out
+/// per dab from the path, the pen and a fixed random sequence; nothing here is a picture of a stroke.
+namespace drawslop
+
+/// What steers a setting (0 off, 1 fade, 2 pressure, 3 tilt, 4 wheel, 5 rotation, 6 initial direction, 7 direction),
+/// how much it varies by itself, and how low it may go.
+@derive(Copy, std.Json)
+pub struct Ctl { c: u64 = 0, n: f32 = 25.0, jit: f32 = 0.0, min: f32 = 0.0 }
+/// Settings that belong to one of the two tips. hard is -1 for a sampled tip, else the hardness of a round one.
+/// wide is a sampled tip's width over its height (0 not known, taken as square).
+@derive(Copy, std.Json)
+pub struct PsTip { hard: f32 = -1.0, fx: bool = false, fy: bool = false, scat: f32 = 0.0, sc: Ctl = Ctl {}, both: bool = false, cnt: Ctl = Ctl {}, wide: f32 = 0.0 }
+@derive(Copy, std.Json)
+pub struct Ps {
+    size: Ctl = Ctl {}, tscale: f32 = 2.0, ang: Ctl = Ctl {}, rnd: Ctl = Ctl {}, fx: bool = false, fy: bool = false
+    op: Ctl = Ctl {}, fl: Ctl = Ctl {}, wet: Ctl = Ctl {}, mix: Ctl = Ctl {}
+    // Texture: mode, on every tip or on the finished stroke, inverted, and what steers its depth
+    tmode: u64 = 0, each: bool = true, inv: bool = false, dep: Ctl = Ctl {}
+    fgbg: Ctl = Ctl {}, hue: f32 = 0.0, sat: f32 = 0.0, bri: f32 = 0.0, pur: f32 = 0.0, ceach: bool = true
+    a: PsTip = PsTip {}, b: PsTip = PsTip {}, dflip: bool = false, noise: bool = false, wetedge: bool = false
+    // The pencil tool: every dab has a hard edge
+    pencil: bool = false
+    // How wide the tip itself draws with no pressure and with full pressure: a crayon's point spreads, an airbrush comes closer
+    thin: f32 = 1.0, press: f32 = 1.0
+    // A spray: the tip is thrown as separate drops this share of its width, somewhere inside the tip; loose is 1 for a soft
+    // one that is thickest in the middle, 0 for one that fills its circle evenly
+    drop: f32 = 0.0, loose: f32 = 0.0
+    // Set while drawing a stroke with width points of its own: they hold the size already
+    own: bool = false
+}
+pub const TEXMODES: [str; 10] = ["Multiply", "Subtract", "Darken", "Overlay", "Colour dodge", "Colour burn", "Linear burn", "Hard mix", "Linear height", "Height"]
+pub const CONTROLS: [str; 8] = ["Off", "Fade", "Pen pressure", "Pen tilt", "Stylus wheel", "Rotation", "Initial direction", "Direction"]
+
+/// How far the steering input is open, 0..1. A pen without tilt counts as fully tilted, as in Photoshop.
+fn steer(c: Ctl, e: R, i: f32) -> f32 {
+    match c.c {
+        1 => fmax(0.0, 1.0 - i / fmax(c.n, 1.0))
+        2 => e.f
+        3 => {
+            let l = e.t.len()
+            if l < 0.001 { 1.0 } else { fmin(l, 1.0) }
+        }
+        _ => 1.0
+    }
+}
+fn varied(c: Ctl, e: R, i: f32, r: f32) -> f32 { (if c.c == 0 { 1.0 } else { mixf(c.min, 1.0, steer(c, e, i)) }) * (1.0 - c.jit * r) }
+// How settings vary was read off Photoshop's own stroke preview while its jitter sliders moved (Photoshop 2023, on video):
+// size only ever shrinks, roundness swings both ways and bounces off its ends, opacity swings by a share of itself.
+/// Swings v by up to j either way; past 0 or 1 it turns back.
+pub fn swing(v: f32, j: f32, r: f32) -> f32 {
+    let q = std.f32.abs(v + j * (r * 2.0 - 1.0))
+    if q > 1.0 { 2.0 - q } else { q }
+}
+/// Swings v within a band as wide as its share j, moved down where it would pass 1.
+pub fn sway(v: f32, j: f32, r: f32) -> f32 { fmin(1.0, v * (1.0 + j * 0.5)) - v * j * (1.0 - r) }
+/// Size varies the same way, measured on 51 halftone brushes: between v less and v more its own share j, never past full size.
+pub fn size_in(v: f32, j: f32, r: f32) -> f32 { mixf(v * (1.0 - j), fmin(1.0, v * (1.0 + j)), r) }
+fn led(c: Ctl, e: R, i: f32) -> f32 { if c.c == 0 { 1.0 } else { mixf(c.min, 1.0, steer(c, e, i)) } }
+/// The shorter side of a tip as a share of its longer one, once squashed. Spacing is measured in it.
+pub fn short_side(o: PsTip, round: f32) -> f32 {
+    let q = if o.hard >= 0.0 || o.wide <= 0.0 { 1.0 } else { o.wide }
+    clampf(fmin(fmin(1.0, q), fmin(1.0, 1.0 / q) * round), 0.02, 1.0)
+}
+/// Whether the path turns a corner between its points k and k + 1, and which way it runs there. A corner turns at once, and there and back again is no blur.
+fn bend_at(r: [R], k: u64) -> (bool, P) {
+    if k + 1 >= r.len() { return (false, P {}) }
+    let way = r[k + 1].p.sub(r[k].p).unit()
+    if way.len() < 0.5 || (r[k].d.dot(way) > 0.94 && r[k + 1].d.dot(way) > 0.94) { (false, P {}) } else { (true, way) }
+}
+/// Which way a stroke sets off: the first pixels of a pen line are mostly tremor.
+pub fn sets_off(r: [R], size: f32, u: f32) -> (P, f32) {
+    let far = clampf(size * 0.08, 1.5 * u, 6.0 * u)
+    for k in 1..r.len() { if r[k].s >= far || k + 1 == r.len() { return (r[k].p.sub(r[0].p).unit(), fmin(far, r[k].s)) } }
+    (pt(1.0, 0.0), 0.0)
+}
+/// How closely the pressure of a finished stroke follows the pen. Each dab's size decides where the next one lands, so brushes with separate
+/// marks (scattered, or far apart) need it closest, or all of them would shift when the pen lifts.
+pub fn dab_fit(b: Brush) -> f32 {
+    let .Some(p) = b.dab.ps else { return 0.08 }
+    let apart = p.a.scat > 0.0 || p.ang.jit > 0.0 || p.size.jit > 0.0 || b.dab.main.spacing >= 0.12
+    if (p.size.c == 2 || p.size.c == 3) && apart { 0.0005 } else { 0.004 }
+}
+/// Round tips reach past their nominal edge when they are soft.
+pub const HARD_REACH: f32 = 1.72
+/// Where a dab may sit at most, in units of the brush size: the stroke's box and mixing cells are sized for it.
+fn lay_ps(mut m: Mesh, r: [R], b: Brush, t: Tip, p: Ps, o: PsTip, id: u32, seed: u64, kind: u32) {
+    let from = m.v.len()
+    let w = Roll {}
+    lay_ps_on(mut m, r, b, t, p, o, id, seed, kind, mut w, r[r.len() - 1].s)
+    if m.v.len() > from { m.segs.push(Seg { kind: kind, start: from, count: m.v.len() - from, cost: (w.area / 256.0).to_u32(), row: id }) }
+}
+/// The same from where `w` is, as far as `end`.
+pub fn lay_ps_on(mut m: Mesh, r: [R], b: Brush, t: Tip, p: Ps, o: PsTip, id: u32, seed: u64, kind: u32, mut w: Roll, end: f32) {
+    // Most strokes are laid by a brush that throws nothing about: they get the same loop with all of that left out by the compiler.
+    if !just_paints(b, p, kind) { return lay_ps_as(AnyLay {}, mut m, r, b, t, p, o, id, seed, kind, mut w, end) }
+    if lays_plain(p, o) { lay_ps_as(PlainLay {}, mut m, r, b, t, p, o, id, seed, kind, mut w, end) } else { lay_ps_as(PaintLay {}, mut m, r, b, t, p, o, id, seed, kind, mut w, end) }
+}
+/// Paint, no drops, no second tip, no pencil on its side, no larger than the brush was made, not cut.
+fn just_paints(b: Brush, p: Ps, kind: u32) -> bool {
+    let cut = if b.cut is .Some(c) { c.win } else { false }
+    !cut && !p.own && p.drop == 0.0 && kind != K_DUAL && b.dab.tool != 1 && b.dab.tool != 2 && b.lead <= 0.0 && b.unit() <= 1.0
+}
+/// And nothing at random but mirroring and the colour's tag.
+fn lays_plain(p: Ps, o: PsTip) -> bool {
+    let still = p.size.jit == 0.0 && p.ang.jit == 0.0 && p.rnd.jit == 0.0 && p.op.jit == 0.0 && p.fl.jit == 0.0 && p.dep.jit == 0.0 && p.fgbg.jit == 0.0 && o.cnt.jit == 0.0
+    still && o.scat == 0.0 && !o.both && o.cnt.c == 0 && p.fgbg.c == 0 && p.rnd.c == 0 && (p.size.c == 0 || p.size.c == 2)
+}
+/// Which of the three it is, as a type: the compiler then makes the loop three times, and each knows its answers beforehand.
+trait LayKind {
+    fn is_plain(k: Self) -> bool
+    fn is_paint(k: Self) -> bool
+}
+@derive(Copy) struct PlainLay {}
+@derive(Copy) struct PaintLay {}
+@derive(Copy) struct AnyLay {}
+impl LayKind for PlainLay {
+    @inline fn is_plain(k: Self) -> bool { true }
+    @inline fn is_paint(k: Self) -> bool { true }
+}
+impl LayKind for PaintLay {
+    @inline fn is_plain(k: Self) -> bool { false }
+    @inline fn is_paint(k: Self) -> bool { true }
+}
+impl LayKind for AnyLay {
+    @inline fn is_plain(k: Self) -> bool { false }
+    @inline fn is_paint(k: Self) -> bool { false }
+}
+fn lay_ps_as<K: LayKind>(how: K, mut m: Mesh, r: [R], b: Brush, t: Tip, p: Ps, o: PsTip, id: u32, seed: u64, kind: u32, mut w: Roll, end: f32) {
+    let plain = how.is_plain()
+    let paint = how.is_paint()
+    // Said again what just_paints and lays_plain have seen, so that it is known where it is used.
+    let p = if plain { Ps { size: Ctl { jit: 0.0, ..p.size }, ang: Ctl { jit: 0.0, ..p.ang }, rnd: Ctl { c: 0, jit: 0.0, ..p.rnd }, op: Ctl { jit: 0.0, ..p.op }, fl: Ctl { jit: 0.0, ..p.fl }, dep: Ctl { jit: 0.0, ..p.dep }, fgbg: Ctl { c: 0, jit: 0.0, ..p.fgbg }, drop: 0.0, own: false, ..p } } else { if paint { Ps { drop: 0.0, own: false, ..p } } else { p } }
+    let o = if plain { PsTip { scat: 0.0, both: false, cnt: Ctl { c: 0, jit: 0.0, ..o.cnt }, ..o } } else { o }
+    let two = !paint && kind == K_DUAL
+    let len = r[r.len() - 1].s
+    let full = b.size * 0.5 * t.size
+    // What a pixel was at the size the brush was made at. Photoshop counts in whole pixels, which makes its small brushes paler and coarser.
+    let one = b.unit()
+    let reach: f32 = if o.hard >= 0.0 { HARD_REACH } else { 512.0 / 500.0 }
+    if !w.on {
+        let q = sets_off(r, b.size, one)
+        w = Roll { on: true, s: r[0].s, s0: r[0].s, off: q.0, far: q.1 }
+    }
+    let s = w.s
+    let k = w.k
+    let i = w.i
+    let area = w.area
+    let salt: u64 = if two { 977 } else { 0 }
+    let first = (w.off, w.far)
+    let start = std.f32.atan2(first.0.y, first.0.x)
+    let short = short_side(o, t.round)
+    let run = w.run
+    let state = w.state
+    let mixing = !paint && !two && (b.dab.tool == 1 || b.dab.tool == 2)
+    let floor = if b.at <= 0.0 { 0.0 } else { if mixing { 0.1 } else { fmin(0.25, b.size * 0.05) } }
+    let at_k = std.u64.MAX
+    let corner = (false, P {})
+    // The same sums return dab after dab.
+    let k_dir = Again {}
+    let k_lean = Again {}
+    let k_split = Again {}
+    let k_floor = Again {}
+    let k_fill = Again {}
+    let k_left = Again {}
+    let k_thin = Again {}
+    let row_tag = std.f32.floor(rand01(seed + 5) * 4095.0)
+    let steady = o.hard < 0.0 && o.scat < 0.02 && !two && p.ang.jit < 0.02 && p.size.jit < 0.1
+    let jx: u32 = if (if two { p.dflip } else { p.fx }) { 1 } else { 0 }
+    let jy: u32 = if (if two { p.dflip } else { p.fy }) { 1 } else { 0 }
+    let always_x: u32 = if o.fx { 1 } else { 0 }
+    let always_y: u32 = if o.fy { 1 } else { 0 }
+    // Only a pencil can lie on its side.
+    let lying = !paint && !mixing && b.lead > 0.0
+    let ways = p.ang.c == 7 || steady || o.scat != 0.0 || b.lead > 0.0
+    // A piece of a cut line lies where it lay in the whole one, so the steps before it are counted, but not worked out; behind it nothing comes.
+    let stop: f32 = if b.cut is .Some(c) { if c.win && b.lead <= 0.0 { c.to } else { 1.0e30 } } else { 1.0e30 }
+    let quick = r.len() > 1 && !lying && (two || p.size.jit == 0.0) && (one <= 1.0 || mixing)
+    while s <= end && i < 60000 {
+        let e = on_way(r, s, mut k)
+        if !paint && e.g > stop { break }
+        let seen = paint || shows(b, e.g)
+        if quick && !seen {
+            walk_ps(r, b, t, p, two, mixing, one, short, full, floor, end, stop, mut s, mut k, mut i, mut run, mut state)
+            continue
+        }
+        // Which way the path runs is the same for all dabs between two of its points, where it turns a corner; else it bends along, if anybody asks.
+        if s - w.s0 < first.1 { e.d = first.0 } else { if seen || lying {
+            if k != at_k {
+                at_k = k
+                corner = bend_at(r, k)
+            }
+            e.d = if corner.0 { corner.1 } else { if ways { if r.len() > 1 { e.d.unit() } else { e.d } } else { pt(1.0, 0.0) } }
+        } }
+        let n = i.to_f32()
+        // The width along the path can still be edited by hand; it scales what Photoshop would have drawn.
+        let own = e.h / fmax(b.size * 0.5, 0.001)
+        // Set to pen tilt, the size still follows the pressure in Photoshop (four of its brushes taper that way); tilt works on the height below.
+        let by_pen = if p.size.c == 0 { 1.0 } else { mixf(p.size.min, 1.0, if p.size.c == 3 { e.f } else { steer(p.size, e, n) }) }
+        let held = p.own && (p.size.c == 2 || p.size.c == 3)
+        let ctl = if two || held { 1.0 } else { by_pen }
+        // What the width would be without the pen, for the parts that never followed it.
+        let bare = if held { clampf(own / fmax(by_pen, 0.02), 0.0, fmax(own, 1.0)) } else { own }
+        // Tilt scale stretches the tip's height, before it is turned.
+        let tall = if !two && !mixing && p.size.c == 3 { mixf(1.0, clampf(p.tscale, 0.05, 2.0), fmin(e.t.len(), 1.0)) } else { 1.0 }
+        let tip = if two { full * bare } else { full * own * mixf(p.thin, p.press, e.f) }
+        let h = tip * ctl
+        let spray = !two && !mixing && p.drop > 0.0
+        let z0 = (seed + salt) * 104729 + i * 257
+        let cnt = clampf(t.count, 1.0, 16.0) * (if o.cnt.c == 0 { 1.0 } else { steer(o.cnt, e, n) })
+        let per = clampf(std.f32.round(cnt * (1.0 - o.cnt.jit * rand_if(o.cnt.jit, z0))), 1.0, 16.0).to_u64()
+        // The very first dab comes alone.
+        if i == 0 { per = 1 }
+        // Copies that would lie exactly on each other are one stronger dab.
+        let pile = 1.0
+        if o.scat <= 0.0 && !spray && (if two { o.hard >= 0.0 && t.round > 0.99 } else { p.ang.jit <= 0.0 && p.size.jit <= 0.0 && p.rnd.jit <= 0.0 }) {
+            pile = per.to_f32()
+            per = 1
+        }
+        // Drawn larger than its home, those pixels would show as steps: more dabs take their place, each as much weaker.
+        let split = 1.0
+        if !paint && one > 1.0 && !mixing {
+            split = clampf(std.f32.ceil(fmin(one, one / fmax(h * 2.0 * short * t.spacing, h * 0.03))), 1.0, 12.0)
+            if split > 1.0 {
+                let left = 1.0 - clampf(t.flow * (if two { 1.0 } else { led(p.fl, e, n) }), 0.0, 1.0)
+                if left > 0.0 { split = fewer_dabs(k_left.ln(left), split, LN_97) }
+            }
+        }
+        let wide = h
+        let laid = if lying { b.side(e.t) } else { Laid {} }
+        // The second tip has to reach as far as the first, but it is there for its grain and loses no paint.
+        if two { laid = Laid { long: 1.0 + (laid.long - 1.0) * b.dab.main.size / fmax(t.size, 0.01), tone: 1.0, push: 1.0, ..laid } }
+        let sp = laid.spread(full * 2.0, t.spacing * short)
+        // Which side of the tip lies along the lead: the way Photoshop turns it, else its longer one.
+        let upend = p.ang.c == 3 || (o.wide > 0.0 && o.wide < 0.9)
+        // Directions only where they are used: they are slow to work out.
+        let dir = if seen && (p.ang.c == 7 || steady) { k_dir.turn(e.d) } else { 0.0 }
+        let lean = if seen && (p.ang.c == 3 || sp.turn > 0.0) { k_lean.turn(e.t) } else { 0.0 }
+        for c in 0..per * sp.many {
+            let z = if c < 16 { z0 + c * 16 + 1 } else { z0 + c * 100019 }
+            let q = if two { h } else { fmax(tip * size_in(ctl, p.size.jit, 1.0 - rand_if(p.size.jit, z)), if p.size.jit > 0.001 { full * bare * p.size.min } else { 0.0 }) }
+            // Of several copies the smallest sets how far the next dab is.
+            if c == 0 || q < wide { wide = q }
+            if !seen {
+                if spray { wide = full * own }
+                if two || p.size.jit == 0.0 { break }
+                continue
+            }
+            let g = 0.0 - t.angle
+            let round = t.round
+            // Measured in Photoshop 2026: every dab of the second tip lands turned any way round, whatever the settings say.
+            if two { g += rand01(z + 1) * 6.2831853 } else {
+                g += p.ang.jit * (rand_if(p.ang.jit, z + 1) - 0.5) * 12.5663706
+                match p.ang.c {
+                    1 => g += 6.2831853 * fmin(1.0, n / fmax(p.ang.n, 1.0))
+                    2 => g += 6.2831853 * e.f
+                    // Measured with poses: a tip lies square across the way the pen leans.
+                    3 => if e.t.len() > 0.001 { g += lean - 1.5707963 }
+                    6 => g += start
+                    7 => g += dir
+                    _ => {}
+                }
+                round = t.round * tall * fmax(swing(led(p.rnd, e, n), p.rnd.jit, rand_if(p.rnd.jit, z + 2)), if p.rnd.c == 0 && p.rnd.jit > 0.001 { p.rnd.min } else { 0.0 })
+            }
+            // Mirrored or not, as a bit: a toss of a coin is the one thing a processor cannot guess, and every wrong guess costs it a dab's worth of time.
+            let fx = (coin(z + 3) & jx) ^ always_x
+            let fy = (coin(z + 4) & jy) ^ always_y
+            let sc = o.scat * (if o.sc.c == 0 { 1.0 } else { steer(o.sc, e, n) }) * q
+            // Measured: across the path dabs spread evenly, and the first one stays on it. On both axes any way out and any distance
+            // up to the edge are as likely, so dabs crowd towards the middle.
+            let at = e.p
+            if o.both {
+                let far = rand01(z + 5) * sc
+                let turn = rand01(z + 6) * 6.2831853
+                at = at.add(pt(std.f32.cos(turn) * far, std.f32.sin(turn) * far))
+            } else { if i > 0 { at = at.add(e.d.perp().mul((rand_if(sc, z + 5) * 2.0 - 1.0) * sc)) } }
+            if spray {
+                let far = std.f32.pow(rand01(z + 12), mixf(0.5, 1.0, p.loose)) * q * (1.0 + p.loose * 0.3)
+                let turn = rand01(z + 13) * 6.2831853
+                at = at.add(pt(std.f32.cos(turn) * far, std.f32.sin(turn) * far))
+                q = full * own * p.drop
+                wide = full * own
+            }
+            let op = if two { 1.0 } else { sway(led(p.op, e, n), p.op.jit, rand_if(p.op.jit, z + 7)) }
+            let fl = t.flow * (if two { 1.0 } else { sway(led(p.fl, e, n), p.fl.jit, rand_if(p.fl.jit, z + 8)) })
+            // Dabs less than a pixel wide still land a pixel apart, so the line pales.
+            if !mixing { fl = fl * fmin(1.0, q * 2.0 / one) }
+            // Where dabs would lie closer than anybody can see, one does the work of a few.
+            let due = fmax(q * 2.0 * short * t.spacing, one)
+            if split > 1.0 { fl = as_one(mut k_split, fl, 1.0 / split) }
+            if due < floor && !mixing { fl = as_one(mut k_floor, fl, floor / due) }
+            if pile > 1.0 { fl = 1.0 - whole_pow(1.0 - clampf(fl, 0.0, 1.0), pile.to_u64()) }
+            let dep = if two { 0.0 } else { clampf(t.depth * varied(p.dep, e, n, rand_if(p.dep.jit, z + 9)), 0.0, 1.0) }
+            let fb = if p.fgbg.c == 0 { 0.0 } else { 1.0 - steer(p.fgbg, e, n) }
+            fb = clampf(fb + p.fgbg.jit * rand_if(p.fgbg.jit, z + 10), 0.0, 0.998)
+            let tag = if p.ceach { std.f32.floor(rand01(z + 11) * 4095.0) } else { row_tag }
+            if sp.turn > 0.0 {
+                at = at.add(laid.way.mul(h * (sp.mid + (rand01(z + 14) * 2.0 - 1.0) * sp.loose)))
+                g = towards(g, if upend { lean - 1.5707963 } else { lean }, sp.turn)
+                if p.ang.jit > 0.2 && rand01(z + 15) > 0.5 { g += 3.1415927 * sp.turn }
+                if upend { round = round * sp.stretch } else {
+                    round = round / sp.stretch
+                    q = q * sp.stretch
+                }
+                fl = sp.paint(laid, fl, clampf(1.0 / fmax(t.spacing, 0.5 / fmax(h * short, 0.01)), 1.0, 40.0), e.f)
+                if dep > 0.0 { dep = mixf(1.0, dep, 0.5 + 0.5 * laid.push) }
+            }
+            let wr = q * reach
+            // Whole turns carry the way to the next dab (1..64, half a circle), so evenly laid dabs join up smoothly when enlarged.
+            if o.hard < 0.0 {
+                g -= std.f32.floor(g / 6.2831853) * 6.2831853
+                if steady && sp.turn <= 0.0 && round <= 1.4 {
+                    let way = dir / 3.1415927
+                    g += 6.2831853 * (1.0 + std.f32.floor((way - std.f32.floor(way)) * 63.99))
+                }
+            }
+            let own_row = id
+            if mixing {
+                op = paint_left(b.dab, s, b.size)
+                own_row = wet_tag(id, varied(p.wet, e, n, rand_if(p.wet.jit, z + 14)), varied(p.mix, e, n, rand_if(p.mix.jit, z + 15)))
+            }
+            // Steps of a whole pixel would show as beads on a thin line seen up close: fill them in with weaker dabs.
+            let fill = if mixing || spray || split > 1.0 || one < 1.0 && floor >= one || o.scat > 0.0 || sp.turn > 0.0 { 1.0 } else { clampf(std.f32.ceil(one / fmax(q * 2.0 * short * t.spacing, q * 0.25)), 1.0, 4.0) }
+            if b.at > 0.0 && fill > 1.0 {
+                // Finer than older files have it, or a brush drawn much larger than its home would show its steps; but never so weak that a dab rounds to nothing.
+                fill = clampf(std.f32.ceil(one / fmax(fmax(q * 2.0 * short * t.spacing, q * 0.08), floor)), 1.0, 16.0)
+                if fill > 1.0 && fl < 1.0 { fill = fewer_dabs(k_thin.ln(1.0 - fl), fill, LN_975) }
+            }
+            let part = if fill > 1.0 { 1.0 - k_fill.pow(1.0 - fmin(fl, 1.0), 1.0 / fill) } else { fl }
+            if part < 0.02 {
+                fill = 1.0
+                part = fl
+            }
+            let hint = k
+            for j in 0..fill.to_u64() {
+                if j > 0 { at = on_way(r, fmin(s + j.to_f32() * one / fill, len), mut hint).p }
+                m.v.push(Vtx { x: at.x, y: at.y, u: g, v: mirrored(fmax(round, 0.02), fy), a: pack3(part, op, dep), w: mirrored(wr, fx), t: if mixing { state } else { tag + fb }, s: own_row })
+            }
+            area += wr * wr * 4.0 * round * fill
+        }
+        // The next dab follows this one's own size, and never closer than a pixel.
+        let step = fmax(if mixing && b.dab.tool == 1 { fmax(h * 2.0 * SMEAR_STEP, 0.25 * one) } else { fmax(wide * 2.0 * short * t.spacing * sp.stride(laid, e.d), one / split) }, floor)
+        if mixing { state = next_state(state, step, b, mut run) }
+        s += step
+        i += 1
+    }
+    w = Roll { s: s, k: k, i: i, run: run, state: state, area: area, ..w }
+}
+/// Up to a piece of a cut line only the length of each step counts: the sums of lay_ps_as, without all that makes a dab.
+fn walk_ps(r: [R], b: Brush, t: Tip, p: Ps, two: bool, mixing: bool, one: f32, short: f32, full: f32, floor: f32, end: f32, stop: f32, mut s0: f32, mut k0: u64, mut i0: u64, mut run0: f32, mut state0: f32) {
+    let s = s0
+    let k = k0
+    let i = i0
+    let run = run0
+    let state = state0
+    while s <= end && i < 60000 {
+        while k + 2 < r.len() && r[k + 1].s < s { k += 1 }
+        let a = r[k]
+        let z = r[k + 1]
+        let u = if z.s > a.s { clampf((s - a.s) / (z.s - a.s), 0.0, 1.0) } else { 0.0 }
+        let g = mixf(a.g, z.g, u)
+        if g > stop || shows(b, g) { break }
+        let f = mixf(a.f, z.f, u)
+        let own = mixf(a.h, z.h, u) / fmax(b.size * 0.5, 0.001)
+        let by_pen = match p.size.c {
+            1 => mixf(p.size.min, 1.0, fmax(0.0, 1.0 - i.to_f32() / fmax(p.size.n, 1.0)))
+            2 | 3 => mixf(p.size.min, 1.0, f)
+            0 => 1.0
+            _ => mixf(p.size.min, 1.0, 1.0)
+        }
+        let held = p.own && (p.size.c == 2 || p.size.c == 3)
+        let ctl = if two || held { 1.0 } else { by_pen }
+        let bare = if held { clampf(own / fmax(by_pen, 0.02), 0.0, fmax(own, 1.0)) } else { own }
+        let tip = if two { full * bare } else { full * own * mixf(p.thin, p.press, f) }
+        let h = tip * ctl
+        let wide = if !two && !mixing && p.drop > 0.0 { full * own } else { if two { h } else { fmax(tip * size_in(ctl, 0.0, 1.0), 0.0) } }
+        let step = fmax(if mixing && b.dab.tool == 1 { fmax(h * 2.0 * SMEAR_STEP, 0.25 * one) } else { fmax(wide * 2.0 * short * t.spacing, one) }, floor)
+        if mixing { state = next_state(state, step, b, mut run) }
+        s += step
+        i += 1
+    }
+    s0 = s
+    k0 = k
+    i0 = i
+    run0 = run
+    state0 = state
+}
+/// What the brush carries is kept every sixteenth of its width; dabs in between blend the two nearest.
+fn next_state(state: f32, step: f32, b: Brush, mut run: f32) -> f32 {
+    let gap = fmax(b.size / 16.0, 0.01)
+    run += step
+    let base = std.f32.floor(state)
+    if run >= gap * 0.999 {
+        run = 0.0
+        base + 1.0
+    } else { base + fmin(run / gap, 0.99) }
+}
+fn ps_tex(p: Ps) -> f32 { p.tmode.to_f32() + (if p.inv { 16.0 } else { 0.0 }) }
+/// Photoshop's contrast slider as a factor around the middle grey. Measured: 25 is 4/3, 50 is 2, 100 leaves only black and white.
+fn ps_contrast(c: f32) -> f32 { if c < 0.0 { 1.0 + c } else { 1.0 / fmax(1.0 - c, 0.002) } }
+/// Brightness comes before a raised contrast but after a lowered one; the shader always adds it first.
+fn ps_bright(b: f32, c: f32) -> f32 { if c < 0.0 { b / fmax(1.0 + c, 0.002) } else { b } }
+const LN_97: f32 = -0.0304592
+const LN_975: f32 = -0.0253178
+/// How many dabs a dab can be split in, at most `n`, before each gets so weak that it rounds to nothing. `g` is the ln of what the dab lets through.
+fn fewer_dabs(g: f32, n: f32, least: f32) -> f32 {
+    let k = n
+    while k > 1.0 && g > least * k { k -= 1.0 }
+    k
+}

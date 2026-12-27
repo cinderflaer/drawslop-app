@@ -1,0 +1,9 @@
+Categories:
+  - Graphics
+License: GPL-3.0-or-later
+Name: Drawslop
+AutoName: Drawslop
+Summary: Vector painting
+Description: |-
+  Paint with a pen on a tablet, with every stroke kept as a vector.
+  Exports PNG, JPG, SVG, PDF and Illustrator files.

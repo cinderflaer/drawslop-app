@@ -1,0 +1,251 @@
+/// Brush Studio pages for textured brushes.
+namespace drawslop
+
+pub const DAB_PAGES: [str; 13] = ["Make", "Stroke", "Tip", "Placement", "Grain", "Pen", "Colour", "Finish", "Second tip", "Pressure", "Taper", "More", "Mixing"]
+/// Largest brush, and how its slider spreads: half way is still a normal size.
+pub const SIZE_MAX: f32 = 3000.0
+pub const SIZE_CURVE: f32 = 4.0
+
+/// One dab, large, in a square: what a tip or grain really looks like.
+pub fn App.swatch(mut a: App, d: Dab, x: f32, y: f32, s: f32, c: Col) {
+    if a.slot + ROWS > UI_ROWS || y > a.h || y + s < 0.0 { return }
+    let q = d
+    q.hue = 0.0
+    q.light = 0.0
+    q.sat = 0.0
+    let b = Brush { mode: MODE_DAB, size: s * 0.92, dab: q }
+    let id = a.slot
+    a.slot += ROWS
+    a.brush_rows(id, c, c, b, 0.3, [])
+    a.dab_ui(id, x + s * 0.5, y + s * 0.5, s * 0.46)
+}
+fn tip_grid(mut a: App, id: u64, x: f32, y: f32, w: f32, on: u64, c: Col) -> (u64, f32) {
+    let d = a.dpi
+    let t = a.theme()
+    let cols: u64 = 6
+    let cw = w / cols.to_f32()
+    // The built-in ones, then your own with the newest first. Tips of imported libraries only show with a brush that uses them.
+    let list: Vec<u64> = []
+    for k in 0..TIP_KINDS.len() { list.push(k) }
+    for k in 0..a.tips.len() {
+        let v = a.tips.len() - 1 - k
+        if !a.tips[v].far || USER_TIP + v == on { list.push(USER_TIP + v) }
+    }
+    let n = list.len()
+    let r = on
+    for k in 0..n {
+        let v = list[k]
+        let bx = x + (k % cols).to_f32() * cw
+        let by = y + (k / cols).to_f32() * cw
+        if by > a.clip.y + a.clip.h || by + cw < a.clip.y { continue }
+        a.box(bx + 1.0 * d, by + 1.0 * d, cw - 4.0 * d, cw - 4.0 * d, 8.0 * d, if v == on { t.on } else { t.field })
+        a.box(bx + 3.5 * d, by + 3.5 * d, cw - 9.0 * d, cw - 9.0 * d, 6.0 * d, rgb(0xf4f3f0))
+        a.swatch(Dab { p_grain: 0.0, main: Tip { tip: v } }, bx + 6.0 * d, by + 6.0 * d, cw - 14.0 * d, c)
+        if a.tap(id + k, bx, by, cw, cw) { r = v }
+    }
+    (r, ((n + cols - 1) / cols).to_f32() * cw)
+}
+fn grain_grid(mut a: App, id: u64, x: f32, y: f32, w: f32, on: u64, c: Col) -> (u64, f32) {
+    let d = a.dpi
+    let t = a.theme()
+    let cols: u64 = 4
+    let cw = w / cols.to_f32()
+    let rh = 74.0 * d
+    let list: Vec<u64> = []
+    for k in 0..GRAIN_KINDS.len() { list.push(k) }
+    for k in 0..a.grains.len() { if !a.grains[k].far || USER_GRAIN + k == on { list.push(USER_GRAIN + k) } }
+    let n = list.len()
+    let r = on
+    for k in 0..n {
+        let v = list[k]
+        let bx = x + (k % cols).to_f32() * cw
+        let by = y + (k / cols).to_f32() * rh
+        if by > a.clip.y + a.clip.h || by + rh < a.clip.y { continue }
+        a.box(bx + 1.0 * d, by, cw - 5.0 * d, 52.0 * d, 8.0 * d, if v == on { t.on } else { t.field })
+        a.box(bx + 3.5 * d, by + 2.5 * d, cw - 10.0 * d, 47.0 * d, 6.0 * d, rgb(0xf4f3f0))
+        if v > 0 { a.swatch(Dab { p_grain: 0.0, main: Tip { tip: 22, grain: v, depth: 0.55, contrast: 0.6, gscale: 0.5 } }, bx + cw * 0.5 - 24.0 * d, by + 3.0 * d, 45.0 * d, c) }
+        let name = if v < GRAIN_KINDS.len() { GRAIN_KINDS[v].clone() } else { "Yours ${v - USER_GRAIN + 1}" }
+        a.text_mid(3, bx + cw * 0.5 - 1.0 * d, by + 62.0 * d, name, if v == on { t.ink } else { t.dim })
+        if a.tap(id + k, bx, by, cw, rh - 3.0 * d) { r = v }
+    }
+    (r, ((n + cols - 1) / cols).to_f32() * rh)
+}
+/// Draws one page. Returns the changed brush and the height it used.
+pub fn App.dab_page(mut a: App, page: u64, from: Brush, x: f32, q: f32, w: f32, c: Col) -> (Brush, f32) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    let d = a.dpi
+    let t = a.theme()
+    let r = 50.0 * d
+    let b = from
+    let k = b.dab
+    let m = k.main
+    let g = k.second
+    let used: f32 = r * 6.0
+    match page {
+        0 => {
+            a.text(1, x, q + 10.0 * d, "Start from", t.ink)
+            let cw = w / 3.0
+            for i in 0..STARTS.len() {
+                let bx = x + (i % 3).to_f32() * cw
+                let by = q + 26.0 * d + (i / 3).to_f32() * 74.0 * d
+                let s = start_brush(STARTS[i])
+                a.box(bx, by, cw - 6.0 * d, 68.0 * d, 9.0 * d, t.field)
+                a.preview(s, bx + 6.0 * d, by + 4.0 * d, cw - 18.0 * d, 44.0 * d, t.ink, true)
+                a.text_mid(3, bx + cw * 0.5 - 3.0 * d, by + 57.0 * d, STARTS[i], t.dim)
+                if a.tap(1000 + i, bx, by, cw - 6.0 * d, 68.0 * d) { return (s, used) }
+            }
+            let y1 = q + 262.0 * d
+            let half = w * 0.5
+            a.text(1, x, y1, "Make a tip", t.ink)
+            if a.btn(1010, x, y1 + 14.0 * d, half - 4.0 * d, 36.0 * d, "From a photo", false) { if a.photo_to_tip() is .Some(v) { m.tip = v } }
+            if a.btn(1011, x + half + 4.0 * d, y1 + 14.0 * d, half - 4.0 * d, 36.0 * d, "From selection", false) {
+                if a.sel.len() == 0 { a.say("Draw a mark, select it, then tap this") } else {
+                    let v: Vec<Shape> = []
+                    for i in a.sel { v.push(a.pool[i].sh.clone()) }
+                    if a.brush_from(v, MODE_DAB, "Drawn tip") {
+                        a.sel.clear()
+                        a.keep_brushes()
+                        a.say("New tip made from your drawing")
+                        return (a.brush, used)
+                    }
+                }
+            }
+            let y2 = y1 + 74.0 * d
+            a.text(1, x, y2, "Rework this tip", t.ink)
+            let names: [str; 4] = ["Invert", "Harden", "Grainy", "Torn"]
+            for i in 0..4u64 { if a.btn(1012 + i, x + i.to_f32() * w / 4.0, y2 + 14.0 * d, w / 4.0 - 6.0 * d, 36.0 * d, names[i], false) { m.tip = a.rework_tip(m.tip, i) } }
+            let y3 = y2 + 74.0 * d
+            a.text(1, x, y3, "Make a grain", t.ink)
+            if a.btn(1020, x, y3 + 14.0 * d, half - 4.0 * d, 36.0 * d, "From a photo", false) { if a.photo_to_grain() is .Some(v) {
+                m.grain = v
+                if m.depth < 0.3 { m.depth = 0.6 }
+                if k.p_grain < 0.3 { k.p_grain = 0.7 }
+            } }
+            if a.btn(1021, x + half + 4.0 * d, y3 + 14.0 * d, half - 4.0 * d, 36.0 * d, "Surprise me", true) {
+                let seed = a.now.to_u64()
+                return (lucky(seed), used)
+            }
+            used = 26.0 * d + y3 - q + 50.0 * d
+        }
+        1 => {
+            b.size = a.slider(720, x, q, w, "Size", b.size, 0.5, SIZE_MAX, SIZE_CURVE, 1)
+            b.opacity = a.slider(721, x, q + r, w, "Opacity", b.opacity, 0.02, 1.0, 1.0, 0)
+            m.flow = a.slider(1030, x, q + r * 2.0, w, "Flow", m.flow, 0.01, 1.0, 2.0, 0)
+            m.build = a.slider(1031, x, q + r * 3.0, w, "Build-up in one stroke", m.build, 0.0, 1.0, 1.0, 0)
+            b.smooth = a.slider(722, x, q + r * 4.0, w, "Smoothing", b.smooth, 0.0, 1.0, 1.0, 0)
+            b.stab = a.slider(723, x, q + r * 5.0, w, "Stabiliser rope", b.stab, 0.0, 1.0, 1.0, 0)
+        }
+        2 => {
+            let e = tip_grid(mut a, 1100, x, q, w, m.tip, c)
+            m.tip = e.0
+            let z = q + e.1 + 12.0 * d
+            m.round = a.slider(1040, x, z, w, "Roundness", m.round, 0.05, 1.0, 1.0, 0)
+            m.angle = a.slider(1041, x, z + r, w, "Angle", m.angle, 0.0, 6.2831853, 1.0, 2)
+            m.turn = a.slider(1042, x, z + r * 2.0, w, "Random rotation", m.turn, 0.0, 1.0, 1.0, 0)
+            m.size_jit = a.slider(1043, x, z + r * 3.0, w, "Random size", m.size_jit, 0.0, 1.0, 1.0, 0)
+            m.round_jit = a.slider(1044, x, z + r * 4.0, w, "Random roundness", m.round_jit, 0.0, 1.0, 1.0, 0)
+            if a.switch(1045, x, z + r * 5.0, w, "Follow the stroke", m.follow > 0.5) { m.follow = if m.follow > 0.5 { 0.0 } else { 1.0 } }
+            if a.switch(1046, x, z + r * 5.8, w, "Random mirror", m.flip > 0.5) { m.flip = if m.flip > 0.5 { 0.0 } else { 1.0 } }
+            used = e.1 + r * 6.8
+        }
+        3 => {
+            m.spacing = a.slider(1050, x, q, w, "Spacing", m.spacing, 0.015, 4.0, 3.0, 0)
+            m.side = a.slider(1051, x, q + r, w, "Scatter sideways", m.side, 0.0, 3.0, 2.0, 0)
+            m.run = a.slider(1052, x, q + r * 2.0, w, "Scatter along", m.run, 0.0, 3.0, 2.0, 0)
+            m.count = std.f32.round(a.slider(1053, x, q + r * 3.0, w, "Marks per step", m.count, 1.0, 16.0, 1.5, 3))
+            m.count_jit = a.slider(1054, x, q + r * 4.0, w, "Random count", m.count_jit, 0.0, 1.0, 1.0, 0)
+            m.flow_jit = a.slider(1055, x, q + r * 5.0, w, "Random flow", m.flow_jit, 0.0, 1.0, 1.0, 0)
+        }
+        4 => {
+            let e = grain_grid(mut a, 1200, x, q, w, m.grain, c)
+            if e.0 != m.grain && m.grain == 0 {
+                m.depth = fmax(m.depth, 0.55)
+                k.p_grain = fmax(k.p_grain, 0.6)
+            }
+            m.grain = e.0
+            let z = q + e.1 + 8.0 * d
+            m.gscale = a.slider(1060, x, z, w, "Grain size", m.gscale, 0.1, 6.0, 2.5, 0)
+            m.depth = a.slider(1061, x, z + r, w, "Depth", m.depth, 0.0, 1.0, 1.0, 0)
+            m.contrast = a.slider(1062, x, z + r * 2.0, w, "Contrast", m.contrast, 0.0, 1.0, 1.0, 0)
+            m.bright = a.slider(1063, x, z + r * 3.0, w, "Lighter or darker", m.bright + 0.5, 0.0, 1.0, 1.0, 0) - 0.5
+            m.move_g = a.slider(1064, x, z + r * 4.0, w, "Stays on the paper", m.move_g, 0.0, 1.0, 1.0, 0)
+            m.gangle = a.slider(1065, x, z + r * 5.0, w, "Grain angle", m.gangle, 0.0, 3.1415927, 1.0, 2)
+            b = a.grain_rows(b, x, z + r * 6.0, w)
+            used = e.1 + r * 6.2 + GRAIN_ROWS * d
+        }
+        5 => {
+            a.text(3, x, q + 8.0 * d, "What pressing, leaning and speed change", t.dim)
+            let z = q + 22.0 * d
+            k.p_size = a.slider(1070, x, z, w, "Press: size", k.p_size, 0.0, 1.0, 1.0, 0)
+            k.p_flow = a.slider(1071, x, z + r, w, "Press: flow", k.p_flow, 0.0, 1.0, 1.0, 0)
+            k.p_grain = a.slider(1072, x, z + r * 2.0, w, "Press: fills the grain", k.p_grain, 0.0, 1.0, 1.0, 0)
+            k.p_dark = a.slider(1073, x, z + r * 3.0, w, "Press: darker", k.p_dark, 0.0, 1.0, 1.0, 0)
+            k.bleed = a.slider(1074, x, z + r * 4.0, w, "Press: fuller tip", k.bleed, 0.0, 1.0, 1.0, 0)
+            k.t_size = a.slider(1075, x, z + r * 5.0, w, "Lean: wider", k.t_size, 0.0, 3.0, 1.0, 0)
+            k.t_flow = a.slider(1076, x, z + r * 6.0, w, "Lean: lighter", k.t_flow, 0.0, 1.0, 1.0, 0)
+            b.lead = a.lead_slider(735, x, z + r * 7.0, w, b.lead)
+            k.v_size = a.slider(1077, x, z + r * 8.0, w, "Speed: size", k.v_size * 0.5 + 0.5, 0.0, 1.0, 1.0, 0) * 2.0 - 1.0
+            k.v_space = a.slider(1078, x, z + r * 9.0, w, "Speed: gaps", k.v_space, 0.0, 2.0, 1.0, 0)
+            if a.switch(1079, x, z + r * 10.0, w, "Tip points where the pen leans", k.aim > 0.5) { k.aim = if k.aim > 0.5 { 0.0 } else { 1.0 } }
+            used = r * 11.4
+        }
+        6 => {
+            k.hue = a.slider(1080, x, q, w, "Hue, each mark", k.hue, 0.0, 1.0, 2.0, 0)
+            k.sat = a.slider(1081, x, q + r, w, "Strength of colour, each mark", k.sat, 0.0, 1.0, 1.0, 0)
+            k.light = a.slider(1082, x, q + r * 2.0, w, "Lightness, each mark", k.light, 0.0, 1.0, 1.0, 0)
+            k.mix = a.slider(1083, x, q + r * 3.0, w, "Mix in second colour", k.mix, 0.0, 1.0, 1.0, 0)
+            k.s_hue = a.slider(1084, x, q + r * 4.0, w, "Hue, each stroke", k.s_hue, 0.0, 0.5, 1.0, 0)
+            k.s_light = a.slider(1085, x, q + r * 5.0, w, "Lightness, each stroke", k.s_light, 0.0, 1.0, 1.0, 0)
+        }
+        7 => {
+            k.wet = a.slider(1090, x, q, w, "Wet edge", k.wet, 0.0, 1.0, 1.0, 0)
+            k.burnt = a.slider(1091, x, q + r, w, "Dark rim", k.burnt, 0.0, 1.0, 1.0, 0)
+            k.gran = a.slider(1092, x, q + r * 2.0, w, "Pigment settles in the paper", k.gran, 0.0, 1.0, 1.0, 0)
+            k.relief = a.slider(1093, x, q + r * 3.0, w, "Thick paint", k.relief, 0.0, 1.0, 1.0, 0)
+            used = r * 4.0
+        }
+        8 => {
+            a.text(3, x, q + 8.0 * d, "A second tip breaks up the first", t.dim)
+            let z = q + 22.0 * d
+            for i in 0..7u64 { if a.btn(1300 + i, x + (i % 4).to_f32() * w / 4.0, z + (i / 4).to_f32() * 36.0 * d, w / 4.0 - 6.0 * d, 30.0 * d, DUALS[i], k.dual == i) { k.dual = i } }
+            used = 110.0 * d
+            if k.dual > 0 {
+                let e = tip_grid(mut a, 1400, x, z + 82.0 * d, w, g.tip, c)
+                g.tip = e.0
+                let y = z + e.1 + 92.0 * d
+                g.size = a.slider(1310, x, y, w, "Size against the first", g.size, 0.1, 3.0, 1.0, 0)
+                g.spacing = a.slider(1311, x, y + r, w, "Spacing", g.spacing, 0.03, 4.0, 3.0, 0)
+                g.side = a.slider(1312, x, y + r * 2.0, w, "Scatter", g.side, 0.0, 3.0, 2.0, 0)
+                g.count = std.f32.round(a.slider(1313, x, y + r * 3.0, w, "Marks per step", g.count, 1.0, 16.0, 1.5, 3))
+                g.size_jit = a.slider(1314, x, y + r * 4.0, w, "Random size", g.size_jit, 0.0, 1.0, 1.0, 0)
+                g.turn = a.slider(1315, x, y + r * 5.0, w, "Random rotation", g.turn, 0.0, 1.0, 1.0, 0)
+                used = e.1 + 115.0 * d + r * 6.0
+            }
+        }
+        12 => {
+            a.text(3, x, q + 8.0 * d, "What the brush does to colour already there", t.dim)
+            for i in 0..4u64 { if a.btn(1500 + i, x + i.to_f32() * w / 4.0, q + 22.0 * d, w / 4.0 - 6.0 * d, 34.0 * d, DOES[i], k.tool == i) { k.tool = i } }
+            let z = q + 72.0 * d
+            used = 72.0 * d
+            if k.tool == 1 {
+                m.flow = a.slider(1510, x, z, w, "Strength", m.flow, 0.01, 1.0, 1.0, 0)
+                if a.switch(1511, x, z + r, w, "Start with my colour", k.load > 0.5) { k.load = if k.load > 0.5 { 0.0 } else { 1.0 } }
+                used = 72.0 * d + r * 2.0
+            }
+            if k.tool == 2 {
+                k.wetness = a.slider(1512, x, z, w, "Wet", k.wetness, 0.0, 1.0, 1.0, 0)
+                k.load = a.slider(1513, x, z + r, w, "Paint on the brush", k.load, 0.0, 1.0, 1.0, 0)
+                k.blendin = a.slider(1514, x, z + r * 2.0, w, "Mix", k.blendin, 0.0, 1.0, 1.0, 0)
+                used = 72.0 * d + r * 3.0
+            }
+            if k.tool == 1 || k.tool == 2 {
+                if a.switch(1515, x, q + used, w, "Mix like real paint", k.pigment) { k.pigment = !k.pigment }
+                used += r
+            }
+        }
+        _ => {}
+    }
+    k.main = m
+    k.second = g
+    b.dab = k
+    (b, used)
+}

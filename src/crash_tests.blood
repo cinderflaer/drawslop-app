@@ -1,0 +1,30 @@
+namespace drawslop
+
+test "after a crash the app says so once, when the drawing is there and not before" {
+    let a = App {}
+    a.now = 5000.0
+    a.mishap_tell()
+    assert a.toast == ""
+    a.mishap.back = true
+    a.opening = true
+    a.mishap_tell()
+    assert a.toast == "" && a.mishap.back
+    a.opening = false
+    a.mishap_tell()
+    assert a.toast == MISHAP && !a.mishap.back
+    a.toast = ""
+    a.mishap_tell()
+    assert a.toast == ""
+}
+test "the note tells what somebody was doing, and nothing of what the drawing is called" {
+    let a = App {}
+    a.tool = .Select
+    a.drag = .Scale
+    a.sel = [3, 4]
+    let s = a.doing_words()
+    assert s.contains("select, resizing, 2 selected") && s.contains("layers")
+    a.drag = .None
+    a.sel = []
+    a.job.on = true
+    assert a.doing_words().contains("select, exporting")
+}

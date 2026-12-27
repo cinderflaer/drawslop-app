@@ -1,0 +1,155 @@
+/// Photoshop's dab model, checked against what its own stroke preview shows.
+namespace drawslop
+
+/// A straight stroke of `len`, sampled `n` times, pressure from f0 to f1.
+priv fn pull(len: f32, n: u64, f0: f32, f1: f32) -> Vec<S> {
+    let q: Vec<S> = []
+    for k in 0..=n {
+        let u = k.to_f32() / n.to_f32()
+        q.push(S { p: pt(100.0 + u * len, 100.0), f: mixf(f0, f1, u) })
+    }
+    q
+}
+priv fn dabs(q: Vec<S>, size: f32, t: Tip, p: Ps) -> Vec<Vtx> {
+    let m = Mesh {}
+    dab_stroke(mut m, q, Brush { mode: MODE_DAB, size: size, min_size: 1.0, dab: Dab { main: t, ps: .Some(p) } }, false, 0, 7)
+    m.v
+}
+/// Half width of a dab without the room a round tip keeps for its soft edge.
+priv fn wide_of(v: Vtx) -> f32 { std.f32.abs(v.w) / HARD_REACH }
+priv const ROUND: PsTip = PsTip { hard: 1.0 }
+
+test "spacing follows the size of each dab, jitter and pressure included" {
+    let v = dabs(pull(600.0, 60, 0.0, 1.0), 40.0, Tip { spacing: 1.0 }, Ps { a: ROUND, size: Ctl { c: 2, jit: 0.7 } })
+    assert v.len() > 20
+    for k in 1..v.len() {
+        // The hairline at the start is filled in; see the last test.
+        if wide_of(v[k - 1]) < 4.0 { continue }
+        let gap = v[k].x - v[k - 1].x
+        assert std.f32.abs(gap - fmax(wide_of(v[k - 1]) * 2.0, 1.0)) < 0.02
+    }
+}
+test "spacing is measured on the short side of a tip and is never under a pixel" {
+    // 46% round at 281% spacing: dabs sit 1.29 widths apart.
+    let v = dabs(pull(400.0, 4, 1.0, 1.0), 40.0, Tip { spacing: 2.81, round: 0.46 }, Ps { a: ROUND })
+    assert std.f32.abs(v[1].x - v[0].x - 40.0 * 1.2926) < 0.01
+    // A narrow picture, whichever way it stands.
+    for w in [0.3f32, 1.0 / 0.3] {
+        let q = dabs(pull(400.0, 4, 1.0, 1.0), 40.0, Tip { spacing: 1.25 }, Ps { a: PsTip { wide: w } })
+        assert std.f32.abs(q[1].x - q[0].x - 15.0) < 0.01
+    }
+    let fine = dabs(pull(100.0, 4, 1.0, 1.0), 40.0, Tip { spacing: 0.01 }, Ps { a: ROUND })
+    assert fine.len() == 101
+}
+test "fade counts dabs, then stays at the minimum" {
+    let v = dabs(pull(400.0, 7, 1.0, 1.0), 20.0, Tip { spacing: 0.5 }, Ps { a: ROUND, size: Ctl { c: 1, n: 10.0, min: 0.5 } })
+    for k in 0..=10u64 { assert std.f32.abs(wide_of(v[k]) - 10.0 * (1.0 - 0.05 * k.to_f32())) < 0.01 }
+    assert std.f32.abs(wide_of(v[v.len() - 1]) - 5.0) < 0.01
+}
+test "size jitter only shrinks and stops at the minimum diameter" {
+    let v = dabs(pull(4000.0, 9, 1.0, 1.0), 20.0, Tip { spacing: 1.0 }, Ps { a: ROUND, size: Ctl { jit: 1.0, min: 0.4 } })
+    let lo: f32 = 99.0
+    let hi: f32 = 0.0
+    for d in v {
+        lo = fmin(lo, wide_of(d))
+        hi = fmax(hi, wide_of(d))
+    }
+    assert std.f32.abs(lo - 4.0) < 0.01
+    assert hi > 9.8 && hi <= 10.001
+}
+test "roundness swings around its control and opacity around its own" {
+    // Read off Photoshop's preview: 31% round at light pressure reaches 83% with 86% jitter; 50% goes down to 15%.
+    assert std.f32.abs(swing(0.31, 0.86, 0.8) - 0.826) < 0.001
+    assert std.f32.abs(swing(0.5, 0.86, 0.3) - 0.156) < 0.001
+    assert std.f32.abs(swing(1.0, 0.6, 1.0) - 0.4) < 0.001
+    assert std.f32.abs(sway(1.0, 0.6, 0.0) - 0.4) < 0.001
+    assert std.f32.abs(sway(0.5, 0.6, 1.0) - 0.65) < 0.001
+    for k in 0..=100u64 {
+        let r = k.to_f32() / 100.0
+        for v in [0.0f32, 0.2, 0.7, 1.0] { for j in [0.0f32, 0.3, 1.0] {
+            assert swing(v, j, r) >= -0.0001 && swing(v, j, r) <= 1.0001
+            assert sway(v, j, r) >= -0.0001 && sway(v, j, r) <= 1.0001
+        } }
+    }
+}
+test "angle jitter reaches a full turn either way" {
+    let v = dabs(pull(4000.0, 9, 1.0, 1.0), 20.0, Tip { spacing: 1.0 }, Ps { a: ROUND, ang: Ctl { jit: 0.25 } })
+    let lo: f32 = 0.0
+    let hi: f32 = 0.0
+    for d in v {
+        lo = fmin(lo, d.u)
+        hi = fmax(hi, d.u)
+    }
+    assert hi > 1.45 && hi < 1.571 && lo < -1.45 && lo > -1.571
+}
+test "scatter spreads evenly across the path, and crowds towards it on both axes" {
+    let one = dabs(pull(4000.0, 9, 1.0, 1.0), 20.0, Tip { spacing: 1.0 }, Ps { a: PsTip { scat: 2.0, ..ROUND } })
+    let far: f32 = 0.0
+    let mean: f32 = 0.0
+    for k in 0..one.len() {
+        far = fmax(far, std.f32.abs(one[k].y - 100.0))
+        mean += std.f32.abs(one[k].y - 100.0) / one.len().to_f32()
+        assert std.f32.abs(one[k].x - 100.0 - k.to_f32() * 20.0) < 0.05
+    }
+    assert far > 19.0 && far <= 20.001
+    assert mean > 9.0 && mean < 11.0
+    assert one[0].y == 100.0
+    let two = dabs(pull(4000.0, 9, 1.0, 1.0), 20.0, Tip { spacing: 1.0, count: 3.0 }, Ps { a: PsTip { scat: 2.0, both: true, ..ROUND } })
+    assert two.len() == one.len() * 3 - 2
+    let along_too: f32 = 0.0
+    let round_it: f32 = 0.0
+    for k in 0..two.len() {
+        along_too = fmax(along_too, std.f32.abs(two[k].x - 100.0 - ((k + 2) / 3).to_f32() * 20.0))
+        round_it += std.f32.abs(two[k].y - 100.0) / two.len().to_f32()
+    }
+    // Photoshop: a mean of 6.5 for a reach of 20.
+    assert round_it > 5.7 && round_it < 7.0
+    assert along_too > 18.0 && along_too <= 20.05
+}
+test "count without scatter lays stronger dabs, the first one alone" {
+    let v = dabs(pull(400.0, 4, 1.0, 1.0), 20.0, Tip { spacing: 1.0, count: 4.0, flow: 0.2 }, Ps { a: ROUND })
+    assert v.len() == 21
+    assert std.f32.floor(v[0].a / 65536.0) == 51.0
+    // Measured: 20% flow four times over gives 59%.
+    assert std.f32.abs(std.f32.floor(v[5].a / 65536.0) - 151.0) < 1.5
+}
+test "direction turns at a corner, sets off steadily and survives going back" {
+    let q: Vec<S> = [S { p: pt(0.0, 0.0), f: 1.0 }, S { p: pt(100.0, 0.0), f: 1.0 }, S { p: pt(100.0, 100.0), f: 1.0 }, S { p: pt(100.0, 50.0), f: 1.0 }]
+    let v = dabs(q, 10.0, Tip { spacing: 1.0 }, Ps { a: ROUND, ang: Ctl { c: 7 } })
+    for d in v {
+        if d.x < 99.0 { assert std.f32.abs(d.u) < 0.001 } else { if d.y > 1.0 { assert std.f32.abs(std.f32.abs(d.u) - 1.5708) < 0.001 } }
+    }
+    // A tremble of a tenth of a pixel at the start does not decide where a stroke is heading.
+    let w: Vec<S> = [S { p: pt(0.0, 0.0), f: 1.0 }, S { p: pt(0.0, 0.1), f: 1.0 }]
+    for k in 1..40u64 { w.push(S { p: pt(k.to_f32() * 2.0, 0.1), f: 1.0 }) }
+    for c in [6u64, 7u64] {
+        let z = dabs(w, 10.0, Tip { spacing: 1.0 }, Ps { a: ROUND, ang: Ctl { c: c } })
+        assert std.f32.abs(z[0].u) < 0.08
+        assert std.f32.abs(z[3].u) < 0.08
+    }
+}
+test "a path gives the same dabs however often the pen reported" {
+    let p = Ps { a: PsTip { scat: 1.0, both: true, ..ROUND }, size: Ctl { c: 2, jit: 0.4, min: 0.1 }, op: Ctl { c: 2, jit: 0.3 }, ang: Ctl { c: 7, jit: 0.1 } }
+    let few = dabs(pull(500.0, 5, 0.2, 1.0), 24.0, Tip { spacing: 0.3, count: 2.0 }, p)
+    let many = dabs(pull(500.0, 500, 0.2, 1.0), 24.0, Tip { spacing: 0.3, count: 2.0 }, p)
+    assert few.len() == many.len()
+    for k in 0..few.len() { assert pt(few[k].x, few[k].y).dist(pt(many[k].x, many[k].y)) < 0.1 && std.f32.abs(few[k].w - many[k].w) < 0.02 }
+}
+test "a thin line is filled in without getting darker" {
+    let v = dabs(pull(100.0, 4, 1.0, 1.0), 2.0, Tip { spacing: 0.1, flow: 0.5 }, Ps { a: ROUND })
+    assert v.len() > 200
+    // Whatever lies on one spot adds up to one dab of half flow.
+    let one = std.f32.floor(v[8].a / 65536.0) / 255.0
+    let n = std.f32.round(1.0 / (v[9].x - v[8].x))
+    assert std.f32.abs(1.0 - std.f32.pow(1.0 - one, n) - 0.5) < 0.01
+}
+
+test "size varied under pressure reaches past what the pen asks, but never past full size" {
+    // Read off 51 halftone brushes stroked in Photoshop 2026: at a third of the pressure and full variation the widest dabs are two thirds wide.
+    assert std.f32.abs(size_in(0.33, 1.0, 1.0) - 0.66) < 0.001
+    assert std.f32.abs(size_in(0.33, 1.0, 0.0)) < 0.001
+    assert std.f32.abs(size_in(0.8, 1.0, 1.0) - 1.0) < 0.001
+    // At full pressure it only ever shrinks.
+    assert std.f32.abs(size_in(1.0, 0.3, 0.0) - 0.7) < 0.001
+    assert std.f32.abs(size_in(1.0, 0.3, 1.0) - 1.0) < 0.001
+}

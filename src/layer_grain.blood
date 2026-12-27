@@ -1,0 +1,144 @@
+/// A layer as one print plate: everything on it, soft paint too, comes out as specks of solid ink. The paint itself stays as it was made;
+/// the hosts do this while they stack the layers, so it can be switched off again at any time.
+namespace drawslop
+
+/// The colours a layer's paint is made of, the most used first; mixtures of two of them become specks of both. NO_INK where there is none.
+pub const NO_INK: u32 = 0xffffffff
+/// Pattern (4 bits, 0 = off), size (7), which run (4), screen angle (2), ink on the paper (5), patchiness (2): see `grained` in native/shaders.hlsl.h.
+pub fn grain_code(look: u64, size: f32, run: u64, ink: f32) -> u32 {
+    if look == 0 { return 0 }
+    let k = ink_look(look - 1)
+    let z = clampf(std.f32.round(std.f32.log2(clampf(k.scale * size, 0.02, 60.0)) * 8.0) + 64.0, 0.0, 127.0).to_u32()
+    let i = clampf(std.f32.round(ink * 31.0), 1.0, 31.0).to_u32()
+    let u = clampf(std.f32.round(k.uneven * 3.0), 0.0, 3.0).to_u32()
+    (k.kind.to_u32() + 1) | (z << 4) | ((run % 16).to_u32() << 11) | ((if k.kind > 7 { (run + 3) % 4 } else { 0 }).to_u32() << 15) | (i << 17) | (u << 22)
+}
+pub fn App.layer_inks(a: App, l: u64) -> [u32; 4] {
+    let cs: Vec<u32> = []
+    let ws: Vec<f32> = []
+    for id in a.doc.layers[l].items {
+        let s = a.pool[id].sh
+        if s.wipe { continue }
+        let d = a.pool[id].hi.sub(a.pool[id].lo)
+        let use_it: [(bool, Col, f32); 4] = [
+            (s.fill, s.fc, d.x * d.y)
+            (s.fill && (s.flook.mat == 7 || s.flook.mat == 8 || s.flook.mat == 13), s.fc2, d.x * d.y * 0.5)
+            (s.stroke && !(s.brush.mode == MODE_DAB && s.brush.dab.tool > 0 && s.brush.dab.tool != 2), s.sc, d.len() * s.brush.size)
+            (s.stroke && s.brush.mode != MODE_DAB && (s.brush.look.mat == 7 || s.brush.look.mat == 8 || s.brush.col_jit > 0.0), s.sc2, d.len() * s.brush.size * 0.5)
+        ]
+        for e in use_it {
+            if !e.0 { continue }
+            let c = e.1.pack() & 0xffffff
+            let at = cs.len()
+            for k in 0..cs.len() { if cs[k] == c { at = k } }
+            if at == cs.len() {
+                if at > 63 { continue }
+                cs.push(c)
+                ws.push(0.0)
+            }
+            ws[at] += e.2
+        }
+    }
+    let out: [u32; 4] = [NO_INK, NO_INK, NO_INK, NO_INK]
+    for k in 0..4u64 {
+        let best: f32 = 0.0
+        let at = cs.len()
+        for j in 0..cs.len() { if ws[j] > best {
+            best = ws[j]
+            at = j
+        } }
+        if at == cs.len() { break }
+        out[k] = cs[at]
+        ws[at] = -1.0
+    }
+    out
+}
+/// What the host needs to know about a layer's grain.
+pub fn App.grain_of(a: App, l: u64) -> (u32, [u32; 4]) {
+    let g = a.doc.layers[l].grain
+    let none: [u32; 4] = [NO_INK, NO_INK, NO_INK, NO_INK]
+    if g == 0 { return (0, none) }
+    let c = a.layer_inks(l)
+    // One colour, one run, unless "Print it" gave the plates numbers.
+    let run = if a.doc.layers[l].run > 0 { a.doc.layers[l].run } else { (rand01(c[0].to_u64() + 7) * 16.0).to_u64() }
+    (grain_code(g, a.doc.layers[l].grain_size, run, a.doc.layers[l].grain_ink), c)
+}
+/// The same layer for the host, `g` with its grain filled in.
+pub fn App.grainy(a: App, l: u64, g: GLayer) -> GLayer {
+    let r = a.grain_of(l)
+    GLayer { grain: r.0, ink0: r.1[0], ink1: r.1[1], ink2: r.1[2], ink3: r.1[3], ..g }
+}
+/// Where a burnt grain lies now: the way back from the canvas to the spot it was made on, for the graphics card.
+pub fn burn_row(s: Shape) -> GShape {
+    let q = s.burn
+    let u = s.t1.sub(s.t0)
+    let v = s.t2.sub(s.t0)
+    let det = u.cross(v)
+    let k = if std.f32.abs(det) < 0.000001 { 0.0 } else { 1.0 / det }
+    let a = v.y * k * q[7]
+    let b = 0.0 - v.x * k * q[7]
+    let c = 0.0 - u.y * k * q[8]
+    let d = u.x * k * q[8]
+    GShape {
+        r0: q[1], g0: q[2], b0: q[3], a0: q[4], r1: a, g1: b, b1: c, a1: d
+        scale: q[5] - a * s.t0.x - b * s.t0.y, amount: q[6] - c * s.t0.x - d * s.t0.y, angle: q[0]
+    }
+}
+/// Whether some of the layer's paint was turned into grain for good.
+pub fn App.burnt(a: App, l: u64) -> bool {
+    for i in a.doc.layers[l].items { if a.pool[i].sh.burn.len() > 0 { return true } }
+    false
+}
+/// Makes the layer's grain part of the paint: what comes after it, blenders too, works on the specks themselves.
+/// The strokes under it stay as they are, so it is still sharp at any size and undo brings everything back.
+pub fn App.burn_in(mut a: App) -> bool needs { Host } {
+    let l = a.cur
+    if a.doc.layers[l].grain == 0 || a.doc.layers[l].items.len() == 0 { return false }
+    let lo = pt(1.0e9, 1.0e9)
+    let hi = pt(-1.0e9, -1.0e9)
+    for i in a.doc.layers[l].items {
+        lo = pt(fmin(lo.x, a.pool[i].lo.x), fmin(lo.y, a.pool[i].lo.y))
+        hi = pt(fmax(hi.x, a.pool[i].hi.x), fmax(hi.y, a.pool[i].hi.y))
+    }
+    if hi.x <= lo.x || hi.y <= lo.y { return false }
+    let g = a.grain_of(l)
+    let q: Vec<f32> = [g.0.to_f32()]
+    for c in g.1 { q.push(if c == NO_INK { -1.0 } else { c.to_f32() }) }
+    for e in [lo.x, lo.y, hi.x - lo.x, hi.y - lo.y] { q.push(e) }
+    a.mark()
+    let _ = a.add(Shape { fill: false, stroke: false, burn: move q, t0: lo, t1: pt(hi.x, lo.y), t2: pt(lo.x, hi.y) })
+    a.doc.layers[l].grain = 0
+    a.soil(l)
+    true
+}
+/// The list next to the layers: off, the eight looks, and two sliders.
+pub fn App.grain_menu(mut a: App, bx: f32, y0: f32) needs { Host } {
+    let d = a.dpi
+    let t = a.theme()
+    let w = 210.0 * d
+    let on = a.doc.layers[a.cur].grain
+    let h = 9.0 * 30.0 * d + 16.0 * d + (if on > 0 { 146.0 * d } else { 0.0 })
+    let y = fmax(fmin(y0, a.h - h - 12.0 * d), a.top() + 10.0 * d)
+    a.panel(bx, y, w, h)
+    for i in 0..9u64 {
+        let ry = y + 8.0 * d + i.to_f32() * 30.0 * d
+        if i == on || a.over(bx, ry, w, 30.0 * d) { a.box(bx + 6.0 * d, ry, w - 12.0 * d, 30.0 * d, 7.0 * d, if i == on { t.on } else { t.field }) }
+        a.text(0, bx + 16.0 * d, ry + 15.0 * d, if i == 0 { "Off" } else { INK_NAMES[i - 1] }, if i == on { rgb(0xffffff) } else { t.ink })
+        let hit = a.tap(1650 + i, bx, ry, w, 30.0 * d)
+        a.reads(1650 + i, if i == 0 { "Off" } else { INK_NAMES[i - 1] })
+        if hit {
+            a.mark()
+            a.doc.layers[a.cur].grain = i
+            a.doc.layers[a.cur].grain_size = 1.0
+            // At full ink a flat colour stays solid and nothing seems to happen: start with as much as the look itself lays down.
+            if i > 0 { a.doc.layers[a.cur].grain_ink = clampf(ink_look(i - 1).amount, 0.35, 0.85) }
+        }
+    }
+    if on > 0 {
+        let z = y + 9.0 * 30.0 * d + 14.0 * d
+        a.doc.layers[a.cur].grain_ink = a.slider(1660, bx + 16.0 * d, z, w - 32.0 * d, "Ink on the paper", a.doc.layers[a.cur].grain_ink, 0.05, 1.0, 1.0, 0)
+        a.doc.layers[a.cur].grain_size = a.slider(1661, bx + 16.0 * d, z + 50.0 * d, w - 32.0 * d, "Finer grain", a.doc.layers[a.cur].grain_size, 0.2, 5.0, 2.0, 0)
+        let y1 = z + 94.0 * d
+        if a.btn(1662, bx + 12.0 * d, y1, w - 24.0 * d, 32.0 * d, "Burn in, to blend it", false) && a.can_draw() && a.burn_in() { a.say("Grain burnt in: blenders now work on it. Undo brings it back") }
+    }
+}

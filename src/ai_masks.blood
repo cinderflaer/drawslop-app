@@ -1,0 +1,242 @@
+/// What cuts strokes in the Illustrator file: the area they were kept in, the shape or group they show inside, the paint they lie on, the layer they
+/// are clipped to. A crisp border is a clipping path, soft or see-through paint an opacity mask. Neighbours with the same one share one group.
+namespace drawslop
+
+/// Outlines as what cuts a group. In Illustrator that is the topmost of its items: call it after the rest of the group was written.
+fn AiFile.put_cut(mut w: AiFile, v: Vec<Path>, even: bool, pre: str, name: str) {
+    let s = AiWay { pre: pre.clone() }
+    for q in v { w.path_on(mut s, q) }
+    w.shut(mut s)
+    if s.n > 1 { w.o.push_str("$pre*u\n") }
+    w.o.push_str("$pre${if even { "1" } else { "0" }} XR\n")
+    w.o.push_str((s.o.to_str() ?? "").replace("${pre}f\n", "${pre}h\n${pre}W\n${pre}n\n"))
+    if s.n > 1 { w.o.push_str("$pre*U\n") }
+    w.o.push_str("${pre}Q\n")
+    if pre.is_empty() { put_name(mut w.o, name) }
+    w.o.push_str("${pre}9 () XW\n")
+}
+/// Rings of the app as paths with few nodes: straight sides stay straight, the rest becomes curves.
+fn cut_paths(v: Vec<Vec<P>>) -> Vec<Path> {
+    let out: Vec<Path> = []
+    for r in v {
+        if r.len() < 3 { continue }
+        let q = if r.len() > 24 { ring_path(r, 0.05) } else { poly_path(r) }
+        if q.a.len() > 1 { out.push(move q) }
+    }
+    out
+}
+/// The border a shape is kept in, as wide as the app has it. The same one is worked out once.
+fn AiFile.area_cut(mut w: AiFile, s: Shape) -> Vec<Path> {
+    let key = mask_key(s.area, s.grow)
+    if w.cuts.lookup(key) is .Some(v) { return v.clone() }
+    let sum: f32 = 0.0
+    for r in s.area { sum += area(r) }
+    let v = s.area.clone()
+    if sum < 0.0 { for r in mut v { r.reverse() } }
+    if s.grow > 0.0 { v = wider(v, s.grow) }
+    let out = cut_paths(v)
+    w.cuts.insert(key, out.clone())
+    out
+}
+fn area_key(s: Shape) -> u64 { if s.area.len() == 0 { 0 } else { mask_key(s.area, s.grow) } }
+fn cut_name(s: Shape) -> str { if s.tied > 0 { "Shown inside" } else { if s.bit { "Erased here" } else { "Area" } } }
+/// Paint that hides everything under it, with a crisp border.
+fn hides_all(s: Shape) -> bool {
+    if s.burn.len() > 0 || s.wipe || !s.tex.is_empty() || !s.fill && !s.stroke { return false }
+    if s.fill {
+        if s.flook.mat != 0 || s.flook.soft > 0.001 || s.flook.rough > 0.001 || s.fc.a < 0.995 { return false }
+        if s.grad.kind > 0 { for q in s.grad.stops { if q.c.a < 0.995 { return false } } }
+    }
+    !s.stroke || s.sc.a > 0.995 && s.brush.mode == MODE_RIBBON && is_solid(Shape { fill: false, atop: false, area: [], ..s.clone() })
+}
+/// The outline of these together when they are all solid; .None when it takes an opacity mask to tell what they cover.
+fn App.solid_cut(a: App, ids: Vec<u64>) -> Option<(Vec<Path>, bool)> {
+    let real: Vec<u64> = []
+    for i in ids {
+        let s = a.pool[i].sh.clone()
+        // What lies on other paint covers nothing new.
+        if s.atop && !rubs_out(s) || smears(s) { continue }
+        if !hides_all(s) { return .None }
+        real.push(i)
+    }
+    if real.len() == 0 { return .None }
+    let one = a.pool[real[0]].sh.clone()
+    // A single shape keeps its own nodes.
+    if real.len() == 1 && one.fill && !one.stroke && one.area.len() == 0 {
+        let v: Vec<Path> = []
+        for q in one.paths { v.push(Path { closed: true, ..q.clone() }) }
+        return .Some((v, true))
+    }
+    let k = Weld {}
+    for i in real {
+        let s = a.pool[i].sh.clone()
+        let r: Vec<Vec<P>> = []
+        if s.fill { r = tidy(rings(s, 0.03)) }
+        if s.stroke { for q in ink_rings_by(s, 0.0, 0.04, 2) { r.push(q.clone()) } }
+        if s.area.len() > 0 && r.len() > 0 {
+            let z = if s.grow > 0.0 { wider(s.area, s.grow) } else { s.area.clone() }
+            r = weld_rings(r, around_of(z, 9000.0)).0
+        }
+        k.add(r, false)
+    }
+    while !k.step(100000000) {}
+    let v = cut_paths(k.out)
+    if v.len() == 0 { .None } else { .Some((move v, false)) }
+}
+/// Items in a mask, in the order they were made: paint shows what it covers, erasers hide it again.
+fn App.put_shades(a: App, mut w: AiFile, j: StrokeJob, ids: Vec<u64>) {
+    let i: u64 = 0
+    while i < ids.len() {
+        let s = a.pool[ids[i]].sh.clone()
+        let key = area_key(s)
+        if key > 0 { w.o.push_str("%_q\n") }
+        while i < ids.len() && area_key(a.pool[ids[i]].sh) == key {
+            let q = a.pool[ids[i]].sh.clone()
+            let off = rubs_out(q)
+            if off || !q.atop && !smears(q) { a.put_live(mut w, j, ids[i], .Some(if off { Col { a: rub_op(q) } } else { Col { r: 1.0, g: 1.0, b: 1.0, a: if q.stroke && !q.fill { q.sc.a } else { q.fc.a } } }), "%_") }
+            i += 1
+        }
+        if key > 0 { w.put_cut(w.area_cut(s), false, "%_", "") }
+    }
+}
+/// Items one after the other that no eraser and no group comes between, cut by what they are kept in and seen through what they lie on.
+fn App.put_stretch(a: App, mut w: AiFile, j: StrokeJob, items: Vec<u64>, from: u64, to: u64) {
+    let row: Vec<u64> = []
+    for i in from..to { if !rubs_out(a.pool[items[i]].sh) { row.push(i) } }
+    let i: u64 = 0
+    while i < row.len() {
+        let s = a.pool[items[row[i]]].sh.clone()
+        let key = area_key(s)
+        let e = i
+        while e < row.len() && area_key(a.pool[items[row[e]]].sh) == key { e += 1 }
+        if key > 0 { w.cut_open() }
+        while i < e {
+            if !a.pool[items[row[i]]].sh.atop {
+                a.put_live(mut w, j, items[row[i]], .None, "")
+                i += 1
+                continue
+            }
+            let run: Vec<u64> = []
+            let first = row[i]
+            while i < e && a.pool[items[row[i]]].sh.atop {
+                run.push(items[row[i]])
+                i += 1
+            }
+            // Only where paint was already. What lies on that paint too covers nothing new, so one mask will do for all of them.
+            let on: Vec<u64> = []
+            for k in 0..first {
+                let met = false
+                for r in run { if !met && a.meets(items[k], r) { met = true } }
+                if met { on.push(items[k]) }
+            }
+            a.put_seen(mut w, j, run, on, "On the paint below")
+        }
+        if key > 0 { w.cut_shut(w.area_cut(s), false, cut_name(s)) }
+    }
+}
+/// Strokes that only show where `on` has paint.
+fn App.put_seen(a: App, mut w: AiFile, j: StrokeJob, run: Vec<u64>, on: Vec<u64>, name: str) {
+    let cut = a.solid_cut(on)
+    if cut.is_some() { w.cut_open() } else { w.o.push_str("u\n") }
+    for r in run { a.put_live(mut w, j, r, .None, "") }
+    a.put_seen_end(mut w, j, cut, on, name)
+}
+fn App.put_seen_end(a: App, mut w: AiFile, j: StrokeJob, cut: Option<(Vec<Path>, bool)>, on: Vec<u64>, name: str) {
+    if cut is .Some(c) { return w.cut_shut(c.0, c.1, name) }
+    w.o.push_str("$MASK_OPEN%_1 /Bool (Clipping) ,\n%_0 /Bool (Disabled) ,\n%_X=\n%_0 Ae\n%_u\n")
+    a.put_shades(mut w, j, on)
+    w.mask_shut(name)
+}
+/// A gradient in a mask: all in one colour, as see-through as it is in every place.
+fn AiFile.put_grad_shade(mut w: AiFile, mut s: AiWay, one: Shape, paint: Option<Col>) {
+    // In one colour with the strength of its own, or as it is.
+    let c = paint ?? Col {}
+    let g = one.grad.clone()
+    if paint.is_some() { for q in mut g.stops { q.c = Col { a: q.c.a, ..c } } }
+    // The words for a gradient have no remark sign of their own, so they are written apart and get one line by line.
+    let pre = s.pre.clone()
+    let was = std.mem.replace(mut w.o, std.bytes.Bytes.new())
+    let bare = AiWay {}
+    for q in one.paths { w.path_on(mut bare, Path { closed: true, ..q.clone() }) }
+    w.put_grad(mut bare, g, c.a.to_f64(), rings(one, 0.1))
+    let v = std.mem.replace(mut w.o, move was)
+    for l in (v.to_str() ?? "").split("\n") { if !l.is_empty() { w.o.push_str("$pre$l\n") } }
+    s.o.clear()
+    s.n = 0
+    s.open = false
+    w.turn(AI_CHUNK)
+}
+/// How many points the prints of one stroke in a mask may have together.
+const PRINT_POINTS: u64 = 30000
+/// How a stroke looks with its brush, as outlines of one strength each: Illustrator does not draw brushes in a mask when it opens the file.
+fn seen_art(k: AiKind, r: Vec<R>, seed: f32) -> Vec<(Vec<Path>, f32)> {
+    let out: Vec<(Vec<Path>, f32)> = []
+    if r.len() < 2 || k.bits.len() == 0 { return out }
+    let len = r[r.len() - 1].s
+    let mean: f32 = 0.0
+    for e in r { mean += e.h / r.len().to_f32() }
+    let size = mean / fmax(k.half, 0.001)
+    if k.how == LIVE_ART { for b in k.bits { put_bent(mut out, k, k.long, k.ends, b.q.clone(), b.op, r) } }
+    if k.how == LIVE_PATTERN {
+        let n = fmax(std.f32.round((len / fmax(size, 0.001) - k.cap * 2.0) / fmax(k.long, 0.001)), 1.0).to_u64()
+        let all = k.cap * 2.0 + n.to_f32() * k.long
+        for b in k.first { put_bent(mut out, k, all, 0.0, b.q.clone(), b.op, r) }
+        for b in k.bits {
+            let v: Vec<Path> = []
+            for i in 0..n { for q in b.q {
+                let z = q.clone()
+                z.map(Mat { e: k.cap + i.to_f32() * k.long })
+                v.push(move z)
+            } }
+            put_bent(mut out, k, all, 0.0, v, b.op, r)
+        }
+        for b in k.final {
+            let v = b.q.clone()
+            for q in mut v { q.map(Mat { e: all - k.cap }) }
+            put_bent(mut out, k, all, 0.0, v, b.op, r)
+        }
+    }
+    if k.how == LIVE_SCATTER && !k.tight {
+        let step = fmax(k.gap * k.long * size, 0.01)
+        let n = if k.dot { 1 } else { (len / step).to_u64() + 1 }
+        let each = anchors_of(k.bits)
+        while n > 1 && n * each > PRINT_POINTS {
+            // Fewer of them, further apart, where there would be too many to hold.
+            n = n - n / 4 - 1
+            step = len / n.to_f32()
+        }
+        let lo: u64 = 0
+        for i in 0..n {
+            let s = i.to_f32() * step
+            while lo + 2 < r.len() && r[lo + 1].s < s { lo += 1 }
+            let at = lo
+            let e = along(r, s, mut at)
+            let h = (seed * 1000.0).to_u64() * 4096 + i * 3
+            let big = size * mixf(k.least, 1.0, rand01(h))
+            let g = (rand01(h + 1) * 2.0 - 1.0) * k.turn / 57.29578 + (if k.follow { std.f32.atan2(e.d.y, e.d.x) } else { 0.0 })
+            let c = std.f32.cos(g) * big
+            let d = std.f32.sin(g) * big
+            let p = e.p.add(e.d.perp().mul((rand01(h + 2) * 2.0 - 1.0) * k.off * k.long * size))
+            for b in k.bits {
+                let v = b.q.clone()
+                for q in mut v { q.map(Mat { a: c, b: d, c: 0.0 - d, d: c, e: p.x, f: p.y }) }
+                out.push((move v, b.op))
+            }
+        }
+    }
+    out
+}
+fn put_bent(mut out: Vec<(Vec<Path>, f32)>, k: AiKind, long: f32, ends: f32, q: Vec<Path>, op: f32, r: Vec<R>) {
+    let v = bent_art(AiKind { bits: [AiBit { q: q.clone() }], long: long, ends: ends, half: k.half }, r)
+    // In a mask it is light and dark that count: points nobody can see there would only make the file large.
+    let big: f32 = 0.0
+    for e in r { big = fmax(big, e.h) }
+    let w: Vec<Path> = []
+    for z in v {
+        let ring: Vec<P> = []
+        for c in z.a { ring.push(c.p) }
+        let t = thin_ring(ring, big * 0.035)
+        if t.len() > 2 { w.push(poly_path(t)) }
+    }
+    if w.len() > 0 { out.push((move w, op)) }
+}

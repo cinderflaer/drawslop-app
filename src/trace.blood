@@ -1,0 +1,1651 @@
+/// Export of painted strokes as filled paths. A stroke is painted large, its tones become nested shapes of one
+/// colour laid on top of each other, and its colours become shapes that reach a little under their neighbours,
+/// so there is never a gap to see through. Strokes stay separate objects unless they mix with what is under them.
+namespace drawslop
+
+/// k pixels per canvas unit, most tones and colours, how far (in pixels) a curve may stray, smallest speck in square
+/// canvas units, steps per unit in the file (one over it must be a short decimal), and the tone and colour error that is good enough (of 255). even: shades up to so far apart are evened out, 0 for none. all: also what lies under other paint, in full. steps: whether shades may lie on each other, see shades.blood; a PDF has no masks.
+@derive(Copy)
+pub struct Detail { k: f32 = 2.5, tones: u64 = 10, cols: u64 = 110, tol: f32 = 0.8, speck: f32 = 0.45, grid: f32 = 10.0, err: f32 = 7.0, cerr: f32 = 3.5, exact: bool = false, even: i64 = 0, all: bool = false, steps: bool = true }
+pub const DETAILS: [str; 5] = ["Light", "Normal", "Fine", "Flat", "Exact"]
+pub fn detail_of(how: u64) -> Detail {
+    match how {
+        0 => Detail { k: 2.0, tones: 7, cols: 64, tol: 0.75, speck: 0.7, grid: 10.0, err: 10.0, cerr: 5.0, even: 11 }
+        2 => Detail { k: 5.0, tones: 20, cols: 200, tol: 0.4, speck: 0.12, grid: 25.0, err: 3.0, cerr: 2.5, all: true }
+        4 => Detail { k: 2.0, exact: true }
+        _ => Detail {}
+    }
+}
+/// A painted piece of a layer: premultiplied colours, and where it lies on the canvas.
+/// cuts: when not all of it was kept, the places that were.
+pub struct Shot { px: Vec<u8> = [], w: u64 = 0, h: u64 = 0, x: f32 = 0.0, y: f32 = 0.0, k: f32 = 1.0, bad: bool = false, cuts: Vec<ShotCut> = [] }
+pub struct ShotCut { x: u64 = 0, y: u64 = 0, w: u64 = 0, px: Vec<u8> = [] }
+
+// ---- Outlines on the pixel grid
+/// What is being outlined: pixels marked in `on` (one spare pixel all around). Where the line runs between two
+/// pixels comes from the strengths in `a` around `at`, or for colours from how close each is to the two colours. `lean`: how far, in pixels,
+/// a colour goes out over weaker paint, and stays away from stronger. `nest`: a colour and all after it, see shades.blood. `lev`: the strength each pixel was given, with the line halfway between two.
+struct Fieldmap { on: Vec<u8> = [], w: u64 = 0, h: u64 = 0, at: f32 = 127.5, own: u8 = 0, colours: bool = false, open: bool = false, ox: u64 = 0, oy: u64 = 0, lean: f32 = 0.0, lev: Vec<u8> = [], nest: bool = false }
+/// Labels of a coloured picture, 255 where there is nothing.
+struct Tinted { lab: Vec<u8> = [], pal: Vec<Col> = [], box: Vec<u64> = [] }
+const NOTHING: u8 = 255
+
+@inline fn tint_gap(s: Shot, i: u64, p: Col, q: Col) -> f32 {
+    let a = fmax(s.px[i * 4 + 3].to_f32(), 1.0) / 255.0
+    let r = s.px[i * 4].to_f32() / a - (p.r + q.r) * 0.5
+    let g = s.px[i * 4 + 1].to_f32() / a - (p.g + q.g) * 0.5
+    let b = s.px[i * 4 + 2].to_f32() / a - (p.b + q.b) * 0.5
+    r * (p.r - q.r) + g * (p.g - q.g) + b * (p.b - q.b)
+}
+/// How far from the pixel inside (0) to the one outside (1) the outline crosses.
+fn crossing(f: Fieldmap, a: Vec<u8>, s: Shot, t: Tinted, p: u64, q: u64) -> f32 {
+    // p and q are places in `on`, which may cover only a part of the picture from ox, oy; a neighbour outside the picture has no strength.
+    let w = f.w + 2
+    let i = (p / w - 1 + f.oy) * s.w + p % w - 1 + f.ox
+    let qx = q % w + f.ox
+    let qy = q / w + f.oy
+    let far = qx == 0 || qy == 0 || qx > s.w || qy > s.h
+    let j = if far { 0 } else { (qy - 1) * s.w + qx - 1 }
+    if f.nest { return step_crossing(f, s, t, i, j, far) }
+    if f.colours {
+        if far || t.lab[i] != f.own { return 0.5 }
+        if t.lab[j] != NOTHING {
+            let c = t.pal[f.own.to_u64()]
+            let d = t.pal[t.lab[j].to_u64()]
+            let u = tint_gap(s, i, c, d)
+            let v = tint_gap(s, j, c, d)
+            let more = if f.lean > 0.0 { clampf((a[i].to_f32() - a[j].to_f32()) / 24.0, -1.0, 1.0) * f.lean } else { 0.0 }
+            return if u - v < 0.001 { 0.5 + more } else { clampf(u / (u - v), 0.05, 0.95) + more }
+        }
+        if f.open { return 0.5 }
+    }
+    let u = a[i].to_f32()
+    let v = if far { 0.0 } else { a[j].to_f32() }
+    if f.lev.len() > 0 && !far {
+        if f.lev[i] == f.lev[j] || u - v < 0.001 { return 0.5 }
+        return clampf((u - (f.lev[i].to_f32() + f.lev[j].to_f32()) * 0.5) / (u - v), 0.02, 0.98)
+    }
+    if u - v < 0.001 { 0.5 } else { clampf((u - f.at) / (u - v), 0.02, 0.98) }
+}
+/// loose: how much further than others the line may stray at each point, where that is known, see hush.blood.
+struct Rings { p: Vec<P> = [], ends: Vec<u64> = [], loose: Vec<f32> = [] }
+/// Once around a border from a pixel at x, y (counted from one), when strength alone says where it runs; see crossing(). Twice the ground within it.
+fn walk(mut out: Vec<P>, mut seen: Vec<u8>, f: Fieldmap, a: Vec<u8>, step: [i64; 4], from: u64, x0: u64, y0: u64) -> f64 {
+    let sum: f64 = 0.0
+    let p = from
+    let x = x0
+    let y = y0
+    let d: u64 = 0
+    let last = P {}
+    let first = true
+    while true {
+        let q = (p.to_i64() + step[d]).to_u64()
+        if d == 0 { seen[p] = 1 }
+        // Where that neighbour is.
+        let nx = if d == 0 { x + 1 } else { if d == 2 { x - 1 } else { x } }
+        let ny = if d == 1 { y + 1 } else { if d == 3 { y - 1 } else { y } }
+        let u = a[(y - 1) * f.w + x - 1].to_f32()
+        let v = if nx == 0 || ny == 0 || nx > f.w || ny > f.h { 0.0 } else { a[(ny - 1) * f.w + nx - 1].to_f32() }
+        let c = if u - v < 0.001 { 0.5 } else { clampf((u - f.at) / (u - v), 0.02, 0.98) }
+        let ex = x.to_f32() - 0.5
+        let ey = y.to_f32() - 0.5
+        let at = if d == 0 { pt(ex + c, ey) } else { if d == 1 { pt(ex, ey + c) } else { if d == 2 { pt(ex - c, ey) } else { pt(ex, ey - c) } } }
+        if !first { sum += (last.x * at.y - last.y * at.x).to_f64() }
+        first = false
+        last = at
+        out.push(at)
+        let r = (d + 1) & 3
+        let p1 = (p.to_i64() + step[r]).to_u64()
+        let q1 = (q.to_i64() + step[r]).to_u64()
+        if f.on[p1] == 0 { d = r } else {
+            // One to the side of where it was looking; and from there also one ahead.
+            if f.on[q1] == 0 { p = p1 } else {
+                p = q1
+                if d == 0 { x += 1 } else { if d == 1 { y += 1 } else { if d == 2 { x -= 1 } else { y -= 1 } } }
+                d = (d + 3) & 3
+            }
+            if r == 0 { x += 1 } else { if r == 1 { y += 1 } else { if r == 2 { x -= 1 } else { y -= 1 } } }
+        }
+        if d == 0 && p == from { break }
+    }
+    sum
+}
+/// Follows every border once. Outer borders run one way round and holes the other. Rings under `least` are dropped.
+fn borders(f: Fieldmap, a: Vec<u8>, s: Shot, t: Tinted, least: f32) -> Rings { borders_to(f, a, s, t, least, 1u64 << 40) }
+/// The same, but no more once there are more than `most` rings: for who only wants to know that there are too many.
+fn borders_to(f: Fieldmap, a: Vec<u8>, s: Shot, t: Tinted, least: f32, most: u64) -> Rings {
+    let out = Rings { p: Vec.with_capacity(4096) }
+    let w = f.w + 2
+    let seen: Vec<u8> = Vec.filled(f.on.len(), 0)
+    let step: [i64; 4] = [1, w.to_i64(), -1, 0 - w.to_i64()]
+    let plain = !f.colours && f.lev.len() == 0 && f.ox == 0 && f.oy == 0 && s.w == f.w && s.h == f.h
+    for y in 1..=f.h {
+        let clear: u64 = 0
+        for x in 1..=f.w {
+            let from = y * w + x
+            // Sixteen at a time as long as nothing ends there.
+            if x < clear { continue }
+            if x + 16 <= f.w && f.on.len() >= from + 17 { if std.simd.u8x16.load_slice(f.on, from).sat_sub(std.simd.u8x16.load_slice(f.on, from + 1)).reduce_add() == 0 {
+                clear = x + 16
+                continue
+            } }
+            if f.on[from] == 0 || f.on[from + 1] != 0 || seen[from] != 0 { continue }
+            let start = out.p.len()
+            let p = from
+            let d: u64 = 0
+            let sum: f64 = 0.0
+            if plain {
+                sum = walk(mut out.p, mut seen, f, a, step, from, x, y)
+            } else { while true {
+                let q = (p.to_i64() + step[d]).to_u64()
+                if d == 0 { seen[p] = 1 }
+                let c = crossing(f, a, s, t, p, q)
+                let e = pt((p % w + f.ox).to_f32() - 0.5, (p / w + f.oy).to_f32() - 0.5)
+                let at = match d {
+                    0 => pt(e.x + c, e.y)
+                    1 => pt(e.x, e.y + c)
+                    2 => pt(e.x - c, e.y)
+                    _ => pt(e.x, e.y - c)
+                }
+                if out.p.len() > start {
+                    let l = out.p[out.p.len() - 1]
+                    sum += (l.x * at.y - l.y * at.x).to_f64()
+                }
+                out.p.push(at)
+                let r = (d + 1) % 4
+                let p1 = (p.to_i64() + step[r]).to_u64()
+                let q1 = (q.to_i64() + step[r]).to_u64()
+                if f.on[p1] == 0 { d = r } else {
+                    if f.on[q1] == 0 { p = p1 } else {
+                        p = q1
+                        d = (d + 3) % 4
+                    }
+                }
+                if d == 0 && p == from { break }
+            } }
+            let l = out.p[out.p.len() - 1]
+            let z = out.p[start]
+            sum += (l.x * z.y - l.y * z.x).to_f64()
+            if std.f64.abs(sum) * 0.5 < least.to_f64() { out.p.truncate(start) } else {
+                out.ends.push(out.p.len())
+                if out.ends.len() > most { return out }
+            }
+        }
+    }
+    out
+}
+
+// ---- Writing
+/// Whole numbers on the file's own grid, each written as a step from the last.
+priv struct Pen2 { x: i64 = 0, y: i64 = 0, sign: bool = true }
+priv fn put_step(mut o: std.bytes.Bytes, v: i64, mut sep: bool) {
+    if sep && v >= 0 { o.push_byte(' ') }
+    o.push_i64(v)
+    sep = true
+}
+fn put_float(mut o: std.bytes.Bytes, v: f32) {
+    let n = std.f32.round(fmax(v, 0.0) * 1000.0).to_u64()
+    o.push_u64(n / 1000)
+    let f = n % 1000
+    if f == 0 { return }
+    o.push_byte('.')
+    if f < 100 { o.push_byte('0') }
+    if f < 10 { o.push_byte('0') }
+    while f % 10 == 0 { f = f / 10 }
+    o.push_u64(f)
+}
+fn put_hex(mut o: std.bytes.Bytes, c: Col) {
+    let v: [f32; 3] = [c.r, c.g, c.b]
+    let d = "0123456789abcdef"
+    o.push_byte('#')
+    for q in v {
+        let n = clampf(q + 0.5, 0.0, 255.0).to_u64()
+        o.push_byte(d.byte(n / 16))
+        o.push_byte(d.byte(n % 16))
+    }
+}
+/// The rings as one path. `m` turns pixels into the file's grid.
+fn put_rings(mut o: std.bytes.Bytes, r: Rings, m: f32, tol: f32) {
+    let from: u64 = 0
+    for end in r.ends {
+        let v: Vec<P> = []
+        for i in from..end {
+            // Points closer together than they need to be only slow the fitting down.
+            if v.len() > 0 && i + 1 < end && r.p[i].dist(v[v.len() - 1]) < 0.45 { continue }
+            v.push(r.p[i])
+        }
+        v.push(r.p[from])
+        from = end
+        let q = fit_ring(v, tol)
+        let n = q.a.len()
+        if n < 2 { continue }
+        let at = q.a[0].p
+        let x = std.f32.round(at.x * m).to_i64()
+        let y = std.f32.round(at.y * m).to_i64()
+        o.push_byte('M')
+        o.push_i64(x)
+        if y >= 0 { o.push_byte(' ') }
+        o.push_i64(y)
+        let last: u8 = 'M'
+        for k in 0..n {
+            let e = q.a[k]
+            let g = q.a[(k + 1) % n]
+            let ux = std.f32.round(e.o.x * m).to_i64() - x
+            let uy = std.f32.round(e.o.y * m).to_i64() - y
+            let vx = std.f32.round(g.i.x * m).to_i64() - x
+            let vy = std.f32.round(g.i.y * m).to_i64() - y
+            let wx = std.f32.round(g.p.x * m).to_i64() - x
+            let wy = std.f32.round(g.p.y * m).to_i64() - y
+            if wx == 0 && wy == 0 && n > 2 { continue }
+            let c = if seg_dist(e.o, e.p, g.p) < tol * 0.12 && seg_dist(g.i, e.p, g.p) < tol * 0.12 { 'l' } else { 'c' }
+            let sep = c == last
+            if !sep { o.push_byte(c) }
+            last = c
+            if c == 'c' {
+                put_step(mut o, ux, mut sep)
+                put_step(mut o, uy, mut sep)
+                put_step(mut o, vx, mut sep)
+                put_step(mut o, vy, mut sep)
+            }
+            put_step(mut o, wx, mut sep)
+            put_step(mut o, wy, mut sep)
+            x += wx
+            y += wy
+        }
+        o.push_byte('z')
+    }
+}
+
+// ---- Tones
+/// The few strengths that stand for all of them, lowest first; nothing at all is always one of them and is left out.
+/// `n` counts the pixels of each strength.
+pub fn tones(n: [f32], most: u64, err: f32) -> Vec<f32> {
+    let hi: u64 = 255
+    while hi > 0 && n[hi] <= 0.0 { hi -= 1 }
+    if hi < 3 { return [] }
+    let all: f32 = 0.0
+    for i in 1..256u64 { all += n[i] }
+    let v: Vec<f32> = [hi.to_f32()]
+    while true {
+        for _ in 0..12u64 {
+            let sum: Vec<f32> = Vec.filled(v.len(), 0.0)
+            let wt: Vec<f32> = Vec.filled(v.len(), 0.0)
+            let k: u64 = 0
+            for i in 1..256u64 {
+                let x = i.to_f32()
+                if k == 0 && x < v[0] * 0.5 { continue }
+                while k + 1 < v.len() && x > (v[k] + v[k + 1]) * 0.5 { k += 1 }
+                sum[k] += x * n[i]
+                wt[k] += n[i]
+            }
+            for j in 0..v.len() { if wt[j] > 0.0 { v[j] = sum[j] / wt[j] } }
+        }
+        // Where the leftover error is largest, one more tone goes in.
+        let bad: Vec<f32> = Vec.filled(v.len() + 1, 0.0)
+        let lo: Vec<f32> = Vec.filled(v.len() + 1, 0.0)
+        let mass: Vec<f32> = Vec.filled(v.len() + 1, 0.0)
+        let size: Vec<f32> = Vec.filled(v.len() + 1, 0.0)
+        let k: u64 = 0
+        let e2: f32 = 0.0
+        for i in 1..256u64 {
+            let x = i.to_f32()
+            while k < v.len() && x > (if k == 0 { v[0] * 0.5 } else { (v[k - 1] + v[k]) * 0.5 }) { k += 1 }
+            let c = if k == 0 { 0.0 } else { v[k - 1] }
+            let d = x - c
+            bad[k] += d * d * n[i]
+            size[k] += n[i]
+            e2 += d * d * n[i]
+            // Two halves of the group, to know where to split it.
+            if d < 0.0 || k == 0 {
+                lo[k] += x * n[i]
+                mass[k] += n[i]
+            }
+        }
+        let w: u64 = 0
+        for j in 0..bad.len() { if bad[j] > bad[w] { w = j } }
+        // A soft end is small next to a solid stroke, but its steps are what one sees.
+        let rough = size[w] > all * 0.002 && std.f32.sqrt(bad[w] / size[w]) > err * 1.6
+        if v.len() >= most || (std.f32.sqrt(e2 / fmax(all, 1.0)) <= err && !rough) { break }
+        if mass[w] <= 0.0 { break }
+        let x = lo[w] / mass[w]
+        if w == 0 { v.push(x) } else {
+            let c = v[w - 1]
+            v[w - 1] = x
+            v.push(2.0 * c - x)
+        }
+        for j in 0..v.len() { v[j] = clampf(v[j], 1.0, 255.0) }
+        v.sort_by { p, q => if p < q { Ordering.Less } else { if p > q { Ordering.Greater } else { Ordering.Equal } } }
+    }
+    // Tones a hair apart are one, and almost solid is solid.
+    let out: Vec<f32> = []
+    for x in v { if out.len() == 0 || x - out[out.len() - 1] > 2.0 { out.push(x) } else { out[out.len() - 1] = x } }
+    let l = out.len() - 1
+    if out[l] > 250.0 { out[l] = 255.0 }
+    out
+}
+/// tone_count, where each pixel counts for as much as shows of it.
+fn seen_tones(a: Vec<u8>, w: u64, h: u64, see: Vec<u8>) -> Vec<f32> {
+    let n: Vec<f32> = Vec.filled(256, 0.0)
+    for y in 0..h { for x in 0..w {
+        let i = y * w + x
+        if a[i] == 0 { continue }
+        let c = a[i]
+        let l = if x > 0 { a[i - 1] } else { 0 }
+        let r = if x + 1 < w { a[i + 1] } else { 0 }
+        let u = if y > 0 { a[i - w] } else { 0 }
+        let d = if y + 1 < h { a[i + w] } else { 0 }
+        let lo = c
+        let hi = c
+        for q in [l, r, u, d] {
+            if q < lo { lo = q }
+            if q > hi { hi = q }
+        }
+        let g = hi - lo
+        n[c.to_u64()] += (if g > 150 { 0.002 } else { if g > 60 { 0.05 } else { 1.0 } }) * (see[i].to_f32() + 4.0) / 259.0
+    } }
+    n
+}
+/// Counts strengths. Pixels on a crisp border are only a sign of where that border is, so they count for little.
+fn tone_count(a: Vec<u8>, w: u64, h: u64) -> Vec<f32> {
+    let n: Vec<f32> = Vec.filled(256, 0.0)
+    // How much it differs from the ones beside, above and below, for one row.
+    let gap: Vec<u8> = Vec.filled(w, 0)
+    for y in 0..h {
+        let row = y * w
+        let x: u64 = 0
+        while x < w {
+            if x > 0 && x + 17 <= w && y > 0 && y + 1 < h {
+                let c = std.simd.u8x16.load_slice(a, row + x)
+                let l = std.simd.u8x16.load_slice(a, row + x - 1)
+                let r = std.simd.u8x16.load_slice(a, row + x + 1)
+                let u = std.simd.u8x16.load_slice(a, row + x - w)
+                let d = std.simd.u8x16.load_slice(a, row + x + w)
+                c.max(l).max(r).max(u).max(d).sat_sub(c.min(l).min(r).min(u).min(d)).store_slice(mut gap, x)
+                x += 16
+                continue
+            }
+            let i = row + x
+            let lo = a[i]
+            let hi = a[i]
+            if x > 0 { if a[i - 1] < lo { lo = a[i - 1] } else { if a[i - 1] > hi { hi = a[i - 1] } } }
+            if y > 0 { if a[i - w] < lo { lo = a[i - w] } else { if a[i - w] > hi { hi = a[i - w] } } }
+            if x + 1 < w { if a[i + 1] < lo { lo = a[i + 1] } else { if a[i + 1] > hi { hi = a[i + 1] } } }
+            if y + 1 < h { if a[i + w] < lo { lo = a[i + w] } else { if a[i + w] > hi { hi = a[i + w] } } }
+            gap[x] = hi - lo
+            x += 1
+        }
+        for x in 0..w {
+            let c = a[row + x]
+            if c > 0 { n[c.to_u64()] += if gap[x] > 150 { 0.002 } else { if gap[x] > 60 { 0.05 } else { 1.0 } } }
+        }
+    }
+    n
+}
+/// How strong each nested shape must be so that together they give the tones.
+pub fn stack_ops(v: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let was: f32 = 0.0
+    for x in v {
+        out.push(if was > 254.5 { 0.0 } else { 1.0 - (255.0 - x) / (255.0 - was) })
+        was = x
+    }
+    out
+}
+fn over_tone(a: Vec<u8>, w: u64, h: u64, at: f32) -> Fieldmap {
+    let f = Fieldmap { on: Vec.filled((w + 2) * (h + 2), 0), w: w, h: h, at: at }
+    let least = std.f32.ceil(at).to_u8()
+    for y in 0..h {
+        let from = y * w
+        let to = (y + 1) * (w + 2) + 1
+        let x: u64 = 0
+        if least > 0 { while x + 16 <= w {
+            std.simd.u8x16.load_slice(a, from + x).sat_sub(std.simd.u8x16.splat(least - 1)).min(std.simd.u8x16.splat(1)).store_slice(mut f.on, to + x)
+            x += 16
+        } }
+        for i in x..w { if a[from + i] >= least { f.on[to + i] = 1 } }
+    }
+    f
+}
+
+// ---- Colours
+/// Instead of a number of bits: the fixed scale, see bin_of().
+pub const FIXED: u64 = 9
+const BINS: u64 = 52 * 33 * 33
+@inline fn pt3(r: u64, g: u64, b: u64) -> (u64, u64, u64) {
+    let y = r * 299 + g * 587 + b * 114
+    ((y + 2500) / 5000, (b * 500 + 127500 + 4000 - (r * 169 + g * 331)) / 8000, (r * 500 + 127500 + 4000 - (g * 419 + b * 81)) / 8000)
+}
+/// The colour in the middle of a step of the fixed scale.
+fn fixed_colour(bin: u64) -> Col {
+    let y = (bin / 1089).to_f32() * 5.0
+    let u = (bin / 33 % 33).to_f32() * 8.0 - 127.5
+    let v = (bin % 33).to_f32() * 8.0 - 127.5
+    Col { r: clampf(y + 1.402 * v, 0.0, 255.0), g: clampf(y - 0.344 * u - 0.714 * v, 0.0, 255.0), b: clampf(y + 1.772 * u, 0.0, 255.0) }
+}
+fn bins_of(sh: u64) -> u64 { if sh == FIXED { BINS } else { 1u64 << ((8 - sh) * 3) } }
+@inline fn bin_of(s: Shot, i: u64, sh: u64) -> u64 {
+    let a = s.px[i * 4 + 3].to_u64()
+    let h = a / 2
+    let r = (s.px[i * 4].to_u64() * 255 + h) / a
+    let g = (s.px[i * 4 + 1].to_u64() * 255 + h) / a
+    let b = (s.px[i * 4 + 2].to_u64() * 255 + h) / a
+    if sh == FIXED {
+        // Lightness in steps of 5, the two colour axes in steps of 8: the same scale wherever one looks.
+        let q = pt3(if r > 255 { 255 } else { r }, if g > 255 { 255 } else { g }, if b > 255 { 255 } else { b })
+        return (q.0 * 33 + q.1) * 33 + q.2
+    }
+    let u = 1u64 << (8 - sh)
+    let x = (if r > 255 { 255u64 } else { r }) >> sh
+    let y = (if g > 255 { 255u64 } else { g }) >> sh
+    let z = (if b > 255 { 255u64 } else { b }) >> sh
+    (x * u + y) * u + z
+}
+@inline fn col_gap(a: Col, b: Col) -> f32 {
+    let r = a.r - b.r
+    let g = a.g - b.g
+    let c = a.b - b.b
+    r * r + g * g + c * c
+}
+/// The colours in use, each a group of near ones. `a` counts pixels.
+fn colour_groups(s: Shot, floor: u8, sh: u64) -> Vec<(u64, Col)> {
+    let n: Vec<f64> = Vec.filled(bins_of(sh) * 4, 0.0)
+    for i in 0..s.w * s.h {
+        if s.px[i * 4 + 3] < floor { continue }
+        let b = bin_of(s, i, sh) * 4
+        let a = s.px[i * 4 + 3].to_f64() / 255.0
+        n[b] += s.px[i * 4].to_f64()
+        n[b + 1] += s.px[i * 4 + 1].to_f64()
+        n[b + 2] += s.px[i * 4 + 2].to_f64()
+        n[b + 3] += a
+    }
+    let out: Vec<(u64, Col)> = []
+    for b in 0..n.len() / 4 {
+        let c = n[b * 4 + 3]
+        if c > 0.0 { out.push((b, Col { r: (n[b * 4] / c).to_f32(), g: (n[b * 4 + 1] / c).to_f32(), b: (n[b * 4 + 2] / c).to_f32(), a: c.to_f32() })) }
+    }
+    out
+}
+fn mean_colour(v: Vec<(u64, Col)>) -> (Col, f32) {
+    let m = Col { a: 0.0 }
+    for e in v {
+        let c = e.1
+        m = Col { r: m.r + c.r * c.a, g: m.g + c.g * c.a, b: m.b + c.b * c.a, a: m.a + c.a }
+    }
+    let k = 1.0 / fmax(m.a, 0.001)
+    m = Col { r: m.r * k, g: m.g * k, b: m.b * k, a: m.a }
+    let d: f32 = 0.0
+    for e in v { d += col_gap(e.1, m) * e.1.a }
+    (m, std.f32.sqrt(d * k))
+}
+/// Picks the colours that stand for all of them, most used first. `seen` is how many pixels a colour needs to matter.
+fn pick_colours(v: Vec<(u64, Col)>, most: u64, err: f32, seen: f32) -> Vec<Col> {
+    let m = mean_colour(v)
+    let pal: Vec<Col> = [m.0]
+    while true {
+        let e2: f32 = 0.0
+        let worst: f32 = 0.0
+        let odd: f32 = 0.0
+        let next = Col {}
+        for _ in 0..(if pal.len() > 40 { 1u64 } else { 4 }) {
+            let sum: Vec<Col> = Vec.filled(pal.len(), Col { a: 0.0 })
+            e2 = 0.0
+            worst = 0.0
+            odd = 0.0
+            for i in 0..v.len() {
+                let c = v[i].1
+                let b: u64 = 0
+                let bd: f32 = 1.0e9
+                for j in 0..pal.len() {
+                    let g = col_gap(c, pal[j])
+                    if g < bd {
+                        bd = g
+                        b = j
+                    }
+                }
+                let q = sum[b]
+                sum[b] = Col { r: q.r + c.r * c.a, g: q.g + c.g * c.a, b: q.b + c.b * c.a, a: q.a + c.a }
+                e2 += bd * c.a
+                // A colour that covers little still counts: a blend from one to the next is made of those.
+                if c.a > seen { odd = fmax(odd, bd) }
+                let far = bd * std.f32.sqrt(std.f32.sqrt(c.a))
+                if far > worst {
+                    worst = far
+                    next = c
+                }
+            }
+            for j in 0..pal.len() { if sum[j].a > 0.0 {
+                let k = 1.0 / sum[j].a
+                pal[j] = Col { r: sum[j].r * k, g: sum[j].g * k, b: sum[j].b * k, a: sum[j].a }
+            } }
+        }
+        if pal.len() >= most || worst <= 0.0 || (std.f32.sqrt(e2 / fmax(m.0.a, 0.001)) <= err && std.f32.sqrt(odd) <= err * 2.0) { break }
+        pal.push(next)
+    }
+    pal.sort_by { p, q => if p.a > q.a { Ordering.Less } else { if p.a < q.a { Ordering.Greater } else { Ordering.Equal } } }
+    pal
+}
+/// Gives every pixel its nearest colour, then lets go of lone pixels, threads and specks.
+fn tinted(s: Shot, v: Vec<(u64, Col)>, move pal: Vec<Col>, floor: u8, open: bool, least: f32, sh: u64) -> Tinted {
+    let n = s.w * s.h
+    let to: Vec<u8> = Vec.filled(bins_of(sh), 0)
+    for e in v {
+        let b: u64 = 0
+        let bd: f32 = 1.0e9
+        for j in 0..pal.len() {
+            let g = col_gap(e.1, pal[j])
+            if g < bd {
+                bd = g
+                b = j
+            }
+        }
+        to[e.0] = b.to_u8()
+    }
+    let lab: Vec<u8> = Vec.filled(n, NOTHING)
+    for i in 0..n { if s.px[i * 4 + 3] >= floor { lab[i] = to[bin_of(s, i, sh)] } }
+    settled(s, move lab, move pal, open, least)
+}
+/// Lets go of lone pixels, threads and specks among the colours that pixels were given.
+fn settled(s: Shot, move lab: Vec<u8>, move pal: Vec<Col>, open: bool, least: f32) -> Tinted {
+    let n = s.w * s.h
+    let w = s.w
+    let was = lab.clone()
+    // Where two colours meet sharply the pixels between them belong to the nearer one. Without this every border
+    // would carry a frayed ribbon of in-between colours.
+    for y in 1..fmax(s.h.to_f32() - 1.0, 1.0).to_u64() {
+        for x in 1..fmax(w.to_f32() - 1.0, 1.0).to_u64() {
+            let i = y * w + x
+            if was[i] == NOTHING { continue }
+            let gap: f32 = 0.0
+            let lo = i
+            let hi = i
+            for d in 0..2u64 {
+                let e = if d == 0 { 1u64 } else { w }
+                if was[i - e] == NOTHING || was[i + e] == NOTHING || was[i - e] == was[i + e] { continue }
+                let g = col_gap(pal[was[i - e].to_u64()], pal[was[i + e].to_u64()])
+                if g > gap {
+                    gap = g
+                    lo = i - e
+                    hi = i + e
+                }
+            }
+            if gap < 3600.0 { continue }
+            let c = pal[was[i].to_u64()]
+            lab[i] = if col_gap(c, pal[was[lo].to_u64()]) < col_gap(c, pal[was[hi].to_u64()]) { was[lo] } else { was[hi] }
+        }
+    }
+    was = lab.clone()
+    // A pixel with too few of its own around it is the blend along a border, not a colour of its own.
+    for y in 1..fmax(s.h.to_f32() - 1.0, 1.0).to_u64() {
+        for x in 1..fmax(w.to_f32() - 1.0, 1.0).to_u64() {
+            let i = y * w + x
+            let c = was[i]
+            if c == NOTHING || (was[i - 1] == c && was[i + 1] == c) && (was[i - w] == c || was[i + w] == c) { continue }
+            let r: [u8; 8] = [was[i - 1], was[i + 1], was[i - w], was[i + w], was[i - w - 1], was[i - w + 1], was[i + w - 1], was[i + w + 1]]
+            let same: u64 = 0
+            for q in r { if q == c { same += 1 } }
+            if same > 2 { continue }
+            let best = c
+            let bn: f32 = 1.0e9
+            for q in r {
+                if q == c || q == NOTHING { continue }
+                let k: u64 = 0
+                for z in r { if z == q { k += 1 } }
+                let g = col_gap(pal[c.to_u64()], pal[q.to_u64()])
+                if k > 1 && g < bn {
+                    bn = g
+                    best = q
+                }
+            }
+            lab[i] = best
+        }
+    }
+    // Specks join the neighbour they touch most.
+    let done: Vec<bool> = Vec.filled(n, false)
+    let few = std.f32.ceil(least).to_u64()
+    let blob: Vec<u32> = []
+    for i in 0..n {
+        if done[i] || lab[i] == NOTHING { continue }
+        let c = lab[i]
+        blob.clear()
+        blob.push(i.to_u32())
+        done[i] = true
+        let k: u64 = 0
+        let around: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+        let who: [u8; 8] = [255, 255, 255, 255, 255, 255, 255, 255]
+        while k < blob.len() {
+            let j = blob[k].to_u64()
+            k += 1
+            let x = j % w
+            let y = j / w
+            for d in 0..4u64 {
+                if (d == 0 && x == 0) || (d == 1 && x + 1 == w) || (d == 2 && y == 0) || (d == 3 && y + 1 == s.h) { continue }
+                let e = match d {
+                    0 => j - 1
+                    1 => j + 1
+                    2 => j - w
+                    _ => j + w
+                }
+                if lab[e] == c {
+                    if !done[e] {
+                        done[e] = true
+                        blob.push(e.to_u32())
+                    }
+                } else { if lab[e] != NOTHING {
+                    for z in 0..8u64 {
+                        if who[z] == lab[e] || who[z] == NOTHING {
+                            who[z] = lab[e]
+                            around[z] += 1
+                            break
+                        }
+                    }
+                } }
+            }
+        }
+        if blob.len() < few * 12 && who[0] != NOTHING {
+            let b: u64 = 0
+            for z in 1..8u64 { if around[z] > around[b] { b = z } }
+            // The less it stands out, the larger a speck may be and still go unseen.
+            let g = std.f32.sqrt(col_gap(pal[c.to_u64()], pal[who[b].to_u64()]))
+            if blob.len().to_f32() < least * clampf(90.0 / fmax(g, 1.0), 1.0, 12.0) { for j in blob { lab[j.to_u64()] = who[b] } }
+        }
+    }
+    if open {
+        // Colour spreads out past where it can be read, so the soft edge that cuts it always has some.
+        let edge: Vec<u32> = []
+        for i in 0..n {
+            if lab[i] == NOTHING { continue }
+            let x = i % w
+            if (x > 0 && lab[i - 1] == NOTHING) || (x + 1 < w && lab[i + 1] == NOTHING) || (i >= w && lab[i - w] == NOTHING) || (i + w < n && lab[i + w] == NOTHING) { edge.push(i.to_u32()) }
+        }
+        let k: u64 = 0
+        let far: u64 = 0
+        while far < 48 && k < edge.len() {
+            let to_ = edge.len()
+            far += 1
+            while k < to_ {
+                let j = edge[k].to_u64()
+                k += 1
+                let x = j % w
+                let y = j / w
+                if x > 0 && lab[j - 1] == NOTHING {
+                    lab[j - 1] = lab[j]
+                    edge.push((j - 1).to_u32())
+                }
+                if x + 1 < w && lab[j + 1] == NOTHING {
+                    lab[j + 1] = lab[j]
+                    edge.push((j + 1).to_u32())
+                }
+                if y > 0 && lab[j - w] == NOTHING {
+                    lab[j - w] = lab[j]
+                    edge.push((j - w).to_u32())
+                }
+                if y + 1 < s.h && lab[j + w] == NOTHING {
+                    lab[j + w] = lab[j]
+                    edge.push((j + w).to_u32())
+                }
+            }
+        }
+    }
+    let box = boxes_of(lab, w, s.h, pal.len())
+    Tinted { lab: move lab, pal: move pal, box: move box }
+}
+/// Left, top, right and bottom of each colour; right is 0 where there is none.
+fn boxes_of(lab: Vec<u8>, w: u64, h: u64, most: u64) -> Vec<u64> {
+    let box: Vec<u64> = Vec.filled(most * 4, 0)
+    for i in 0..w * h {
+        if lab[i] == NOTHING { continue }
+        let c = lab[i].to_u64() * 4
+        let x = i % w
+        let y = i / w
+        if box[c + 2] == 0 {
+            box[c] = x
+            box[c + 1] = y
+        }
+        if x < box[c] { box[c] = x }
+        if x + 1 > box[c + 2] { box[c + 2] = x + 1 }
+        box[c + 3] = y + 1
+    }
+    box
+}
+/// One colour's place, reaching two pixels under the colours that are painted after it.
+fn colour_field(t: Tinted, w: u64, h: u64, own: u8, at: f32, open: bool) -> Option<Fieldmap> {
+    let c = own.to_u64() * 4
+    if t.box[c + 2] == 0 { return .None }
+    // Only as much of the picture as the colour can reach.
+    let x0 = if t.box[c] > 2 { t.box[c] - 2 } else { 0 }
+    let y0 = if t.box[c + 1] > 2 { t.box[c + 1] - 2 } else { 0 }
+    let x1 = if t.box[c + 2] + 2 < w { t.box[c + 2] + 2 } else { w }
+    let y1 = if t.box[c + 3] + 2 < h { t.box[c + 3] + 2 } else { h }
+    let fw = x1 - x0
+    let f = Fieldmap { on: Vec.filled((fw + 2) * (y1 - y0 + 2), 0), w: fw, h: y1 - y0, at: at, own: own, colours: true, open: open, ox: x0, oy: y0 }
+    for y in t.box[c + 1]..t.box[c + 3] {
+        for x in t.box[c]..t.box[c + 2] {
+            let i = y * w + x
+            if t.lab[i] != own { continue }
+            f.on[(y - y0 + 1) * (fw + 2) + x - x0 + 1] = 1
+            let later = (x > 0 && t.lab[i - 1] != NOTHING && t.lab[i - 1] > own) || (x + 1 < w && t.lab[i + 1] != NOTHING && t.lab[i + 1] > own) || (y > 0 && t.lab[i - w] != NOTHING && t.lab[i - w] > own) || (y + 1 < h && t.lab[i + w] != NOTHING && t.lab[i + w] > own)
+            if !later { continue }
+            for v in (if y > 2 { y - 2 } else { 0 })..(if y + 3 < h { y + 3 } else { h }) {
+                for u in (if x > 2 { x - 2 } else { 0 })..(if x + 3 < w { x + 3 } else { w }) {
+                    let q = t.lab[v * w + u]
+                    if q != NOTHING && q > own { f.on[(v - y0 + 1) * (fw + 2) + u - x0 + 1] = 1 }
+                }
+            }
+        }
+    }
+    .Some(f)
+}
+
+// ---- One object
+/// Fine grain hides a coarse step in tone that a smooth wash would show, and costs far more to outline. This is how
+/// much the allowed error may grow or shrink: under 1 for smooth pieces, over 1 for grain.
+fn grain_slack(s: Shot, c: u64) -> f32 {
+    let sum: f64 = 0.0
+    let n: f64 = 0.0
+    for y in 1..s.h {
+        for x in 1..s.w {
+            let i = (y * s.w + x) * 4
+            if s.px[i + 3] == 0 || s.px[i - 1] == 0 || s.px[i - s.w * 4 + 3] == 0 { continue }
+            let v = s.px[i + c].to_i64()
+            let a = v - s.px[i - 4 + c].to_i64()
+            let b = v - s.px[i - s.w * 4 + c].to_i64()
+            // A crisp border is no grain.
+            if a * a + b * b > 10000 { continue }
+            n += 1.0
+            sum += std.f64.sqrt((a * a + b * b).to_f64())
+        }
+    }
+    clampf(std.f32.sqrt((sum / fmax(n.to_f32(), 1.0).to_f64()).to_f32() * s.k / 255.0 / 0.2), 0.45, 1.5)
+}
+/// Evens out the noise inside soft paint and leaves borders where they are: each pixel becomes the average of its neighbours up to
+/// the first one that differs clearly. Bands of colour then get long smooth edges, which look softer and take far fewer points.
+fn calm(mut s: Shot, reach: u64, most: i64) {
+    let w = s.w
+    let h = s.h
+    let old: Vec<u8> = []
+    for turn in 0..4u64 {
+        // Along the rows, then down the columns. Either way row by row, as the picture lies in memory.
+        let along = turn % 2 == 0
+        let n = if along { w } else { h }
+        let step = if along { 4u64 } else { w * 4 }
+        if n < 3 { continue }
+        old = std.mem.replace(mut s.px, [])
+        s.px = old.clone()
+        for y in 0..h {
+            let line = y * w * 4
+            let x: u64 = 0
+            while x < w {
+                let at = if along { x } else { y }
+                let c = line + x * 4
+                // Four that are what all around them are stay so. Most of a picture is like that.
+                if x + 4 <= w && at >= reach && at + reach + (if along { 4u64 } else { 1 }) <= n {
+                    let me = std.simd.u8x16.load_slice(old, c)
+                    let gap = std.simd.u8x16.splat(0)
+                    for q in 1..=reach { for z in [c - q * step, c + q * step] {
+                        let v = std.simd.u8x16.load_slice(old, z)
+                        gap = gap.max(v.sat_sub(me)).max(me.sat_sub(v))
+                    } }
+                    if !gap.in_range(1, 255).any() {
+                        x += 4
+                        continue
+                    }
+                    for k in 0..4u64 { calmed(mut s.px, old, c + k * 4, step, reach, reach, most) }
+                    x += 4
+                    continue
+                }
+                calmed(mut s.px, old, c, step, if at < reach { at } else { reach }, if at + reach < n { reach } else { n - 1 - at }, most)
+                x += 1
+            }
+        }
+    }
+}
+/// One pixel of it, from byte `c` on: `before` and `after` are how many there are to look at on either side, `step` bytes apart.
+@inline fn calmed(mut to: Vec<u8>, old: Vec<u8>, c: u64, step: u64, before: u64, after: u64, most: i64) {
+    if old[c + 3] == 0 { return }
+    let r = old[c].to_i32()
+    let g = old[c + 1].to_i32()
+    let b = old[c + 2].to_i32()
+    let a = old[c + 3].to_i32()
+    let far = most.to_i32()
+    let sr = r
+    let sg = g
+    let sb = b
+    let sa = a
+    let k: i32 = 1
+    for side in 0..2u64 {
+        let z = c
+        for _ in 0..(if side == 0 { before } else { after }) {
+            z = if side == 0 { z - step } else { z + step }
+            let vr = old[z].to_i32()
+            let vg = old[z + 1].to_i32()
+            let vb = old[z + 2].to_i32()
+            let va = old[z + 3].to_i32()
+            if vr - r > far || r - vr > far || vg - g > far || g - vg > far || vb - b > far || b - vb > far || va - a > far || a - va > far { break }
+            sr += vr
+            sg += vg
+            sb += vb
+            sa += va
+            k += 1
+        }
+    }
+    to[c] = ((sr + k / 2) / k).to_u8()
+    to[c + 1] = ((sg + k / 2) / k).to_u8()
+    to[c + 2] = ((sb + k / 2) / k).to_u8()
+    to[c + 3] = ((sa + k / 2) / k).to_u8()
+}
+/// Writes a painted piece as shapes. `id` names it in the file, `style` goes on its group.
+pub fn put_shot(mut o: std.bytes.Bytes, s: Shot, d: Detail, id: str, style: str) -> u64 { put_shot_as(mut o, s, d, id, style, false) }
+/// `ink`: every spot is full ink or none, so there is one tone, and in between lies nothing but smoothed borders.
+pub fn put_shot_as(mut o: std.bytes.Bytes, whole: Shot, d: Detail, id: str, style: str, ink: bool) -> u64 { put_seen(mut o, whole, [], d, id, style, ink) }
+/// The same for a piece of which only so much shows, see hush.blood; without `see` all of it does.
+pub fn put_seen(mut o: std.bytes.Bytes, whole: Shot, see: Vec<u8>, d: Detail, id: str, style: str, ink: bool) -> u64 {
+    let q = read_shot(whole, see, d, ink)
+    put_read(mut o, q, if q.many && !q.own { whole } else { q.s }, see, d, id, style)
+}
+/// What has to be known of a picture to write it. a: its strengths, v: those that are told apart, hist: how often each comes. many: it has
+/// more than one colour; only then its picture is still needed, `s` when `own`, for then it was changed, else as it was. Without pixels `s` says where it lies.
+struct Reading { a: Vec<u8> = [], v: Vec<f32> = [], hist: Vec<f32> = [], g: Vec<(u64, Col)> = [], mean: Col = Col {}, many: bool = false, own: bool = false, s: Shot = Shot {} }
+/// The first half of the work, after which the picture of a stroke in one colour, four times as large as all the rest, can go.
+fn read_shot(whole: Shot, see: Vec<u8>, d: Detail, ink: bool) -> Reading {
+    let n = whole.w * whole.h
+    let out = Reading { s: Shot { w: whole.w, h: whole.h, x: whole.x, y: whole.y, k: whole.k } }
+    let a: Vec<u8> = Vec.filled(n, 0)
+    for i in 0..n { a[i] = whole.px[i * 4 + 3] }
+    let hist = tone_count(a, whole.w, whole.h)
+    let slack = grain_slack(whole, 3)
+    if see.len() == n && n > 0 {
+        let now = hushed(a, whole.w, whole.h, see, HUSH, DEEP)
+        if now.len() > 0 { a = move now }
+        hist = seen_tones(a, whole.w, whole.h, see)
+    }
+    let v = tones(hist, (d.tones.to_f32() / slack).to_u64(), d.err * slack)
+    if v.len() == 0 { return out }
+    if ink { v = [full_tone(hist)] }
+    let floor = floor_of(v)
+    let g = colour_groups(whole, floor, 3)
+    let mean = mean_colour(g)
+    let one = d.cerr * 0.8 + 1.0
+    if g.len() == 0 || mean.1 > one {
+        out.own = see.len() == n && n > 0
+        if out.own {
+            out.s = whole.clone()
+            hush(mut out.s, see, HUSH, DEEP)
+            g = colour_groups(out.s, floor, 3)
+            mean = mean_colour(g)
+        }
+    }
+    if g.len() == 0 { return out }
+    out.many = mean.1 > one
+    if out.many {
+        // Soft edges are a stack of the same colours, each cut by a tone; a crisp piece needs no cutting.
+        let most = 5 + d.tones / 2
+        if v.len() > most { v = tones(hist, most, d.err) }
+        // For a small file close shades run together. It costs fur, weave and brush hairs, so only Light does it.
+        if d.even > 0 {
+            if !out.own { out.s = whole.clone() }
+            out.own = true
+            calm(mut out.s, 5, d.even)
+            for i in 0..n { a[i] = out.s.px[i * 4 + 3] }
+        }
+        g = colour_groups(if out.own { out.s } else { whole }, floor, if d.cols > 200 { 2 } else { 3 })
+    } else {
+        out.own = false
+        out.s.px = []
+    }
+    out.a = move a
+    out.v = move v
+    out.hist = move hist
+    out.g = move g
+    out.mean = mean.0
+    out
+}
+/// Under this there is too little paint to tell its colour.
+fn floor_of(v: Vec<f32>) -> u8 { clampf(v[v.len() - 1] * 0.25, 3.0, 32.0).to_u8() }
+/// The smallest speck of a shade that is written, as a part of the smallest speck of paint.
+const FLECKS: f32 = 3.0
+/// The second half: writes it. s: its picture, only looked at when it has more than one colour.
+fn put_read(mut o: std.bytes.Bytes, q: Reading, s: Shot, see: Vec<u8>, d: Detail, id: str, style: str) -> u64 {
+    if q.v.len() == 0 || q.g.len() == 0 { return 0 }
+    let a = q.a
+    let v = q.v
+    let least = d.speck * s.k * s.k
+    let m = d.grid / s.k
+    // A picture painted smaller is followed as closely as one of full size, counted in the drawing.
+    let tol = d.tol * fmin(s.k / d.k, 1.0)
+    let made: u64 = 0
+    let none = Tinted {}
+    let open = std.bytes.Bytes.new()
+    open.push_str("<g id=\"")
+    open.push_str(id)
+    if style != "" {
+        open.push_str("\" style=\"")
+        open.push_str(style)
+    }
+    let place = std.bytes.Bytes.new()
+    place.push_str(" transform=\"matrix(")
+    put_float(mut place, 1.0 / d.grid)
+    place.push_str(" 0 0 ")
+    put_float(mut place, 1.0 / d.grid)
+    place.push_byte(' ')
+    put_signed(mut place, s.x)
+    place.push_byte(' ')
+    put_signed(mut place, s.y)
+    place.push_str(")\"")
+    if !q.many {
+        // One colour: its tones are shapes inside each other, and one fill recolours the lot.
+        let ops = stack_ops(v)
+        o.push_bytes(open.view_of())
+        o.push_str("\" fill=\"")
+        put_hex(mut o, q.mean)
+        o.push_byte('"')
+        o.push_bytes(place.view_of())
+        o.push_str(">\n")
+        for k in 0..v.len() {
+            let r = borders(over_tone(a, s.w, s.h, (v[k] + (if k == 0 { 0.0 } else { v[k - 1] })) * 0.5), a, s, none, least)
+            r = without_faint(r, see, s.w, s.h, if k > 0 { least * INNER } else { 0.0 })
+            if r.ends.len() == 0 { continue }
+            o.push_str("<path")
+            if ops[k] < 0.9985 {
+                o.push_str(" fill-opacity=\"")
+                put_float(mut o, ops[k])
+                o.push_byte('"')
+            }
+            if k == 0 { o.push_str(FINE) }
+            o.push_str(" d=\"")
+            if k == 0 { put_edge(mut o, r, m, tol) } else { put_splines(mut o, r, m, tol) }
+            o.push_str("\"/>\n")
+            made += 1
+        }
+        o.push_str("</g>\n")
+        return made
+    }
+    let floor = floor_of(v)
+    let sh: u64 = if d.cols > 200 { 2 } else { 3 }
+    let slack = fmax(grain_slack(s, 0), fmax(grain_slack(s, 1), grain_slack(s, 2)))
+    let ops = stack_ops(v)
+    let soft = v.len() > 1 || ops[0] < 0.9985
+    let pal = pick_colours(q.g, fmin(d.cols.to_f32() / slack, 250.0).to_u64(), d.cerr * slack, least * 4.0)
+    let solid = !soft
+    let t = Tinted {}
+    let nest = false
+    let low = Tinted {}
+    // Close shades lie on each other like steps, so every border is written once and not for the colour on either side.
+    if pal.len() > 2 && d.steps {
+        let rough = roughness(s) > ROUGH
+        let n = by_shade(nearest(s, pal.clone(), floor, least), s.w, s.h, rough)
+        // Fur and grain hide steps between shades that a smooth wash would show: there fewer do. Smooth paint gets them so close that none can be seen;
+        // for that its colours have to be told apart finely first.
+        if n is .Some(_) { if rough || d.even == 0 {
+            let e = if rough { pick_colours(q.g, fmin(d.cols.to_f32() / slack, 250.0).to_u64(), d.cerr * slack * 1.6, least * 4.0) } else { pick_colours(colour_groups(s, floor, 2), 120, FINEST, least * 4.0) }
+            let e = by_shade(nearest(s, move e, floor, least), s.w, s.h, rough)
+            if e is .Some(_) { n = move e }
+        } }
+        if n is .Some(e) {
+            nest = true
+            t = Tinted { lab: e.all.lab, pal: e.all.pal, box: e.all.box }
+            low = Tinted { lab: e.under.lab, pal: e.under.pal, box: e.under.box }
+        }
+        if nest { soft = true }
+    }
+    if !nest { t = tinted(s, q.g, move pal, if soft { floor } else { std.f32.ceil(v[0] * 0.5).to_u8() }, soft, least, sh) }
+    o.push_bytes(open.view_of())
+    o.push_byte('"')
+    o.push_bytes(place.view_of())
+    o.push_str(">\n")
+    // All strengths in one mask over the colours: written side by side as cuts, each would need all the colours again, and Illustrator makes a copy of
+    // them for every one. And shades on each other have to be cut together: a clip cuts each by itself, and at a soft edge many thin layers add up to
+    // a thick one. Only a PDF, which has no masks here, gets the cuts.
+    let mask = soft && d.steps
+    if mask { o.push_str("<mask id=\"$id-cut\" maskUnits=\"userSpaceOnUse\" x=\"0\" y=\"0\" width=\"${std.f32.ceil(s.w.to_f32() * m).to_u64()}\" height=\"${std.f32.ceil(s.h.to_f32() * m).to_u64()}\" fill=\"#fff\">\n") }
+    if soft {
+        for k in 0..v.len() {
+            o.push_str(if mask { "<path" } else { "<clipPath id=\"$id-cut$k\"><path" })
+            if mask && ops[k] < 0.9985 {
+                o.push_str(" fill-opacity=\"")
+                put_float(mut o, ops[k])
+                o.push_byte('"')
+            }
+            o.push_str("${if k == 0 { FINE } else { "" }} d=\"")
+            // Small gaps in solid paint are seen.
+            let r = borders(over_tone(a, s.w, s.h, (v[k] + (if k == 0 { 0.0 } else { v[k - 1] })) * 0.5), a, s, none, if solid { 0.0 } else { least })
+            r = without_faint(r, see, s.w, s.h, if k > 0 { least * INNER } else { 0.0 })
+            if k == 0 { put_edge(mut o, r, m, tol) } else { put_splines(mut o, r, m, tol) }
+            o.push_str(if mask { "\"/>\n" } else { "\"/></clipPath>\n" })
+        }
+        if mask { o.push_str("</mask>\n<g mask=\"url(#$id-cut)\"") } else {
+            o.push_str("<g clip-path=\"url(#$id-cut0)\" opacity=\"")
+            put_float(mut o, ops[0])
+            o.push_byte('"')
+        }
+        o.push_str("><g id=\"$id-colours\">\n")
+    }
+    for j in 0..t.pal.len() {
+        let .Some(f) = (if j < low.pal.len() { shade_field(low, s.w, s.h, j.to_u8()) } else { colour_field(t, s.w, s.h, j.to_u8(), v[0] * 0.5, soft) }) else { continue }
+        // A speck hardly darker or lighter than what is around it is not missed; there are ten thousands of them in fur.
+        let fleck = if j < low.pal.len() && j > 0 && col_gap(low.pal[j], low.pal[j - 1]) < 400.0 { least * FLECKS } else { 0.0 }
+        let r = without_faint(if j < low.pal.len() { borders(f, a, s, low, fleck) } else { borders(f, a, s, t, 0.0) }, see, s.w, s.h, 0.0)
+        // In solid paint a border that can be seen is followed as closely as an edge.
+        let near = nest && solid && (if j < low.pal.len() { loosened(mut r, low, s.w, s.h) } else { loosened(mut r, t, s.w, s.h) })
+        o.push_str("<path fill=\"")
+        put_hex(mut o, t.pal[j])
+        // Cut out softly, the ends of the colours are not seen.
+        o.push_str("\"${if soft && !near { "" } else { FINE }} d=\"")
+        if soft && !near { put_splines(mut o, r, m, tol) } else { put_edge(mut o, r, m, tol) }
+        o.push_str("\"/>\n")
+        made += 1
+    }
+    if soft {
+        o.push_str("</g></g>\n")
+        if !mask { for k in 1..v.len() {
+            o.push_str("<g clip-path=\"url(#$id-cut$k)\" opacity=\"")
+            put_float(mut o, ops[k])
+            o.push_str("\"><use xlink:href=\"#$id-colours\"/></g>\n")
+        } }
+    }
+    o.push_str("</g>\n")
+    made
+}
+fn put_signed(mut o: std.bytes.Bytes, v: f32) {
+    if v < 0.0 { o.push_byte('-') }
+    put_float(mut o, std.f32.abs(v))
+}
+/// What has to be laid over `under` to get `now`. Tells how many of the changed pixels cannot be had that way,
+/// because paint was taken away.
+pub fn lay_over(mut now: Shot, under: Shot) -> (u64, u64) {
+    let lost: u64 = 0
+    let all: u64 = 0
+    for i in 0..now.w * now.h {
+        let c = i * 4
+        let far: i64 = 0
+        for j in 0..4u64 {
+            let g = now.px[c + j].to_i64() - under.px[c + j].to_i64()
+            if g > far { far = g }
+            if 0 - g > far { far = 0 - g }
+        }
+        if far < 3 {
+            for j in 0..4u64 { now.px[c + j] = 0 }
+            continue
+        }
+        all += 1
+        let ra = now.px[c + 3].to_f32()
+        let ba = under.px[c + 3].to_f32()
+        if ra > 251.0 {
+            // Solid paint simply covers.
+            continue
+        }
+        if ra + 6.0 < ba { lost += 1 }
+        let p = if ba > 254.0 { 0.0 } else { clampf(1.0 - (255.0 - ra) / (255.0 - ba), 0.0, 1.0) }
+        let bad = false
+        for j in 0..3u64 {
+            let q = now.px[c + j].to_f32() - under.px[c + j].to_f32() * (1.0 - p)
+            if q < -7.0 || q > p * 255.0 + 7.0 { bad = true }
+            now.px[c + j] = (clampf(q, 0.0, p * 255.0) + 0.5).to_u8()
+        }
+        if bad { lost += 1 }
+        now.px[c + 3] = (p * 255.0 + 0.5).to_u8()
+    }
+    (lost, all)
+}
+
+// ---- The document
+/// What one item needs: its own exact outline, a tracing by itself, or a tracing of what it did to the layer.
+@derive(Copy, Eq)
+pub enum Way { Plain, Alone, Mixed, Wipe }
+pub fn way_of(s: Shape) -> Way {
+    if s.wipe { return .Wipe }
+    if s.atop || s.burn.len() > 0 { return .Mixed }
+    if s.stroke && s.brush.mode == MODE_DAB {
+        let b = s.brush.dab.stroke_blend()
+        if b == 17 { return .Wipe }
+        if s.brush.dab.tool == 1 || s.brush.dab.tool == 2 || b > 12 { return .Mixed }
+    }
+    if s.area.len() > 0 { return .Alone }
+    if s.stroke && !plain_stroke(s.brush) { return .Alone }
+    // SVG knows straight and round ones, but none that turn.
+    if s.fill && (!plain_look(s.flook) || s.grad.kind == G_TURN) { return .Alone }
+    .Plain
+}
+priv fn plain_look(l: Look) -> bool { l.mat == 0 && l.soft <= 0.001 && l.rough <= 0.001 }
+priv fn plain_stroke(b: Brush) -> bool { b.mode == MODE_RIBBON && plain_look(b.look) && b.press_op <= 0.001 }
+/// SVG's names for the blend modes both sides have.
+pub const CSS_BLENDS: [str; 13] = ["normal", "multiply", "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn", "soft-light", "difference", "color", "luminosity", "hard-light"]
+
+/// One object of the export: the items in it, the wipes that go over it, and its box.
+struct Piece { ids: Vec<u64> = [], wipes: Vec<u64> = [], lo: P = P {}, hi: P = P {}, way: Way = .Plain, whole: bool = false, gone: bool = false, flat: bool = false }
+priv fn touching(a: Piece, lo: P, hi: P) -> bool { a.lo.x < hi.x && a.hi.x > lo.x && a.lo.y < hi.y && a.hi.y > lo.y }
+
+/// Whether a stroke lies in a pool with the wet strokes before and after it.
+fn is_wet(s: Shape) -> bool { s.stroke && !s.fill && s.brush.mode == MODE_WATER }
+/// Paints some of the drawing by itself, however large.
+fn App.shot(a: App, ids: [u64], lo: P, hi: P, k: f32, strokes: bool) -> Shot needs { Host } { a.shot_as(ids, lo, hi, k, strokes, GLayer {}) }
+/// The same, as a layer with a grain of its own shows it.
+fn App.shot_as(a: App, ids: [u64], lo: P, hi: P, k: f32, strokes: bool, look: GLayer) -> Shot needs { Host } { landed(a.shot_go(ids, lo, hi, k, strokes, look)) }
+/// Keeps only what lies on the layer this one is clipped to.
+fn clip_shot(mut s: Shot, by: Shot) {
+    for i in 0..s.w * s.h {
+        let a = by.px[i * 4 + 3].to_u64()
+        if a == 255 { continue }
+        for j in 0..4u64 { s.px[i * 4 + j] = ((s.px[i * 4 + j].to_u64() * a + 127) / 255).to_u8() }
+    }
+}
+/// Whether two items can lie on one another. Boxes alone would tie strokes together that only pass by, so strokes
+/// are measured from line to line.
+fn App.meets(a: App, i: u64, j: u64) -> bool {
+    if a.pool[i].lo.x >= a.pool[j].hi.x || a.pool[i].hi.x <= a.pool[j].lo.x || a.pool[i].lo.y >= a.pool[j].hi.y || a.pool[i].hi.y <= a.pool[j].lo.y { return false }
+    if a.pool[i].sh.fill || a.pool[j].sh.fill { return true }
+    let far = a.reach(i) + a.reach(j)
+    for p in a.pool[i].sh.paths {
+        let u = flatten(p, 1.0, 1)
+        for q in a.pool[j].sh.paths {
+            let v = flatten(q, 1.0, 1)
+            for k in 0..u.len() {
+                for z in 0..v.len() {
+                    let c = u[if k > 0 { k - 1 } else { 0 }].p
+                    let d = v[if z > 0 { z - 1 } else { 0 }].p
+                    if line_gap(c, u[k].p, d, v[z].p) < far { return true }
+                }
+            }
+        }
+    }
+    false
+}
+fn line_gap(a: P, b: P, c: P, d: P) -> f32 {
+    let u = b.sub(a)
+    let v = d.sub(c)
+    if u.cross(c.sub(a)) * u.cross(d.sub(a)) < 0.0 && v.cross(a.sub(c)) * v.cross(b.sub(c)) < 0.0 { return 0.0 }
+    fmin(fmin(seg_dist(a, c, d), seg_dist(b, c, d)), fmin(seg_dist(c, a, b), seg_dist(d, a, b)))
+}
+/// How far a stroke's paint can be from its path.
+fn App.reach(a: App, i: u64) -> f32 {
+    let lo = pt(1.0e9, 1.0e9)
+    let hi = pt(-1.0e9, -1.0e9)
+    for q in a.pool[i].sh.paths { for e in flatten(q, 0.5, 1) {
+        lo = pt(fmin(lo.x, e.p.x), fmin(lo.y, e.p.y))
+        hi = pt(fmax(hi.x, e.p.x), fmax(hi.y, e.p.y))
+    } }
+    let r = fmax(fmax(lo.x - a.pool[i].lo.x, lo.y - a.pool[i].lo.y), fmax(a.pool[i].hi.x - hi.x, a.pool[i].hi.y - hi.y))
+    // The box allows for the corners of turned square dabs; a round tip has none.
+    if a.pool[i].sh.brush.dab.ps is .Some(p) { if a.pool[i].sh.brush.mode == MODE_DAB && p.a.hard >= 0.0 && p.a.scat <= 0.0 { return r / 1.42 } }
+    r
+}
+fn App.piece_meets(a: App, p: Piece, q: Piece) -> bool {
+    if !touching(p, q.lo, q.hi) { return false }
+    for i in p.ids { for j in q.ids { if a.meets(i, j) { return true } } }
+    false
+}
+/// Which items belong together. Strokes that mix form runs; a wipe is carried by everything it goes over.
+fn App.pieces(a: App, l: u64) -> Vec<Piece> {
+    let v: Vec<Piece> = []
+    let was_wet = false
+    for id in a.doc.layers[l].items {
+        let lo = a.pool[id].lo
+        let hi = a.pool[id].hi
+        let wet = is_wet(a.pool[id].sh)
+        let same = wet && was_wet
+        was_wet = wet
+        if hi.x <= lo.x || hi.y <= lo.y { continue }
+        if same && v.len() > 0 {
+            let k = v.len() - 1
+            v[k].ids.push(id)
+            v[k].lo = pt(fmin(v[k].lo.x, lo.x), fmin(v[k].lo.y, lo.y))
+            v[k].hi = pt(fmax(v[k].hi.x, hi.x), fmax(v[k].hi.y, hi.y))
+            continue
+        }
+        let way = way_of(a.pool[id].sh)
+        let one = Piece { ids: [id], lo: lo, hi: hi, way: way }
+        if way == .Wipe {
+            for p in mut v { if a.piece_meets(p, one) { p.wipes.push(id) } }
+            continue
+        }
+        if way == .Mixed {
+            let at = v.len()
+            for j in 0..v.len() { if v[j].way == .Mixed && a.piece_meets(v[j], one) && v[j].wipes.len() == 0 { at = j } }
+            if at < v.len() {
+                let free = true
+                for j in at + 1..v.len() { if a.piece_meets(v[j], one) || a.piece_meets(v[j], v[at]) { free = false } }
+                if free {
+                    v[at].ids.push(id)
+                    v[at].lo = pt(fmin(v[at].lo.x, lo.x), fmin(v[at].lo.y, lo.y))
+                    v[at].hi = pt(fmax(v[at].hi.x, hi.x), fmax(v[at].hi.y, hi.y))
+                    continue
+                }
+            }
+        }
+        v.push(move one)
+    }
+    v
+}
+/// The items of a layer up to and with the last of `ids`: all of them, or all but `ids`.
+priv fn App.beneath(a: App, l: u64, p: Piece, with: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let last = p.ids[p.ids.len() - 1]
+    for id in a.doc.layers[l].items {
+        if with || !p.ids.contains(id) { if touching(p, a.pool[id].lo, a.pool[id].hi) { out.push(id) } }
+        if id == last { break }
+    }
+    for id in p.wipes { out.push(id) }
+    out
+}
+/// A mixed run is painted over what was there. Where it took paint away that cannot be, and everything it touches
+/// becomes one object with it.
+fn App.settle_run(a: App, l: u64, mut v: Vec<Piece>, i: u64) -> bool needs { Host } {
+    if i < v.len() {
+        if v[i].way != .Mixed || v[i].gone { return true }
+        let k = fmin(1.0, 700.0 / fmax(v[i].hi.x - v[i].lo.x, v[i].hi.y - v[i].lo.y))
+        let now = a.shot(a.beneath(l, v[i], true), v[i].lo, v[i].hi, k, false)
+        let was = a.shot(a.beneath(l, v[i], false), v[i].lo, v[i].hi, k, false)
+        if now.bad || was.bad { return false }
+        let r = lay_over(mut now, was)
+        if r.0 * 100 <= r.1 { return true }
+        // Grow until nothing in between is left out.
+        let take: Vec<bool> = Vec.filled(v.len(), false)
+        take[i] = true
+        let more = true
+        while more {
+            more = false
+            for j in 0..i {
+                if take[j] || v[j].gone { continue }
+                for q in j + 1..=i { if take[q] && a.piece_meets(v[j], v[q]) { take[j] = true } }
+                for q in 0..j { if take[q] && a.piece_meets(v[j], v[q]) { take[j] = true } }
+                if take[j] { more = true }
+            }
+        }
+        let ids: Vec<u64> = []
+        for j in 0..=i { if take[j] {
+            for id in v[j].ids { ids.push(id) }
+            for id in v[j].wipes { if !ids.contains(id) { ids.push(id) } }
+            if j < i {
+                v[j].gone = true
+                v[i].lo = pt(fmin(v[i].lo.x, v[j].lo.x), fmin(v[i].lo.y, v[j].lo.y))
+                v[i].hi = pt(fmax(v[i].hi.x, v[j].hi.x), fmax(v[i].hi.y, v[j].hi.y))
+            }
+        } }
+        // Back into the order they were painted in.
+        let order: Vec<u64> = []
+        for id in a.doc.layers[l].items { if ids.contains(id) { order.push(id) } }
+        v[i].ids = move order
+        v[i].wipes.clear()
+        v[i].whole = true
+    }
+    true
+}
+/// Most pixels one object is painted with; larger ones are painted coarser.
+pub const SHOT_MOST: f32 = 20000000.0
+/// An export under way, a bit of it at a time. `done` is what to tell when it is over, until that was read.
+pub struct SvgJob {
+    on: bool = false, path: str = "", done: str = "", more: str = "", d: Detail = Detail {}, o: std.bytes.Bytes = std.bytes.Bytes.new(), v: Vec<Piece> = [], open: bool = false
+    l: u64 = 0, base: u64 = 0, clipped: bool = false, settled: u64 = 0, at: u64 = 0, count: u64 = 0, past: u64 = 0, all: u64 = 0, bad: bool = false, stop: Zone = Zone {}
+    // For a PDF painted layers are cut into squares, kept apart; what is written says only which one goes where. raw: painted, not
+    // measured yet, and which one it is; had: which are painted; told: what was measured, until all of them are there to be written in their order.
+    pdf: bool = false, tiles: Vec<PdfTile> = [], flats: Vec<FlatTile> = [], solid: Vec<u64> = [], raw: Vec<RawTile> = [], raw_at: Vec<u64> = [], had: Vec<bool> = [], told: Vec<(u64, Traced)> = []
+    // What was chosen, the part of the canvas it is about, and the paper on top; see exports.blood. live: also say which item each clean shape is, for Illustrator.
+    set: ExportSet = ExportSet {}, grp: u64 = 0, x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0, pap: PaperTrace = PaperTrace {}, live: bool = false, bare: bool = false, last: bool = false
+    // A PNG or JPG that is being painted: how far it is, from 2 to 101, see shot_on
+    shot: u64 = 0
+    // How far writing live strokes is, see write_bit, and the page other apps show.
+    at_write: u64 = 0, bar: f32 = 0.0, stopped: bool = false, looked: f32 = 0.0, begun: bool = false, since: f32 = 0.0, plain: Vec<u8> = []
+    share: bool = false, go: Zone = Zone {}, few: Handful = Handful {}, down: Down = Down {}
+}
+/// Whether live strokes for Illustrator are being made.
+fn SvgJob.live_now(j: SvgJob) -> bool { j.set.strokes && j.set.kind == OUT_AI }
+/// Whether a layer is in the export.
+fn App.goes(a: App, j: SvgJob, l: u64) -> bool {
+    if j.set.one { return l == a.cur }
+    a.leaves(l, j.base) || j.set.hidden && j.pdf && !a.doc.layers[l].ghost
+}
+fn App.leaves(a: App, l: u64, base: u64) -> bool { a.doc.layers[l].visible && !a.doc.layers[l].ghost && !(a.doc.layers[l].clip && base < l && !a.doc.layers[base].visible) }
+pub fn App.svg_begin(a: App, how: u64) -> SvgJob { a.export_begin(ExportSet { how: how, sheet: false }) }
+pub fn App.export_begin(a: App, set: ExportSet) -> SvgJob {
+    let vector = set.kind == OUT_PDF || set.kind == OUT_AI
+    let z = a.export_area(set)
+    let j = SvgJob { on: true, d: detail_of(if vector { 4 } else { set.how }), base: a.doc.layers.len(), set: set, pdf: vector, live: set.kind == OUT_AI, bare: set.kind == OUT_AI && !set.both, x: z.x, y: z.y, w: z.w, h: z.h }
+    if set.sheet { j.pap = paper_trace(a.doc.sheet) }
+    let w = whole_or(z.w)
+    let h = whole_or(z.h)
+    j.o.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\"$SVG_NAMES viewBox=\"${whole_or(z.x)} ${whole_or(z.y)} $w $h\" width=\"$w\" height=\"$h\">\n")
+    if set.paper && !a.doc.clear {
+        // In a group of its own, like the layers: Illustrator makes a layer of every group that stands at the top, but only when nothing else does.
+        if !vector { j.o.push_str("<g id=\"Canvas\" data-name=\"Canvas\" inkscape:groupmode=\"layer\" inkscape:label=\"Canvas\">\n") }
+        j.o.push_str("<rect ${if vector { "id=\"Canvas\" " } else { "" }}${if z.x != 0.0 || z.y != 0.0 { "x=\"${whole_or(z.x)}\" y=\"${whole_or(z.y)}\" " } else { "" }}width=\"$w\" height=\"$h\" fill=\"")
+        // Paper grain is left out; its average shade is not.
+        let paper = 255.0 * (1.0 - a.doc.paper * 0.024)
+        put_hex(mut j.o, Col { r: a.doc.bg.r * paper, g: a.doc.bg.g * paper, b: a.doc.bg.b * paper })
+        j.o.push_str(if vector { "\"/>\n" } else { "\"/>\n</g>\n" })
+    }
+    for l in 0..a.doc.layers.len() {
+        if !a.doc.layers[l].clip { j.base = l }
+        if a.goes(j, l) { j.all += a.doc.layers[l].items.len() }
+    }
+    j.base = a.doc.layers.len()
+    j
+}
+fn whole_or(v: f32) -> i64 { v.to_i64() }
+/// Writes a clean shape, and for Illustrator also which one it is.
+fn App.put_item(a: App, mut j: SvgJob, id: u64, s: Shape) {
+    if is_gap(s) { return }
+    if j.live { j.o.push_str("<live n=\"$id\"/>\n") }
+    if !j.bare { put_shape(mut j.o, s) }
+}
+/// Whether a layer is nothing but outlines, and so can cut another one without being painted.
+fn App.all_solid(a: App, l: u64) -> bool {
+    if a.doc.layers[l].grain > 0 || a.doc.layers[l].items.len() == 0 { return false }
+    for i in a.doc.layers[l].items { if !is_solid(a.pool[i].sh) && !is_gap(a.pool[i].sh) { return false } }
+    true
+}
+/// How far along it is, 0 to 1.
+pub fn App.svg_part(a: App, j: SvgJob) -> f32 {
+    if j.down.on { return j.down.part() * (if j.pap.wide > 0.0 { 0.8 } else { 1.0 }) }
+    let now: f32 = 0.0
+    if j.open && j.v.len() > 0 { now = (j.settled.to_f32() * 0.3 + j.at.to_f32() * 0.7) / j.v.len().to_f32() * a.doc.layers[j.l].items.len().to_f32() }
+    let part = clampf((j.past.to_f32() + now) / fmax(j.all.to_f32(), 1.0), 0.0, 1.0)
+    if j.pap.wide > 0.0 { part * 0.8 + j.pap.part() * 0.2 } else { part }
+}
+fn App.layer_head(a: App, mut j: SvgJob, l: u64) {
+    // The PDF is made from this too, and looks the names up by number.
+    j.o.push_str("<g ${if j.pdf { "id=\"Layer-${l + 1}\"" } else { a.layer_tag(l) }} opacity=\"")
+    put_float(mut j.o, a.doc.layers[l].opacity)
+    j.o.push_str("\" style=\"isolation:isolate")
+    let b = a.doc.layers[l].blend
+    if b > 0 && b < 13 { j.o.push_str(";mix-blend-mode:${CSS_BLENDS[b]}") }
+    j.o.push_str("\">\n")
+}
+/// The next bit of work. Afterwards `on` is off when all is there, or `bad` is on when a part of it could not be painted.
+pub fn App.svg_step(a: App, mut j: SvgJob) needs { Host, std.tasks.Tasks } {
+    if j.l >= a.doc.layers.len() {
+        if j.pap.on { return j.pap.step(a.doc.sheet) }
+        if !j.pdf {
+            put_sheet_svg(mut j.o, j.pap, j.x, j.y, j.w, j.h)
+        }
+        j.o.push_str("</svg>\n")
+        a.svg_end(mut j)
+        return
+    }
+    if !j.pdf && !j.d.exact {
+        if !a.down_step(mut j) { a.svg_fail(mut j) }
+        return
+    }
+    let l = j.l
+    if !j.open {
+        if !a.doc.layers[l].clip { j.base = l }
+        j.clipped = a.doc.layers[l].clip && j.base < l
+        if !a.goes(j, l) {
+            j.l += 1
+            return
+        }
+        a.layer_head(mut j, l)
+        j.v = a.pieces(l)
+        j.settled = 0
+        j.at = 0
+        if a.doc.layers[l].grain > 0 || a.burnt(l) || j.d.exact && j.clipped {
+            j.v = whole_layer(j.v, a.doc.layers[l].items)
+            j.settled = j.v.len()
+        }
+        if j.pdf && j.clipped && !a.burnt(l) && a.all_solid(l) && a.all_solid(j.base) {
+            // Clean shapes cut by clean shapes stay themselves.
+            j.o.push_str("<g id=\"Clip\">\n")
+            for i in a.doc.layers[j.base].items { a.put_item(mut j, i, solid_shape(a.pool[i].sh)) }
+            j.o.push_str("</g>\n<g id=\"Base\">\n")
+            for i in a.doc.layers[l].items { a.put_item(mut j, i, solid_shape(a.pool[i].sh)) }
+            j.o.push_str("</g>\n")
+            j.v.clear()
+            j.settled = 0
+        } else { if j.pdf && (j.clipped || a.doc.layers[l].grain > 0 || painted(j.v)) {
+            let v = j.v.clone()
+            j.v = if j.bare { [] } else { a.squares(v, a.doc.layers[l].items, pt(j.x, j.y), pt(j.x + j.w, j.y + j.h)) }
+            // Illustrator's own file has flat tones, on squares of its own.
+            if j.live { for q in a.flat_squares(v, a.doc.layers[l].items, pt(j.x, j.y), pt(j.x + j.w, j.y + j.h)) { j.v.push(q.clone()) } }
+            j.settled = j.v.len()
+            // Clean shapes stay themselves, to be reshaped later; the rest is cut out of them or lies over them.
+            j.solid = []
+            if !j.clipped { for i in a.doc.layers[l].items { if is_solid(a.pool[i].sh) { j.solid.push(i) } } }
+            if j.solid.len() > 0 {
+                j.o.push_str("<g id=\"Base\">\n")
+                for i in j.solid.clone() { a.put_item(mut j, i, solid_shape(a.pool[i].sh)) }
+                j.o.push_str("</g>\n")
+            }
+        } }
+        j.open = true
+        return
+    }
+    if j.settled < j.v.len() {
+        if !a.settle_run(l, mut j.v, j.settled) { return a.svg_fail(mut j) }
+        j.settled += 1
+        return
+    }
+    if j.at < j.v.len() && j.pdf && j.v[j.at].whole && !j.v[j.at].gone { return a.svg_tiles(mut j, l) }
+    // The last squares come before whatever follows them.
+    if j.raw.len() > 0 { return j.tiles_told() }
+    if j.told.len() > 0 { j.tiles_put() }
+    if j.at < j.v.len() {
+        if !a.svg_pieces(mut j, l) { return a.svg_fail(mut j) }
+        return
+    }
+    a.group_turn(mut j.o, mut j.grp, l, [])
+    j.o.push_str("</g>\n")
+    j.past += a.doc.layers[l].items.len()
+    j.open = false
+    j.l += 1
+}
+/// The pictures behind this are large; let go of them.
+pub fn App.svg_end(a: App, mut j: SvgJob) needs { Host } {
+    let nil: Vec<u8> = []
+    let _ = Host.paint_piece(GFrame {}, [], [], mut nil)
+    j.on = false
+    j.v.clear()
+    j.raw.clear()
+    j.raw_at.clear()
+    j.had.clear()
+    j.told.clear()
+}
+priv fn App.svg_fail(a: App, mut j: SvgJob) needs { Host } {
+    a.svg_end(mut j)
+    j.bad = true
+}
+/// Squares taken together: while the chip paints these, the ones before are measured on every core.
+const TOGETHER: u64 = 8
+priv fn App.svg_tiles(a: App, mut j: SvgJob, l: u64) needs { Host, std.tasks.Tasks } {
+    let look = a.grainy(l, GLayer {})
+    let c = Cover { from: pt(j.x, j.y), to: pt(j.x + j.w, j.y + j.h) }
+    // Cut by what it is clipped to, which can only be done in the picture.
+    let by: Option<([u64], GLayer)> = if j.clipped { .Some((a.doc.layers[j.base].items, a.grainy(j.base, GLayer {}))) } else { .None }
+    let base: Vec<u64> = if j.clipped { [] } else { j.solid.clone() }
+    let ds: Vec<GDraw> = []
+    let us = if by is .Some(q) { a.draws_of(q.0, false) } else { a.draws_of(base, false) }
+    // Squares that lie together are painted together.
+    let far: Vec<GoingStrip> = []
+    let n: u64 = 0
+    let most = at_once(TOGETHER * 1000)
+    let flat = j.v[j.at].flat
+    if j.had.len() != j.v.len() { j.had = Vec.filled(j.v.len(), false) }
+    while j.at < j.v.len() && n * 1000 < most && j.v[j.at].whole && !j.v[j.at].gone && j.v[j.at].flat == flat {
+        if j.had[j.at] {
+            j.at += 1
+            continue
+        }
+        // All squares of a layer have the same in them.
+        if n == 0 { ds = a.draws_of(j.v[j.at].ids, false) }
+        let g = GoingStrip { at: block_of(j.v, j.had, j.at) }
+        for i in g.at {
+            let p = j.v[i].clone()
+            j.had[i] = true
+            g.v.push(GoingTile { r: RawTile { flat: flat, p: p.clone(), c: if flat { Cover {} } else { Cover { from: c.from, to: c.to } }, k: if flat { FLAT_CLOSE } else { CLOSE }, own: if flat { a.own_colours(p.ids) } else { [] } } })
+            n += 1
+        }
+        far.push(move g)
+        j.at += 1
+    }
+    let room = if flat { FLAT_ROOM } else { ROOM }
+    let k = if flat { FLAT_CLOSE } else { CLOSE }
+    for g in mut far { g.go(ds, look, us, if by is .Some(q) { .Some(q.1) } else { .None }, base.len() > 0, room, k) }
+    j.tiles_told()
+    let v: Vec<RawTile> = []
+    let at: Vec<u64> = []
+    let bad = false
+    for g in far { if g.landed(by.is_some(), room, k) is .Some(w) {
+        for i in 0..w.len() { v.push(std.mem.replace(mut w[i], RawTile {})) }
+        for i in g.at { at.push(i) }
+    } else { bad = true } }
+    if bad { return a.svg_fail(mut j) }
+    j.raw = move v
+    j.raw_at = move at
+}
+/// Measures the squares that are painted.
+priv fn SvgJob.tiles_told(mut j: SvgJob) needs { std.tasks.Tasks } {
+    let v = std.mem.replace(mut j.raw, [])
+    if v.len() == 0 { return }
+    let t = traced_all(v)
+    for i in 0..t.len() { j.told.push((j.raw_at[i], t[i].clone())) }
+}
+/// Writes all squares of a layer in the order they lie in, whichever was painted first: each goes on a little under the next.
+priv fn SvgJob.tiles_put(mut j: SvgJob) {
+    let v = std.mem.replace(mut j.told, [])
+    j.had.clear()
+    v.sort_by { p, q => if p.0 < q.0 { Ordering.Less } else { Ordering.Greater } }
+    for e in v {
+        let t = e.1.clone()
+        if t.is_flat {
+            if t.flat.tones.len() == 0 && t.flat.cuts.len() == 0 { continue }
+            j.o.push_str("<flat n=\"${j.flats.len()}\"/>\n")
+            j.flats.push(t.flat.clone())
+        } else {
+            if t.tile.is_empty() { continue }
+            j.o.push_str("<tile n=\"${j.tiles.len()}\"/>\n")
+            j.tiles.push(t.tile.clone())
+            j.count += 1
+        }
+    }
+}
+/// One object of the export while it is worked out: what goes before it as it is, its pictures, and how it is written. at: which one it is.
+struct GoingPiece { at: u64 = 0, plain: bool = false, text: Vec<u8> = [], n: u64 = 0, on: bool = false, s: Going = Going {}, was: Option<Going> = .None, by: Option<Going> = .None, id: str = "", style: str = "", ink: bool = false }
+struct PieceShots { s: Shot = Shot {}, was: Option<Shot> = .None, by: Option<Shot> = .None, bad: bool = false }
+/// The next few objects of a layer: painted together, outlined on every core, and written in their order. False when one could not be painted.
+priv fn App.svg_pieces(a: App, mut j: SvgJob, l: u64) -> bool needs { Host, std.tasks.Tasks } {
+    let v: Vec<GoingPiece> = []
+    let under: u64 = 0
+    let painted: u64 = 0
+    j.few.begin()
+    while j.at < j.v.len() && painted < j.few.n && v.len() < 400 && under < UNDER_WAY && !(j.pdf && j.v[j.at].whole && !j.v[j.at].gone) {
+        let i = j.at
+        j.at += 1
+        if j.v[i].gone { continue }
+        let q = a.svg_piece(mut j, l, i)
+        if q.on {
+            painted += 1
+            under += q.s.bytes
+        }
+        v.push(move q)
+    }
+    let z: Vec<PieceShots> = []
+    let cost: Vec<u64> = []
+    let bad = false
+    for q in v {
+        let e = PieceShots {}
+        if q.on {
+            e.s = landed(q.s)
+            if q.was is .Some(g) { e.was = .Some(landed(g)) }
+            if q.by is .Some(g) { e.by = .Some(landed(g)) }
+            if e.s.bad { bad = true }
+            if e.was is .Some(g) { if g.bad { bad = true } }
+        }
+        cost.push(e.s.px.len() + 1)
+        z.push(move e)
+    }
+    if bad { return false }
+    let d = j.d
+    let pdf = j.pdf
+    let hands = std.tasks.par_map_dynamic(dealt(cost, std.tasks.Tasks.width()), 1, { hand =>
+        let out: Vec<(u64, Vec<u8>, u64)> = []
+        for i in hand { if v[i].on {
+            let s = z[i].s.clone()
+            if z[i].was is .Some(g) { let _ = lay_over(mut s, g) }
+            if z[i].by is .Some(g) { clip_shot(mut s, g) }
+            let o = std.bytes.Bytes.new()
+            let n = if d.exact { put_picture(mut o, s, v[i].id, v[i].style) } else { put_shot_as(mut o, s, Detail { steps: !pdf, ..d }, v[i].id, v[i].style, v[i].ink) }
+            out.push((i, std.bytes.Bytes.into_vec(move o), n))
+        } }
+        out
+    })
+    let of: Vec<(u64, u64)> = Vec.filled(v.len(), (hands.len(), 0))
+    for h in 0..hands.len() { for k in 0..hands[h].len() { of[hands[h][k].0] = (h, k) } }
+    for i in 0..v.len() {
+        // Groups with their names, around what goes out as itself or painted.
+        if !j.pdf { a.group_turn(mut j.o, mut j.grp, l, j.v[v[i].at].ids) }
+        if v[i].plain {
+            let id = j.v[v[i].at].ids[0]
+            a.put_item(mut j, id, a.pool[id].sh)
+        }
+        j.o.push_bytes(v[i].text)
+        j.count += v[i].n
+        if of[i].0 < hands.len() {
+            j.o.push_bytes(hands[of[i].0][of[i].1].1)
+            j.count += hands[of[i].0][of[i].1].2
+        }
+    }
+    j.few.end()
+    true
+}
+/// How many pixels to a unit an object is painted at, as a part of what others get. A large brush that lays its dabs a hundred times over each other takes the chip as much as a
+/// whole drawing, and has no detail finer than what is left at a smaller scale; its outlines are found between the pixels anyway.
+const HEAVY_SCALE: f32 = 0.72
+/// How often dabs have to lie over each other for that, and how large they have to be, in units.
+const HEAVY: f32 = 25.0
+const HEAVY_SIZE: f32 = 40.0
+fn App.scale_of(a: App, j: SvgJob, i: u64) -> f32 {
+    let k = j.d.k
+    if j.pdf || j.d.exact { return k }
+    let dots: f32 = 0.0
+    for id in j.v[i].ids {
+        if a.pool[id].sh.brush.size < HEAVY_SIZE { return k }
+        for g in a.pool[id].segs { if g.kind == K_DAB { dots += g.cost.to_f32() * 256.0 } }
+    }
+    let wide = fmax(j.v[i].hi.x - j.v[i].lo.x, 1.0)
+    let tall = fmax(j.v[i].hi.y - j.v[i].lo.y, 1.0)
+    if dots > wide * tall * HEAVY { k * HEAVY_SCALE } else { k }
+}
+/// One object of the export: asks for the pictures of it, or says that it goes in as it is.
+fn App.svg_piece(a: App, mut j: SvgJob, l: u64, i: u64) -> GoingPiece needs { Host } {
+    let out = GoingPiece { at: i }
+    let d = j.d
+    // Paint outside the canvas is kept a little way out, so an object can be nudged.
+    let rim = pt(a.doc.w * 0.1, a.doc.h * 0.1)
+    let id = j.v[i].ids[0]
+    let own = j.v[i].wipes.len() == 0 && !j.clipped
+    if own && j.v[i].way == .Plain && !j.v[i].whole {
+        out.plain = true
+        out.n = 1
+        return out
+    }
+    let sh = a.pool[id].sh.clone()
+    // A plain fill keeps its exact outline under a painted stroke.
+    let split = own && !j.v[i].whole && j.v[i].way == .Alone && sh.fill && sh.stroke && plain_look(sh.flook)
+    if split {
+        let o = std.bytes.Bytes.new()
+        put_shape(mut o, Shape { stroke: false, ..sh.clone() })
+        out.text = std.bytes.Bytes.into_vec(move o)
+        out.n = 1
+    }
+    let lo = pt(fmax(j.v[i].lo.x - 1.0, a.doc.x - rim.x), fmax(j.v[i].lo.y - 1.0, a.doc.y - rim.y))
+    let hi = pt(fmin(j.v[i].hi.x + 1.0, a.doc.x + a.doc.w + rim.x), fmin(j.v[i].hi.y + 1.0, a.doc.y + a.doc.h + rim.y))
+    if hi.x - lo.x < 0.5 || hi.y - lo.y < 0.5 { return out }
+    let k = fmin(a.scale_of(j, i), std.f32.sqrt(SHOT_MOST / ((hi.x - lo.x) * (hi.y - lo.y))))
+    let mixed = j.v[i].way == .Mixed && !j.v[i].whole
+    let ids: Vec<u64> = if mixed { a.beneath(l, j.v[i], true) } else { j.v[i].ids.clone() }
+    if !mixed { for q in j.v[i].wipes { ids.push(q) } }
+    out.on = true
+    out.s = a.shot_go(ids, lo, hi, k, split, a.grainy(l, GLayer {}))
+    if mixed { out.was = .Some(a.shot_go(a.beneath(l, j.v[i], false), lo, hi, k, false, GLayer {})) }
+    if j.clipped { out.by = .Some(a.shot_go(a.doc.layers[j.base].items, lo, hi, k, false, a.grainy(j.base, GLayer {}))) }
+    let bl = if j.v[i].way == .Alone && sh.stroke && sh.brush.mode == MODE_DAB { sh.brush.dab.stroke_blend() } else { 0 }
+    out.style = if bl > 0 && bl < 13 { "mix-blend-mode:${CSS_BLENDS[bl]}" } else { "" }
+    let name = if d.exact { "Painted" } else { if j.v[i].whole { "Painting" } else { if mixed { "Mixed" } else { "Stroke" } } }
+    out.id = "$name-${l + 1}-${i + 1}"
+    out.ink = j.v[i].whole && a.doc.layers[l].grain > 0 || (j.v[i].way == .Alone && !j.v[i].whole && j.v[i].wipes.len() == 0 && sh.is_print())
+    out
+}
+/// The drawing as an SVG that looks as it does on screen. Second is the number of shapes. Empty when a part of it could not be painted.
+pub fn App.svg_painted(a: App, how: u64) -> (std.bytes.Bytes, u64) needs { Host, std.tasks.Tasks } {
+    let j = a.svg_begin(how)
+    while j.on { a.svg_step(mut j) }
+    if j.bad { return (std.bytes.Bytes.new(), 0) }
+    (move j.o, j.count)
+}

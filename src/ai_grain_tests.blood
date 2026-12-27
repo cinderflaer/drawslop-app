@@ -1,0 +1,222 @@
+/// The grain under the strokes of an Illustrator file.
+namespace drawslop
+
+test "a piece of paper lies under a moved stroke where the app shows it" {
+    let b = Brush { mode: MODE_DAB, at: 40.0, size: 40.0, dab: Dab { main: Tip { grain: 3 } } }
+    let s = Shape { brush: b, lie: [0.0, 1.0, -1.0, 0.0, 300.0, -20.0, 1.0] }
+    let m = AiPaper { unit: 1.0 }.under(s)
+    // The lie leads from the canvas to the grain, this the other way.
+    let p = pt(123.0, 45.0)
+    let l = s.lie.clone()
+    let g = pt(l[0] * p.x + l[2] * p.y + l[4], l[1] * p.x + l[3] * p.y + l[5])
+    assert m.apply(g).dist(p) < 0.01
+}
+priv fn grain_of_shares() -> AiPaper {
+    let p = AiPaper { name: "Grain", touches: [0.5, 0.3, 0.16, 0.08, 0.03] }
+    for f in SHARES { p.kinds.push(AiSpecks { share: f, mean: 1.0 - f, bits: if f > 0.0 { [AiBit { q: [poly_path([pt(0.0, 0.0), pt(1.0, 0.0), pt(0.0, 1.0)])], op: 1.0 }] } else { [] } }) }
+    p
+}
+priv fn lighter_run(turns: bool) -> Vec<R> {
+    let r: Vec<R> = []
+    for i in 0..101u64 {
+        let x = i.to_f32() * 4.0
+        let to = (i / 20) % 2 == 1
+        let at = (i % 20).to_f32() * 4.0
+        r.push(R { p: if turns { pt(if to { 80.0 - at } else { at }, 50.0) } else { pt(x, 50.0) }, d: pt(if turns && to { -1.0 } else { 1.0 }, 0.0), h: 10.0, s: x, f: 1.0 - i.to_f32() * 0.0095, a: 1.0 })
+    }
+    r
+}
+test "a stroke that gets lighter shows more and more paper" {
+    let o = grain_of_shares().sheet(Shape {}, lighter_run(false), 1.0, .None)
+    // One swatch for the most of it, and a part for each of the others; the firmest last, so where they meet that one shows.
+    assert o.0.on() && o.0.parts.len() >= 3
+    assert o.0.parts[o.0.parts.len() - 1].0 == "Grain, 3% bare"
+}
+test "a stroke that goes over itself has one sheet, as bare as it is weak" {
+    let p = grain_of_shares()
+    let o = p.sheet(Shape {}, lighter_run(true), 0.92, .None)
+    assert o.0.parts.len() == 0 && o.0.whole == "Grain, 7% bare"
+    // Weak for another reason than its paper: no barer than the lightest touch.
+    assert p.sheet(Shape {}, lighter_run(true), 0.05, .None).0.whole == "Grain, 50% bare"
+    // What was seen on the stroke goes before what its strength lets one guess.
+    assert p.sheet(Shape {}, lighter_run(true), 0.05, .Some(0.09)).0.whole == "Grain, 10% bare"
+    // Solid paint shows no paper.
+    assert !p.sheet(Shape {}, lighter_run(true), 1.0, .None).0.on()
+}
+test "a sheet of grain reaches past all paint, and does not clip" {
+    let w = AiFile { top: 200.0, zone: Zone { w: 400.0, h: 200.0 } }
+    w.put_sheet(grain_of_shares().sheet(Shape {}, lighter_run(true), 0.92, .None).0, w.zone)
+    let v = w.o.to_str() ?? ""
+    assert v.contains("%_0 /Bool (Clipping)") && v.contains("%_0 /Bool (Linked)")
+    // A quarter of the canvas further out on every side.
+    assert v.contains("%_-100 300 m") && v.contains("%_500 -100 L")
+}
+test "a wound picture goes on where it ends" {
+    // A slope that does not fit: only the border that winds along makes its ends meet.
+    let w: u64 = 90
+    let h: u64 = 40
+    let m: Vec<u8> = []
+    for y in 0..h { for x in 0..w { m.push(((x * 7 + y * 3) % 31 * 8).to_u8()) } }
+    let n = best_repeat(m, w, h, 12, false)
+    let o = wound(m, w, h, n, 12)
+    assert o.len() == n * h
+    assert n % 31 == 0 || n == 0 || n >= 62
+    let off: f32 = 0.0
+    for y in 0..h { off += std.f32.abs(o[y * n].to_f32() - m[y * w + n].to_f32()) }
+    assert off / h.to_f32() < 1.0
+}
+test "which grain lies still" {
+    let still = Brush { mode: MODE_DAB, dab: Dab { main: Tip { grain: 3, depth: 0.5, move_g: 1.0 } } }
+    let along = Brush { mode: MODE_DAB, dab: Dab { main: Tip { grain: 3, depth: 0.5, move_g: 0.05 } } }
+    assert lies_still(still) && !lies_still(along)
+    assert lies_still(Brush { look: Look { mat: 2 } }) && !lies_still(Brush { look: Look { mat: 2, follow: 1.0 } })
+}
+test "a stroke painted only one or two pixels high is traced like any other" {
+    for z in [(600u64, 1u64), (600, 2), (2, 600), (1, 1), (600, 3)] {
+        let px: Vec<u8> = Vec.filled(z.0 * z.1, 0)
+        for i in 0..px.len() { px[i] = if i % 97 < 60 { 200 } else { 0 } }
+        for many in [1u64, 2, 5] {
+            let look = first_look(px, z.0, z.1)
+            let got = trace_from(px, mut look, z.0, z.1, 1.0, pt(0.0, 0.0), 60, many)
+            for e in got { for q in e.q { for p in q.a { assert p.p.x > -9.0 && p.p.x < z.0.to_f32() + 9.0 && p.p.y > -9.0 && p.p.y < z.1.to_f32() + 9.0 } } }
+        }
+    }
+}
+test "two papers with the same dots are one, whatever they are called" {
+    let p = grain_of_shares()
+    let q = AiPaper { name: "Another", ..p.clone() }
+    assert p.same_swatches(q)
+    q.kinds[3].bits[0].q[0].a[1].p = pt(1.5, 0.0)
+    assert !p.same_swatches(q)
+}
+test "a paper without its outlines still says which swatches there are" {
+    let p = grain_of_shares()
+    let q = p.light(1)
+    assert q.on() == p.on() && q.sheet_at == 1 && q.light(1).on()
+    for i in 0..p.kinds.len() {
+        assert q.kinds[i].bits.len() == 0 && q.word_used(i) == p.word_used(i) && q.kinds[i].mean == p.kinds[i].mean
+        let w = AiFile {}
+        w.put_paper(p, p, i)
+        let v = AiFile {}
+        v.put_paper(q, p, i)
+        assert w.pats.view_of() == v.pats.view_of()
+    }
+}
+test "areas only ask for swatches that are in the file" {
+    let p = grain_of_shares()
+    // One came out without a dot.
+    p.kinds[1].bits = []
+    p.named("Paper of a tap")
+    assert p.tile.words.len() == SHARES.len()
+    assert p.tile.words[0].is_empty() && p.tile.words[1].is_empty()
+    for i in 2..SHARES.len() { assert p.tile.words[i] == p.word(i) && p.tile.words[i].contains("Paper of a tap") }
+}
+test "every swatch a drawing uses is defined in it" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = blank()
+        let n: f32 = 0.0
+        for q in a.presets.clone() { if lies_still(q.b) {
+            n += 1.0
+            let _ = a.add(across(q.b, 40.0 * n))
+        } }
+        assert n > 0.0
+        let w = std.text.from_utf8(ai_words(mut a, ExportSet { kind: OUT_AI, strokes: true, both: false })) ?? ""
+        for e in used_swatches(w) { assert w.contains("%AI3_BeginPattern: ($e)") }
+    }
+}
+/// The names in lines like "%_(Grain of Chalk, 3% bare) 0 0 1 1 .. p".
+priv fn used_swatches(w: str) -> Vec<str> {
+    let o: Vec<str> = []
+    for l in w.split("\n") { if l.starts_with("%_(") && l.ends_with("] p") {
+        let e = l.split(")")[0]
+        o.push(cut_text(e, 3, e.len()))
+    } }
+    o
+}
+test "a paper that fades at its edges is cut to where it has grain" {
+    let m: Vec<u8> = []
+    for y in 0..90u64 { for x in 0..120u64 { m.push(if x < 12 || x >= 110 || y < 9 { 128 } else { ((x * 7919 + y * 104729 + x * y * 31) % 256).to_u8() }) } }
+    let o = grain_within(m, 120, 90)
+    assert o[0] >= 10 && o[0] <= 14 && o[1] >= 108 && o[1] <= 112 && o[2] >= 7 && o[2] <= 11 && o[3] == 90
+    // Grain all over stays whole.
+    let full: Vec<u8> = []
+    for y in 0..90u64 { for x in 0..120u64 { full.push(((x * 7919 + y * 104729 + x * y * 31) % 256).to_u8()) } }
+    let p = grain_within(full, 120, 90)
+    assert p[0] == 0 && p[1] == 120 && p[2] == 0 && p[3] == 90
+}
+test "a paper of one light has no rim when it is evened out" {
+    let v = blurred_round(Vec.filled(40 * 30, 200), 40, 30, 12)
+    assert v.len() == 1200
+    for e in v { assert std.f32.abs(e - 200.0) < 0.01 }
+    // Smaller than the blur reaches, too.
+    for e in blurred_round(Vec.filled(50, 90), 10, 5, 12) { assert std.f32.abs(e - 90.0) < 0.01 }
+}
+test "a swatch lets through what it is meant to, however its outlines came out" {
+    // A tile of ten by ten: a quarter of it was to keep nothing, but the outline takes a third more than that.
+    let k = AiSpecks { share: 0.25, mean: 0.75, bits: [AiBit { q: [poly_path(corners4(pt(0.0, 0.0), pt(10.0, 3.3333)))], op: 1.0 }] }
+    k.keep_true([0.0], 10.0, 10.0, 0.1)
+    assert std.f32.abs(k.mean - 0.75) < 0.01
+    assert std.f32.abs(k.bits[0].op - 0.75) < 0.02
+    // Two of them, one in the other, both too small: as dark as can be, and it says what came of it.
+    let j = AiSpecks { share: 0.5, mean: 0.2, bits: [AiBit { q: [poly_path(corners4(pt(0.0, 0.0), pt(10.0, 4.0)))], op: 0.5 }, AiBit { q: [poly_path(corners4(pt(0.0, 0.0), pt(10.0, 2.0)))], op: 0.8 }] }
+    j.keep_true([0.5, 0.1], 10.0, 10.0, 0.1)
+    assert j.mean > 0.65 && j.mean < 0.71 && std.f32.abs(j.bits[1].op - 1.0) < 0.01
+}
+test "swatches let through what they say when every shade hides the one below it, as they are written" {
+    // Paper as rough as can be, from one number to the next.
+    let px: Vec<u8> = []
+    let n: u64 = 7
+    for _ in 0..120 * 120u64 {
+        n = (n * 1103515245 + 12345) % 2147483648
+        px.push((60 + n / 65536 % 140).to_u8())
+    }
+    let p = paper_drawn(PaperRaw { out: AiPaper { name: "x" }, go: true, flat: smooth_paper(px, 120), w: 120, h: 120, deep: true })
+    assert p.kinds.len() > 8
+    let sheets: u64 = 0
+    for k in p.kinds {
+        let f = Press { w: (p.w * 2.0).to_u64(), h: (p.h * 2.0).to_u64(), k: 2.0 }
+        let v: Vec<f32> = Vec.filled(f.w * f.h, 1.0)
+        let left: f32 = 1.0
+        for b in k.bits {
+            left *= 1.0 - b.op
+            let t = turns_of(f, b.q, Mat {})
+            for y in 0..t.h {
+                let on: i32 = 0
+                for x in 0..t.w {
+                    on += t.v[y * t.w + x]
+                    if on != 0 { v[(y + t.y) * f.w + t.x + x] = left }
+                }
+            }
+        }
+        let sum: f32 = 0.0
+        let hi: f32 = 0.0
+        for e in v {
+            sum += e / v.len().to_f32()
+            hi = fmax(hi, e)
+        }
+        assert std.f32.abs(sum - k.mean) < 0.06
+        // None is one even tone.
+        if k.mean < 0.9 { assert hi > k.mean + 0.08 }
+        if hi < 0.97 { sheets += 1 }
+    }
+    assert sheets > 2
+}
+/// Every place the mean of nine, round the edges.
+priv fn smooth_paper(v: Vec<u8>, n: u64) -> Vec<u8> {
+    let o: Vec<u8> = []
+    for y in 0..n { for x in 0..n {
+        let sum: u64 = 0
+        for j in 0..3u64 { for i in 0..3u64 { sum += v[(y + n + j - 1) % n * n + (x + n + i - 1) % n].to_u64() } }
+        o.push((sum / 9).to_u8())
+    } }
+    o
+}
+test "the darkest bristles of a light stroke are full, and the gaps between them stay as much paler" {
+    let m: Vec<u8> = []
+    for y in 0..40u64 { for _ in 0..50u64 { m.push(if y % 4 == 0 { 100 } else { if y % 4 == 2 { 25 } else { 0 } }) } }
+    as_dark_as_can_be(mut m)
+    assert m[0] > 240 && m[2 * 50] > 55 && m[2 * 50] < 70 && m[50] == 0
+    let none: Vec<u8> = Vec.filled(9, 0)
+    as_dark_as_can_be(mut none)
+    assert none[4] == 0
+}

@@ -1,0 +1,37 @@
+# try.ps1 ONE.exe TWO.exe FOLDER HANDS.exe : the installer of Drawslop-test, version one and a newer two, from install to uninstall; looks before and after whether anything of the real Drawslop changed.
+# HANDS is native/handtest.cpp: strokes by messages to one window. Meant for an ssh session: that has a desktop of its own, so nothing shows on the screen of whoever works there.
+param($one,$two,$room,$hands)
+$n='Drawslop-test'; $dir="$env:LOCALAPPDATA\Programs\$n"; $x="$dir\$n.exe"; $key="HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$n"; $cls='HKCU:\Software\Classes'; $desk=[Environment]::GetFolderPath('Desktop'); $menu=[Environment]::GetFolderPath('Programs'); $docs=[Environment]::GetFolderPath('MyDocuments')
+$script:bad=0; function ok($what,$t){ if($t){"  ok   $what"}else{"  WRONG $what"; $script:bad++} }
+function owners(){ $a=@(); foreach($d in "$docs\Drawslop","$docs\$n"){ if(Test-Path $d){ $a+=Get-ChildItem $d -Recurse -File | % { "$($_.FullName)|$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" } } }
+ foreach($d in $desk,$menu){ $a+=Get-ChildItem $d -Recurse -Filter *.lnk | % { "$($_.FullName)|$($_.LastWriteTimeUtc.Ticks)" } }; $r="$env:USERPROFILE\drawslop\Drawslop.exe"; if(Test-Path $r){ $a+=(Get-FileHash $r).Hash }
+ $a+="slop:"+(Get-ItemProperty "$cls\.slop" -EA 0).'(default)'; $a+="installed:"+(Test-Path ($key -replace '-test$','')); $a+="folder:"+(Test-Path "$env:LOCALAPPDATA\Programs\Drawslop"); $a }
+function run($f,$a){ $p=Start-Process $f -ArgumentList $a -PassThru; $null=$p.Handle; if(!$p.WaitForExit(40000)){ $p.Kill(); return 'HUNG' }; $p.ExitCode }
+function gone(){ foreach($i in 1..60){ if(!(Test-Path $key) -and !(Test-Path "$dir\Uninstall.exe")){ return $true }; sleep -m 250 }; $false }
+function ver(){ (Get-ItemProperty $key -EA 0).DisplayVersion }
+function wait1(){ foreach($i in 1..60){ $p=Get-Process $n -EA 0 | select -First 1; if($p -and $p.MainWindowHandle -ne 0){ sleep 1; return $p }; sleep -m 250 }; $p }
+Add-Type @'
+using System;using System.Text;using System.Runtime.InteropServices;
+public class U{ delegate bool F(IntPtr h,IntPtr l);[DllImport("user32.dll")]static extern bool EnumWindows(F f,IntPtr l);[DllImport("user32.dll")]static extern bool EnumChildWindows(IntPtr p,F f,IntPtr l);[DllImport("user32.dll",CharSet=CharSet.Unicode)]static extern int GetWindowText(IntPtr h,StringBuilder s,int n);[DllImport("user32.dll",CharSet=CharSet.Unicode)]static extern int GetClassName(IntPtr h,StringBuilder s,int n);[DllImport("user32.dll")]static extern bool IsWindowVisible(IntPtr h);[DllImport("user32.dll")]static extern IntPtr GetDlgItem(IntPtr h,int i);[DllImport("user32.dll")]static extern bool IsWindowEnabled(IntPtr h);[DllImport("user32.dll")]public static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);[DllImport("user32.dll")]public static extern uint GetWindowThreadProcessId(IntPtr h,out uint p);
+static string T(IntPtr h){var s=new StringBuilder(500);GetWindowText(h,s,500);return s.ToString();}
+public static IntPtr Setup(string part){IntPtr o=IntPtr.Zero;EnumWindows((h,l)=>{var c=new StringBuilder(99);GetClassName(h,c,99);if(c.ToString()=="#32770"&&IsWindowVisible(h)&&T(h).Contains(part)){o=h;return false;}return true;},IntPtr.Zero);return o;}
+public static string Says(IntPtr h){var s="";EnumChildWindows(h,(c,l)=>{if(IsWindowVisible(c)){var t=T(c);if(t.Length>1)s+=t.Replace("\r\n"," ")+" | ";}return true;},IntPtr.Zero);return s;}
+public static bool Next(IntPtr h){var b=GetDlgItem(h,1);if(b==IntPtr.Zero||!IsWindowEnabled(b))return false;PostMessage(h,0x111,(IntPtr)1,b);return true;} }
+'@
+function page($part){ foreach($i in 1..80){ $h=[U]::Setup($part); if($h -ne [IntPtr]::Zero){ return $h }; sleep -m 200 }; [IntPtr]::Zero }
+function through($part){ $h=page $part; $last=''; foreach($i in 1..60){ if([U]::Setup($part) -eq [IntPtr]::Zero){ return }; $s=[U]::Says($h); if($s -ne $last){ "    $s"; $last=$s }; $null=[U]::Next($h); sleep -m 700 } }
+$env:DS_BACK='1'; $env:DS_SCRIPT=$null; $env:DS_DATA="$room\data"; mkdir -Force "$room\data" | out-null
+if((Test-Path $key) -or (Test-Path $dir)){ 'there is one already: look first'; exit 1 }
+$was=owners; $null=New-Item "$cls\.sloptest" -Force -Value 'Other.Thing'
+'1 install, silent'; ok 'ends well' ((run $one '/S') -eq 0); ok 'program' (Test-Path $x); ok 'start menu' (Test-Path "$menu\$n.lnk"); ok 'desktop' (Test-Path "$desk\$n.lnk"); ok 'installed apps' ((ver) -ne $null); $v1=ver
+'2 draw in it'; & $hands $x start - wait 3000 down 400 300 move 500 320 move 600 300 move 700 340 up 700 340 wait 1500 close; $b=if(Test-Path "$room\data\autosave.slop"){(Get-Item "$room\data\autosave.slop").Length}; ok "drawing kept, $b bytes" ($b -gt 1000)
+'3 a drawing opens with it'; Copy-Item "$room\data\autosave.slop" "$room\my drawing.sloptest"; Start-Process "$room\my drawing.sloptest"; $p=wait1; ok 'started with the file' ((Get-CimInstance Win32_Process -Filter "Name='$n.exe'").CommandLine -like '*my drawing.sloptest*')
+'4 a newer one while it is open'; ok 'refused, silent' ((run $two '/S') -eq 2); ok 'still running' (!$p.HasExited); ok 'old version still there' ((ver) -eq $v1); ok 'uninstaller refuses too' ($(Start-Process "$dir\Uninstall.exe" '/S'; sleep 3; (Test-Path $x) -and (Test-Path $key) -and !$p.HasExited))
+$i=Start-Process $two -PassThru; $h=page "$n Setup"; $null=[U]::Next($h); $q=[IntPtr]::Zero; foreach($k in 1..30){ sleep -m 300; $m=[U]::Setup("$n Setup"); if($m -ne $h -and $m -ne [IntPtr]::Zero){ $q=$m; break } }; $s=[U]::Says($q); "    $s"; ok 'asks to close it' ($s -like '*still open*')
+$null=$p.CloseMainWindow(); $e=$p.WaitForExit(10000); if(!$e){ $null=& $hands $x title }; ok 'closed by hand' $e; $null=[U]::PostMessage($q,0x111,[IntPtr]4,[IntPtr]::Zero)
+through "$n Setup"; $null=$i.WaitForExit(10000); ok 'then updated' ((ver) -ne $v1); $p=wait1; ok 'started at the end' ($p -ne $null); if($p){ $null=$p.CloseMainWindow(); $null=$p.WaitForExit(10000) }
+'5 updates keep the choice about the desktop'; Remove-Item "$desk\$n.lnk" -EA 0; ok 'ends well' ((run $two '/S') -eq 0); ok 'no shortcut comes back' (!(Test-Path "$desk\$n.lnk"))
+'6 remove, by window'; Start-Process "$dir\Uninstall.exe"; through "$n Uninstall"; ok 'all gone' (gone); ok 'folder gone' (!(Test-Path $dir)); ok 'start menu clean' (!(Test-Path "$menu\$n.lnk")); ok 'kind of file gone' (!(Test-Path "$cls\$n.Drawing")); ok 'opens with what it did before' ((Get-ItemProperty "$cls\.sloptest").'(default)' -eq 'Other.Thing'); ok 'drawing still there' (Test-Path "$room\data\autosave.slop")
+'7 without desktop shortcut, removed silently'; ok 'ends well' ((run $one '/S /NODESKTOP') -eq 0); ok 'no shortcut' (!(Test-Path "$desk\$n.lnk")); Start-Process "$dir\Uninstall.exe" '/S'; ok 'all gone' (gone)
+Remove-Item "$cls\.sloptest" -Recurse; $now=owners; $d=Compare-Object $was $now; ok "nothing of the real Drawslop changed ($($was.Count) things looked at)" (!$d); if($d){ "    $(@($d).Count) differences"; $d | select -First 5 | % { '    '+$_.SideIndicator+' '+(($_.InputObject -split '\\')[-1]) } }
+if(Get-Process $n -EA 0){ '  WRONG still running'; $script:bad++ }; if($script:bad){ "$($script:bad) WRONG" } else { 'ALL OK' }

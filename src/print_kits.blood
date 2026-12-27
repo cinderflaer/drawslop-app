@@ -1,0 +1,14 @@
+/// Brushes for a printed look. Those in print ink are ribbons; every stroke has grain of its own unless the brush says otherwise, see scale.blood.
+namespace drawslop
+
+pub fn print_brushes() -> Vec<Preset> {
+    let grit = Look { mat: MAT_INK, kind: 0, grit: 1.0 }
+    [
+        kit("Felt Inker", 0, Brush { size: 22.0, min_size: 0.72, smooth: 0.6, dab: Dab { main: Tip { tip: 3, spacing: 0.07, turn: 1.0, size_jit: 0.10, flip: 1.0 }, p_grain: 0.0 } })
+        Preset { name: "Marker Line", group: 0, b: Brush { size: 20.0, min_size: 0.7, smooth: 0.8, look: Look { rough: 0.10, scale: 1.6 } } }
+        Preset { name: "Grit", group: 3, b: Brush { size: 90.0, min_size: 0.85, smooth: 0.2, look: Look { amount: 0.98, scale: 1.7, uneven: 0.35, rough: 0.12, ..grit } } }
+        Preset { name: "Print Shader", group: 3, b: Brush { size: 130.0, min_size: 0.8, smooth: 0.3, look: Look { kind: 0, amount: 0.86, scale: 1.9, uneven: 0.2, soft: 0.95, ..grit } } }
+        Preset { name: "Roller", group: 3, b: Brush { size: 260.0, min_size: 1.0, smooth: 0.5, round: 0.5, look: Look { kind: 2, amount: 0.66, scale: 0.8, uneven: 1.0, follow: 1.0, grit: 0.5, soft: 0.3, ..grit } } }
+        Preset { name: "Dust Field", group: 3, b: Brush { size: 400.0, min_size: 0.9, look: Look { kind: 3, amount: 0.26, scale: 0.7, uneven: 1.0, soft: 1.0, grit: 0.6, ..grit } } }
+    ]
+}

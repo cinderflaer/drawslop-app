@@ -1,0 +1,24 @@
+/// Thin lines are measured as wide as they are.
+namespace drawslop
+
+/// How wide a straight line `half` dots to each side is found to be, against what it is. Its edges end in half covered dots, as painted ones do.
+priv fn told_wide(half: f32, off: f32) -> f32 {
+    let far = std.f32.ceil(half).to_u64() + 6
+    let z = Shot { px: Vec.filled(400 * far * 2 * 4, 0), w: 400, h: far * 2, x: 0.0, y: 0.0 - far.to_f32(), k: 1.0 }
+    for y in 0..far * 2 {
+        let top = y.to_f32() - far.to_f32()
+        let cover = clampf(fmin(top + 1.0, off + half) - fmax(top, off - half), 0.0, 1.0)
+        for x in 0..400u64 { z.px[(y * 400 + x) * 4 + 3] = (cover * 255.0 + 0.5).to_u8() }
+    }
+    let r: Vec<R> = [R { p: pt(0.0, off), d: pt(1.0, 0.0), h: half }, R { p: pt(400.0, off), d: pt(1.0, 0.0), h: half, s: 400.0 }]
+    mean_width(true_widths(z, r))
+}
+test "a line of a few dots is found as wide as it is, not wider for its half covered edges" {
+    let far = (told_wide(40.0, 0.0) + told_wide(40.0, 0.5)) * 0.5
+    assert std.f32.abs(far - 1.0) < 0.01
+    for half in [2.0f32, 2.5, 3.0, 4.5, 6.0] {
+        let sum: f32 = 0.0
+        for i in 0..10u64 { sum += told_wide(half, i.to_f32() * 0.1) }
+        assert std.f32.abs(sum / 10.0 / far - 1.0) < 0.045
+    }
+}

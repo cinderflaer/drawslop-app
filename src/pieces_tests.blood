@@ -1,0 +1,80 @@
+namespace drawslop
+
+priv fn wavy(n: u64, len: f32) -> Path {
+    let v: Vec<S> = []
+    for i in 0..=n {
+        let t = i.to_f32() / n.to_f32()
+        v.push(S { p: pt(t * len, std.f32.sin(t * 9.0) * 40.0), w: 0.6 + 0.35 * std.f32.sin(t * 13.0), f: 0.5 + 0.4 * std.f32.sin(t * 7.0) })
+    }
+    fit(v, false, 0.05, 0.02)
+}
+/// The painted half width at an x, from the drawn spine.
+priv fn half_at(r: [R], x: f32) -> f32 {
+    for k in 1..r.len() { if r[k - 1].p.x <= x && r[k].p.x >= x { return mixf(r[k - 1].h, r[k].h, (x - r[k - 1].p.x) / fmax(r[k].p.x - r[k - 1].p.x, 0.0001)) } }
+    -1.0
+}
+test "a cut piece keeps its exact width, also when it is cut again, turned or moved" {
+    let b = Brush { size: 20.0, taper_in: 4.0, taper_out: 6.0, press_op: 0.6 }
+    let q = wavy(200, 600.0)
+    let s = Shape { paths: [q.clone()], brush: b }
+    let m = q.segs().to_f64()
+    let one = piece_of(s, q, sub_path(q, m * 0.1, m * 0.9))
+    let two = piece_of(one, one.paths[0], sub_path(one.paths[0], 0.4, one.paths[0].segs().to_f64() - 0.3))
+    assert two.paths[0].fresh() && two.brush.taper_in == 4.0
+    let old = drawn_run(q, b, 0.012, 8)
+    for z in [one.clone(), two.clone()] {
+        let r = drawn_run(z.paths[0], z.brush, 0.012, 8)
+        for i in 12..48u64 {
+            let x = i.to_f32() * 10.0
+            if x < r[0].p.x || x > r[r.len() - 1].p.x { continue }
+            assert std.f32.abs(half_at(r, x) - half_at(old, x)) < 0.0005
+        }
+    }
+    two.map(Mat.turn_at(pt(300.0, 0.0), 1.0))
+    two.map(Mat.shift(900.0, 400.0))
+    assert two.paths[0].fresh()
+    // Another cut of the same place, by the eraser this time.
+    let z = cut_path(one.paths[0], pt(300.0, -80.0), pt(300.0, 80.0), 5.0, 0.0) ?? []
+    assert z.len() == 2
+    let r = drawn_run(z[1], one.brush, 0.012, 8)
+    assert std.f32.abs(half_at(r, 420.0) - half_at(old, 420.0)) < 0.0005
+}
+test "a reshaped piece keeps its tapers where the whole line had them" {
+    let b = Brush { size: 20.0, taper_in: 6.0, taper_out: 6.0 }
+    let q = Path { a: [corner_at(pt(0.0, 0.0)), corner_at(pt(100.0, 0.0)), corner_at(pt(300.0, 0.0)), corner_at(pt(600.0, 0.0))] }
+    let z = sub_path(q, 0.5, 2.5)
+    z.a[1].p = pt(110.0, 0.0)
+    assert !z.fresh()
+    let old = drawn_run(q, b, 0.012, 8)
+    let r = drawn_run(z, b, 0.012, 8)
+    for x in [60.0f32, 200.0, 400.0] { assert std.f32.abs(half_at(r, x) - half_at(old, x)) < 0.02 }
+    let k = tapers_in(z, b)
+    let u = drawn_run(k, Brush { taper_in: 0.0, taper_out: 0.0, ..b }, 0.012, 8)
+    for x in [60.0f32, 200.0, 400.0] { assert std.f32.abs(half_at(u, x) - half_at(old, x)) < 0.1 }
+}
+test "a circle cut across its seam stays the same circle" {
+    let q = ellipse_path(pt(0.0, 0.0), 100.0, 100.0)
+    let b = Brush { size: 10.0, wobble: 0.5 }
+    let s = piece_of(Shape { paths: [q.clone()], brush: b }, q, sub_path(q, 2.5, 5.5))
+    let m = Mesh {}
+    let w = Mesh {}
+    ribbon(mut m, samples(s.paths[0], 0.012, 8), drawn_brush(s.brush, s.paths[0]), false, 1)
+    ribbon(mut w, samples(q, 0.012, 8), b, true, 1)
+    let same: u64 = 0
+    let lost: u64 = 0
+    for v in m.v {
+        let has = false
+        for o in w.v { if o.x == v.x && o.y == v.y && o.u == v.u && o.w == v.w { has = true } }
+        if has { same += 1 } else { lost += 1 }
+    }
+    // Only the two new ends are new.
+    assert same > 200 && lost < 140
+}
+test "pieces survive a file, and other shapes write nothing new" {
+    let q = wavy(50, 300.0)
+    let z = Shape { paths: [sub_path(q, 0.5, 1.5)] }
+    let r = (try std.json.decode<Shape>(std.json.encode(z))).ok() ?? Shape {}
+    assert r.paths[0].fresh()
+    let plain = std.json.encode(Shape { paths: [move q] })
+    assert !plain.contains("whole") && !plain.contains("\"cut\"")
+}

@@ -1,0 +1,314 @@
+/// Pieces of a line that was cut. A piece remembers the line it came from and is drawn as a window on that whole line, so its width,
+/// grain, scattered marks and colours stay exactly where they were. Reshaped by hand, it goes on by itself and only remembers how much
+/// line went before and after it, for its tapers.
+namespace drawslop
+
+/// The line a piece came from. `from` and `to` are places in it, segment number plus part; past the seam of a closed line `to` goes on
+/// counting. `lead` and `rest` are the lengths missing before and after what is kept here. Without nodes only those two count.
+/// `oa` and `oz` say for which share of the whole length a piece of live oil has colours.
+@derive(std.Json)
+pub struct Whole { a: Vec<Anchor> = [], closed: bool = false, ws: Vec<Wp> = [], fs: Vec<Fp> = [], from: f64 = 0.0, to: f64 = 0.0, lead: f32 = 0.0, rest: f32 = 0.0, oa: f32 = 0.0, oz: f32 = 1.0 }
+/// The same for drawing, carried by the brush. `win`: only the places from .. to show.
+@derive(Copy, std.Json)
+pub struct Window { win: bool = false, round: bool = false, from: f32 = 0.0, to: f32 = 0.0, segs: f32 = 0.0, lead: f32 = 0.0, rest: f32 = 0.0, oa: f32 = 0.0, oz: f32 = 1.0 }
+
+pub fn Whole.path(w: Whole) -> Path { Path { a: w.a.clone(), closed: w.closed, ws: w.ws.clone(), fs: w.fs.clone() } }
+pub fn Whole.map(mut w: Whole, m: Mat) {
+    for e in mut w.a { e = Anchor { p: m.apply(e.p), i: m.apply(e.i), o: m.apply(e.o), ..e } }
+    let k = std.f32.sqrt(std.f32.abs(m.a * m.d - m.b * m.c))
+    w.lead = w.lead * k
+    w.rest = w.rest * k
+}
+/// Is the path still the piece that was cut out, or was it reshaped since?
+pub fn Path.fresh(q: Path) -> bool {
+    if q.whole.len() == 0 || q.whole[0].a.len() < 2 || q.closed { return false }
+    let w = q.whole[0]
+    let z = cut_line(w.a, w.closed, w.ws, w.fs, w.from, w.to)
+    let n = q.a.len()
+    if z.a.len() != n || z.ws.len() != q.ws.len() || z.fs.len() != q.fs.len() { return false }
+    let v: Vec<P> = []
+    for e in q.a { v.push(e.p) }
+    let b = bounds([move v])
+    let near = 0.02 + fmax(b.1.x - b.0.x, b.1.y - b.0.y) * 0.00001
+    for k in 0..n {
+        let e = q.a[k]
+        let o = z.a[k]
+        if e.p.dist(o.p) > near || (k > 0 && e.i.dist(o.i) > near) || (k + 1 < n && e.o.dist(o.o) > near) || std.f32.abs(e.w - o.w) > 0.002 || std.f32.abs(e.f - o.f) > 0.002 { return false }
+    }
+    for k in 0..q.ws.len() { if std.f32.abs(q.ws[k].at - z.ws[k].at) > 0.001 || std.f32.abs(q.ws[k].w - z.ws[k].w) > 0.002 { return false } }
+    true
+}
+/// How much line is missing before and after a piece.
+pub fn Path.missing(q: Path) -> (f32, f32) {
+    if q.whole.len() == 0 { return (0.0, 0.0) }
+    let w = q.whole[0]
+    if w.a.len() < 2 || w.closed { return (w.lead, w.rest) }
+    let r = rule_line(w.a, false)
+    let m = w.a.len() - 1
+    (w.lead + share_at(r, m, w.from) * r.len, w.rest + fmax(1.0 - share_at(r, m, w.to), 0.0) * r.len)
+}
+/// Lets go of the old line; only what is missing at both ends is kept.
+pub fn let_go(mut q: Path) {
+    if q.whole.len() == 0 { return }
+    let v = q.missing()
+    q.whole = [Whole { lead: v.0, rest: v.1, oa: q.whole[0].oa, oz: q.whole[0].oz }]
+}
+/// Where a place on a piece lies in the line it came from.
+priv fn place_in(w: Whole, g: f64) -> f64 {
+    let first = std.f64.floor(w.from + 0.0000001)
+    let last = fmax64(std.f64.ceil(w.to - 0.0000001) - first - 1.0, 0.0)
+    let j = std.f64.floor(g)
+    if j > last { j = last }
+    let k = first + j
+    let t0 = if j == 0.0 { fmax64(w.from - k, 0.0) } else { 0.0 }
+    let t1 = if w.to < k + 1.0 { w.to - k } else { 1.0 }
+    k + t0 + (t1 - t0) * (g - j)
+}
+@inline priv fn fmax64(a: f64, b: f64) -> f64 { if a > b { a } else { b } }
+/// What the stretch from .. to of a path has to remember.
+pub fn origin(q: Path, from: f64, to: f64) -> Vec<Whole> {
+    let m = q.segs().to_f64()
+    if q.whole.len() == 0 && !q.closed && from <= 0.0 && to >= m { return [] }
+    let w = if q.fresh() {
+        let o = q.whole[0].clone()
+        let u = place_in(o, from)
+        let v = place_in(o, to)
+        o.from = u
+        o.to = v
+        o
+    } else {
+        let d = q.missing()
+        let o = Whole { a: q.a.clone(), closed: q.closed, ws: q.ws.clone(), fs: q.fs.clone(), from: from, to: to, lead: d.0, rest: d.1 }
+        if q.whole.len() > 0 {
+            o.oa = q.whole[0].oa
+            o.oz = q.whole[0].oz
+        }
+        o
+    }
+    if w.closed {
+        let n = w.a.len().to_f64()
+        while w.from >= n {
+            w.from = w.from - n
+            w.to = w.to - n
+        }
+    }
+    [move w]
+}
+/// Leaves out of the old line what has no say in how the piece looks, so a scribble cut into many pieces does not keep itself that many times.
+fn slim(mut q: Path, b: Brush) {
+    if q.whole.len() == 0 { return }
+    let w: view Whole = q.whole[0]
+    let n = w.a.len()
+    // Artwork is stretched over the whole line; dabs and stamps are laid from its start.
+    if w.closed || n < 12 || b.mode == MODE_ART || b.mode == MODE_PATTERN { return }
+    let runs = b.mode == MODE_DAB || b.mode == MODE_STAMP
+    let room = b.size * 3.0
+    let lo = std.f64.floor(w.from).to_u64()
+    let hi = std.f64.ceil(w.to).to_u64()
+    let far: f32 = 0.0
+    let c: u64 = 0
+    while lo > 0 && (far < room || c < 3) {
+        lo -= 1
+        c += 1
+        far += w.a[lo].p.dist(w.a[lo + 1].p)
+    }
+    if runs { lo = 0 }
+    far = 0.0
+    c = 0
+    while hi + 1 < n && (far < room || c < 3) {
+        hi += 1
+        c += 1
+        far += w.a[hi].p.dist(w.a[hi - 1].p)
+    }
+    if hi + 1 > n { hi = n - 1 }
+    if lo == 0 && hi + 1 == n { return }
+    let r = rule_line(w.a, false)
+    let m = n - 1
+    let s = cut_line(w.a, false, w.ws, w.fs, lo.to_f64(), hi.to_f64())
+    let kept = Whole { a: std.mem.replace(mut s.a, []), closed: false, ws: std.mem.replace(mut s.ws, []), fs: std.mem.replace(mut s.fs, []), from: w.from - lo.to_f64(), to: w.to - lo.to_f64(), lead: w.lead + share_at(r, m, lo.to_f64()) * r.len, rest: w.rest + (1.0 - share_at(r, m, hi.to_f64())) * r.len, oa: w.oa, oz: w.oz }
+    q.whole = [move kept]
+}
+
+// ---- Drawing
+/// What a path is drawn from: itself, or the line it was cut out of.
+pub fn samples(q: Path, tol: f32, steps: u64) -> Vec<S> { if q.fresh() { flatten_line(q.whole[0].a, q.whole[0].closed, q.whole[0].ws, q.whole[0].fs, tol, steps) } else { flatten(q, tol, steps) } }
+/// The window on the old line, for the brush that draws it.
+pub fn cut_of(q: Path) -> Option<Window> {
+    if q.whole.len() == 0 { return .None }
+    let w = q.whole[0]
+    if !q.fresh() {
+        if q.closed { return .None }
+        let d = q.missing()
+        return .Some(Window { lead: d.0, rest: d.1, oa: w.oa, oz: w.oz })
+    }
+    .Some(Window { win: true, round: w.closed, from: w.from.to_f32(), to: w.to.to_f32(), segs: (if w.closed { w.a.len() } else { w.a.len() - 1 }).to_f32(), lead: w.lead, rest: w.rest, oa: w.oa, oz: w.oz })
+}
+/// Does a mark at place `g` belong to the piece?
+@inline pub fn shows(b: Brush, g: f32) -> bool {
+    let .Some(c) = b.cut else { return true }
+    if !c.win { return true }
+    (g >= c.from && g <= c.to) || (c.round && g + c.segs <= c.to)
+}
+/// The length of the whole line, of which `r` is the spine.
+pub fn whole_len(b: Brush, r: [R]) -> f32 { if r.len() == 0 { 0.0 } else { r[r.len() - 1].s + (if b.cut is .Some(c) { c.rest } else { 0.0 }) } }
+/// The stretches of length that show, for artwork that is bent along the line.
+pub fn windows(b: Brush, r: [R]) -> Vec<(f32, f32)> {
+    let .Some(c) = b.cut else { return [] }
+    let end = r[r.len() - 1].s
+    if !c.win { return if c.lead + c.rest > 0.0 { [(r[0].s, end)] } else { [] } }
+    if c.round && c.to > c.segs { return [(place_s(r, c.from), end), (0.0, place_s(r, c.to - c.segs))] }
+    [(place_s(r, c.from), place_s(r, c.to))]
+}
+priv fn place_s(r: [R], g: f32) -> f32 { r_at(r, g).0.s }
+/// The spine at place `g`, just as the ribbon runs there, and the number of the last point before it.
+priv fn r_at(r: [R], g: f32) -> (R, u64) {
+    let n = r.len()
+    let lo: u64 = 0
+    let hi = n - 1
+    if g <= r[0].g { return (r[0], 0) }
+    if g >= r[hi].g { return (r[hi], hi) }
+    while hi - lo > 1 {
+        let m = (lo + hi) / 2
+        if r[m].g <= g { lo = m } else { hi = m }
+    }
+    let a = r[lo]
+    let c = r[hi]
+    let t = clampf((g - a.g) / fmax(c.g - a.g, 0.0000001), 0.0, 1.0)
+    if t <= 0.0 { return (a, lo) }
+    let run = c.p.sub(a.p).unit()
+    let u = (if a.d.dot(run) < 0.86 { run } else { a.d }).mul(a.h)
+    let v = (if c.d.dot(run) < 0.86 { run } else { c.d }).mul(c.h)
+    let o = u.mix(v, t)
+    (R { p: a.p.mix(c.p, t), d: o.unit(), h: o.len(), s: mixf(a.s, c.s, t), a: mixf(a.a, c.a, t), f: mixf(a.f, c.f, t), t: a.t.mix(c.t, t), v: mixf(a.v, c.v, t), g: g }, lo)
+}
+/// The part of a spine that shows. Everything between its two ends is untouched.
+pub fn shown_run(r: Vec<R>, b: Brush) -> Vec<R> {
+    let .Some(c) = b.cut else { return r.clone() }
+    if !c.win || r.len() < 2 { return r.clone() }
+    let out: Vec<R> = []
+    let wraps = c.round && c.to > c.segs
+    let x = r_at(r, c.from)
+    let y = r_at(r, if wraps { c.to - c.segs } else { c.to })
+    out.push(x.0)
+    for k in x.1 + 1..(if wraps { r.len() } else { y.1 + 1 }) { if r[k].g > x.0.g { out.push(r[k]) } }
+    if wraps { for k in 0..=y.1 { out.push(r[k]) } }
+    if out[out.len() - 1].p.dist(y.0.p) > 0.0005 { out.push(y.0) }
+    out
+}
+/// The spine of a path as it shows, for everything that wants the outline of a stroke.
+pub fn drawn_run(q: Path, b: Brush, tol: f32, steps: u64) -> Vec<R> {
+    let d = drawn_brush(b, q)
+    shown_run(spine(samples(q, tol, steps), d, q.closed), d)
+}
+/// The same with lengths that only go up.
+pub fn drawn_line(q: Path, b: Brush) -> Vec<R> {
+    let r = drawn_run(q, b, 0.05, 6)
+    let up: f32 = 0.0
+    for k in 1..r.len() {
+        if r[k].s + up < r[k - 1].s { up = r[k - 1].s - r[k].s }
+        r[k].s += up
+    }
+    r
+}
+/// A path with its tapers written into its width points, to be drawn with a brush that has none.
+pub fn tapers_in(q: Path, b: Brush) -> Path {
+    let r = ruler(q)
+    let d = drawn_brush(b, q)
+    let v = q.missing()
+    let out = q.clone()
+    out.whole.clear()
+    if q.closed { return out }
+    own_marks(mut out)
+    let was = out.clone()
+    out.ws.clear()
+    let total = v.0 + r.len + v.1
+    let at: Vec<f32> = []
+    for e in was.ws { at.push(e.at) }
+    for k in 0..=32u64 { at.push(k.to_f32() / 32.0) }
+    // A short taper on a long line needs points of its own.
+    let ti = d.taper_in * d.size * 2.0
+    let to = d.taper_out * d.size * 2.0
+    let z = if ti + to > total * 0.9 && ti + to > 0.0 { total * 0.9 / (ti + to) } else { 1.0 }
+    for k in 1..=8u64 {
+        let g = k.to_f32() / 8.0
+        at.push(clampf((ti * z * g - v.0) / r.len, 0.0, 1.0))
+        at.push(clampf((total - to * z * g - v.0) / r.len, 0.0, 1.0))
+    }
+    at.sort_by { x, y => if x < y { Ordering.Less } else { if x > y { Ordering.Greater } else { Ordering.Equal } } }
+    let last: f32 = -1.0
+    for u in at {
+        if u - last < 0.0001 { continue }
+        last = u
+        out.ws.push(Wp { at: u, w: width_in(was.ws, false, u) * taper_at(d, v.0 + u * r.len, total) })
+    }
+    out
+}
+/// How much of its width a stroke keeps at length `s` of `len`.
+pub fn taper_at(b: Brush, s: f32, len: f32) -> f32 {
+    let ti = b.taper_in * b.size * 2.0
+    let to = b.taper_out * b.size * 2.0
+    let z = if ti + to > len * 0.9 && ti + to > 0.0 { len * 0.9 / (ti + to) } else { 1.0 }
+    let k: f32 = 1.0
+    if ti * z > 0.0 && s < ti * z { k *= std.f32.sin(fmax(s, 0.0) / (ti * z) * 1.5708) }
+    if to * z > 0.0 && len - s < to * z { k *= std.f32.sin(fmax(len - s, 0.0) / (to * z) * 1.5708) }
+    k
+}
+/// Colours of live oil for a piece: the same samples as before, so nothing shifts or blurs.
+pub fn oil_piece(mut z: Path, kept: str) -> str {
+    if z.whole.len() == 0 || kept.is_empty() { return kept.clone() }
+    let px = oil_px(kept)
+    let have = px.len() / (TRACKS * 4)
+    if have < 2 { return kept.clone() }
+    let w = z.whole[0].clone()
+    let d = z.missing()
+    let total = fmax(d.0 + ruler(z).len + d.1, 0.0001)
+    let m = (have - 1).to_f32()
+    let per = m / fmax(w.oz - w.oa, 0.000001)
+    let a = clampf(std.f32.floor((d.0 / total - w.oa) * per), 0.0, m - 1.0)
+    let e = clampf(std.f32.ceil((1.0 - d.1 / total - w.oa) * per), a + 1.0, m)
+    let out: Vec<u8> = []
+    for i in a.to_u64() * TRACKS * 4..(e.to_u64() + 1) * TRACKS * 4 { out.push(px[i]) }
+    z.whole[0].oa = w.oa + a / per
+    z.whole[0].oz = w.oa + e / per
+    pack_px(out)
+}
+/// Where length `s` lies in a stroke's colours, 0 .. 1.
+@inline pub fn oil_share(b: Brush, s: f32, total: f32) -> f32 {
+    let u = s / fmax(total, 0.0001)
+    if b.cut is .Some(c) { clampf((u - c.oa) / fmax(c.oz - c.oa, 0.000001), 0.0, 1.0) } else { fmin(u, 1.0) }
+}
+/// A cut piece of a stroke: the same stroke, of which only this part shows.
+pub fn piece_of(s: Shape, q: Path, z: Path) -> Shape {
+    let c = Shape { paths: [z.clone()], ..s.clone() }
+    if q.closed {
+        // A closed line had no tapers, and its piece gets none.
+        c.brush.taper_in = 0.0
+        c.brush.taper_out = 0.0
+        if !s.oil.is_empty() {
+            c.paths[0].whole.clear()
+            c.oil = oil_cut(q, z, s.oil)
+            return c
+        }
+    }
+    slim(mut c.paths[0], s.brush)
+    if !s.oil.is_empty() && s.paths.len() == 1 { c.oil = oil_piece(mut c.paths[0], s.oil) }
+    c
+}
+/// New widths for the kept pen force, after the brush got another answer to pressure.
+pub fn press_anew(mut q: Path, old: Brush, b: Brush) {
+    if q.whole.len() > 0 && q.whole[0].a.len() > 0 {
+        let z = q.whole[0].path()
+        press_anew(mut z, old, b)
+        q.whole[0].a = z.a.clone()
+        q.whole[0].ws = z.ws.clone()
+    }
+    if q.ws.len() > 0 {
+        let v = q.ws.clone()
+        for k in 0..v.len() {
+            let f = path_at_share(q, v[k].at).f
+            if f >= 0.0 { v[k].w = v[k].w * fmax(b.width_at(f), 0.02) / fmax(old.width_at(f), 0.02) }
+        }
+        q.ws = move v
+    }
+    for e in mut q.a { if e.f >= 0.0 { e.w = e.w * fmax(b.width_at(e.f), 0.02) / fmax(old.width_at(e.f), 0.02) } }
+}

@@ -1,0 +1,97 @@
+namespace drawslop
+
+test "a veil never says that less shows than does" (seed: u64) {
+    let doc = (pt(-40.0, -30.0), pt(260.0, 170.0))
+    let top = veil_over(doc.0, doc.1)
+    let own = Veil { v: Vec.filled(top.v.len(), 255), ..top.clone() }
+    let ss: Vec<Shot> = []
+    for z in 0..3u64 {
+        let k = [2.5f32, 2.5, 1.7][z]
+        let s = Shot { w: 180 + z * 31, h: 140, x: -52.3 + z.to_f32() * 63.7 + seed.to_f32(), y: -21.9 + z.to_f32() * 20.4, k: k }
+        s.px = Vec.filled(s.w * s.h * 4, 0)
+        for y in 0..s.h { for x in 0..s.w { s.px[(y * s.w + x) * 4 + 3] = if (x / 17 + y / 23 + z) % 3 == 0 { (rand01(seed * 7 + y * 977 + x) * 255.0).to_u8() } else { 245 } } }
+        ss.push(move s)
+    }
+    own.cover(ss[0])
+    own.cover(ss[1])
+    top.cover(ss[2])
+    let look = Shot { w: 500, h: 330, x: -60.0, y: -45.0, k: 1.5 }
+    let see = top.over(own, look)
+    let deep = 0u64
+    for y in 0..look.h { for x in 0..look.w {
+        let p = pt(look.x + (x.to_f32() + 0.5) / look.k, look.y + (y.to_f32() + 0.5) / look.k)
+        let shows: f32 = 1.0
+        for s in ss {
+            let u = (p.x - s.x) * s.k
+            let v = (p.y - s.y) * s.k
+            if u >= 0.0 && v >= 0.0 && u < s.w.to_f32() && v < s.h.to_f32() { shows *= 1.0 - s.px[(v.to_u64() * s.w + u.to_u64()) * 4 + 3].to_f32() / 255.0 }
+        }
+        let got = see[y * look.w + x].to_f32() / 255.0
+        assert got >= shows - 0.0001
+        if p.x < doc.0.x || p.y < doc.0.y { assert got == 1.0 }
+        if got < 0.05 { deep += 1 }
+    } }
+    // And it does say so where hardly anything shows.
+    assert deep > 5000
+    // A layer half as strong hides half as much.
+    let under = veil_over(doc.0, doc.1)
+    under.sink(own, 0.5)
+    for i in 0..under.v.len() { assert under.v[i] >= 127 && under.v[i].to_f32() >= 127.4 + own.v[i].to_f32() * 0.5 - 1.0 && under.v[i].to_f32() <= 129.6 + own.v[i].to_f32() * 0.5 }
+}
+test "written from the top down, an SVG has everything in its place" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = App {}
+        a.presets = presets()
+        a.sync_dirty()
+        a.reset()
+        a.doc.w = 900.0
+        a.doc.h = 700.0
+        for k in 0..3u64 { a.new_layer("Extra $k") }
+        for i in 0..40u64 {
+            let y = 10.0 + i.to_f32() * 15.0
+            let s = Shape { paths: [poly_path([pt(20.0, y), pt(300.0, y), pt(300.0, y + 40.0)])], fill: i % 3 > 0, stroke: i % 3 == 0, fc: rgb((i * 0x050301).to_u32()), sc: rgb(0x112233), brush: Brush { size: 5.0 } }
+            a.doc.layers[i % 4].items.push(a.alloc(move s))
+        }
+        let v = a.doc.layers[1].items.clone()
+        a.doc.layers[1].groups = [Group { id: 1, name: "Leaf", items: v.slice(2, 6) }]
+        a.doc.layers[2].opacity = 0.5
+        a.doc.layers[2].blend = 1
+        let got = a.svg_painted(1)
+        let j = a.svg_begin(1)
+        for l in 0..a.doc.layers.len() {
+            if a.doc.layers[l].items.len() == 0 && !a.doc.layers[l].visible { continue }
+            a.layer_head(mut j, l)
+            for i in a.doc.layers[l].items {
+                a.group_turn(mut j.o, mut j.grp, l, [i])
+                a.put_item(mut j, i, a.pool[i].sh)
+            }
+            a.group_turn(mut j.o, mut j.grp, l, [])
+            j.o.push_str("</g>\n")
+        }
+        j.o.push_str("</svg>\n")
+        assert (got.0.to_str() ?? "x") == (j.o.to_str() ?? "")
+        assert got.1 == 40
+    }
+}
+test "only Fine keeps in full what lies under other paint" {
+    for k in 0..DETAILS.len() { assert detail_of(k).all == (DETAILS[k] == "Fine") }
+}
+test "the frame that is reckoned with is the one the chip paints in" {
+    // 100 and a rim of 48 to either side go in one of 256, 161 no more; a large one goes by tiles of 2048.
+    assert frame_of(100, 160) == 101 && frame_of(161, 100) == 201
+    assert frame_dots(frame_of(100, 700)) == 256 * 1024
+    assert frame_dots(frame_of(5000, 4000)) == 2048 * 2048
+}
+test "at the top of an SVG there are only groups with names" {
+    let a = App {}
+    let j = a.svg_begin(1)
+    let t = j.o.to_str() ?? ""
+    assert t.contains("<g id=\"Canvas\"") && t.contains("</g>")
+    let depth = 0u64
+    for q in t.split("<") {
+        if q.starts_with("/g") { depth -= 1 }
+        if q.starts_with("rect") { assert depth == 1 }
+        if q.starts_with("g ") { depth += 1 }
+    }
+    assert depth == 0
+}

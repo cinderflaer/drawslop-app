@@ -1,0 +1,450 @@
+/// Even paint in the PDF: where a square is nothing but a few strengths or colours that meet at crisp borders, as with ink, markers and
+/// leaves, an outline for each says it all. That takes no mesh, is far smaller, and whoever opens the file gets plain filled shapes.
+namespace drawslop
+
+/// Values within this of each other are one, seen as even.
+const EVEN: i64 = 3
+/// The few values of a square, the commonest first, and which of them each pixel has.
+struct Few { pal: Vec<Col> = [], lab: Vec<u8> = [], level: Vec<u8> = [], only: Vec<u8> = [], more: bool = false }
+/// Outlines, packed, and which of the least patches need a mesh over them.
+struct Evened { o: Vec<u8> = [], only: Vec<u8> = [], more: bool = false }
+
+@inline fn even_gap(v: Vec<u8>, i: u64, n: u64, c: Col) -> i64 {
+    let d = v[i].to_i64() - c.r.to_i64()
+    let g = if d < 0 { 0 - d } else { d }
+    if n == 1 { return g }
+    d = v[i + 1].to_i64() - c.g.to_i64()
+    if d < 0 { d = 0 - d }
+    if d > g { g = d }
+    d = v[i + 2].to_i64() - c.b.to_i64()
+    if d < 0 { d = 0 - d }
+    if d > g { d } else { g }
+}
+fn even_near(v: Vec<u8>, i: u64, n: u64, pal: Vec<Col>) -> (u64, i64) {
+    let b: u64 = 0
+    let bd: i64 = 1000
+    for k in 0..pal.len() {
+        let g = even_gap(v, i, n, pal[k])
+        if g < bd {
+            bd = g
+            b = k
+        }
+    }
+    (b, bd)
+}
+/// The nearest value of a palette for every colour that was asked before: noise has the same few colours over and over.
+struct NearOnes { key: Vec<u32> = [], at: Vec<u8> = [], gap: Vec<u8> = [] }
+fn near_ones() -> NearOnes { NearOnes { key: Vec.filled(8192, 4294967295), at: Vec.filled(8192, 0), gap: Vec.filled(8192, 0) } }
+fn NearOnes.of(mut m: NearOnes, v: Vec<u8>, i: u64, n: u64, pal: Vec<Col>) -> (u64, i64) {
+    let c = if n == 1 { v[i].to_u32() } else { v[i].to_u32() * 65536 + v[i + 1].to_u32() * 256 + v[i + 2].to_u32() }
+    let k = ((c ^ (c >> 11)) & 8191).to_u64()
+    if m.key[k] == c { return (m.at[k].to_u64(), m.gap[k].to_i64()) }
+    let r = even_near(v, i, n, pal)
+    if r.0 < 256 && r.1 < 256 {
+        m.key[k] = c
+        m.at[k] = r.0.to_u8()
+        m.gap[k] = r.1.to_u8()
+    }
+    r
+}
+/// The few values that make up a field, or .None when paint runs from one into another: that needs a mesh.
+fn few_of(f: Field, s: Shot) -> Option<Few> {
+    let all = f.w * f.h
+    let n = f.n
+    // Pixels as good as those around them.
+    let calm: Vec<u8> = Vec.filled(all, 1)
+    // How steep it is there. Soft paint and grain run gently; a border is steep.
+    let slope: Vec<u8> = Vec.filled(all, 0)
+    let read: u8 = if n == 1 { 0 } else { 24 }
+    for m in 0..n {
+        let lo: Vec<u8> = Vec.filled(all, 255)
+        let hi: Vec<u8> = Vec.filled(all, 0)
+        for i in 0..all { if f.wt[i] >= read {
+            lo[i] = f.v[i * n + m]
+            hi[i] = lo[i]
+        } }
+        lo = reach_out(lo, f.w, f.h, 1, false)
+        hi = reach_out(hi, f.w, f.h, 1, true)
+        let x: u64 = 0
+        while x + 16 <= all {
+            let g = std.simd.u8x16.load_slice(hi, x).sat_sub(std.simd.u8x16.load_slice(lo, x))
+            std.simd.u8x16.select(g.in_range(EVEN.to_u8() + 1, 255), std.simd.u8x16.splat(0), std.simd.u8x16.load_slice(calm, x)).store_slice(mut calm, x)
+            std.simd.u8x16.load_slice(slope, x).max(g).store_slice(mut slope, x)
+            x += 16
+        }
+        for i in x..all {
+            let g = hi[i].to_i64() - lo[i].to_i64()
+            if g > EVEN { calm[i] = 0 }
+            if g > slope[i].to_i64() { slope[i] = g.to_u8() }
+        }
+    }
+    // How much of the paint is even at all. In grain next to nothing is: that is known before anything is counted value by value.
+    let there: u64 = 0
+    let even: u64 = 0
+    for i in 0..all {
+        if (if n == 1 { f.v[i] < 3 } else { f.wt[i] < read }) { continue }
+        there += 1
+        if calm[i] == 1 { even += 1 }
+    }
+    if even == 0 || n == 1 && even * 5 < there { return .None }
+    let many: Map<u64, u64> = Map.new()
+    let last: u64 = 1u64 << 40
+    let run: u64 = 0
+    for i in 0..all {
+        if (if n == 1 { f.v[i] < 3 } else { f.wt[i] < read }) { continue }
+        if calm[i] == 0 { continue }
+        let c = if n == 1 { f.v[i].to_u64() } else { f.v[i * 3].to_u64() * 65536 + f.v[i * 3 + 1].to_u64() * 256 + f.v[i * 3 + 2].to_u64() }
+        if c == last { run += 1 } else {
+            if run > 0 { many.insert(last, (many.lookup(last) ?? 0) + run) }
+            last = c
+            run = 1
+        }
+    }
+    if run > 0 { many.insert(last, (many.lookup(last) ?? 0) + run) }
+    let v: Vec<(u64, u64)> = []
+    for c in many.keys() {
+        let k = many.lookup(c) ?? 0
+        if k > 3 || even < 400 { v.push((c, k)) }
+    }
+    v.sort_by { p, q => if p.1 > q.1 || p.1 == q.1 && p.0 < q.0 { Ordering.Less } else { Ordering.Greater } }
+    let pal: Vec<Col> = []
+    for e in v {
+        let c: Vec<u8> = if n == 1 { [e.0.to_u8(), 0, 0] } else { [(e.0 >> 16).to_u8(), ((e.0 >> 8) & 255).to_u8(), (e.0 & 255).to_u8()] }
+        if pal.len() > 0 && even_near(c, 0, n, pal).1 <= (if n == 1 { EVEN * 2 } else { EVEN }) { continue }
+        if pal.len() == (if n == 1 { 12u64 } else { 250 }) { return .None }
+        pal.push(Col { r: c[0].to_f32(), g: if n == 1 { 0.0 } else { c[1].to_f32() }, b: if n == 1 { 0.0 } else { c[2].to_f32() }, a: e.1.to_f32() })
+    }
+    // Nothing at all is one of the strengths too.
+    let zero = pal.len()
+    if n == 1 { pal.push(Col { r: 0.0, g: 0.0, b: 0.0 }) }
+    let near = near_ones()
+    let lab: Vec<u8> = Vec.filled(all, NOTHING)
+    let was: Vec<u8> = Vec.filled(n, 0)
+    let to = (0u64, 0i64)
+    let first = true
+    let off: u64 = 0
+    for i in 0..all {
+        if f.wt[i] < read { continue }
+        let same = !first
+        for m in 0..n { if was[m] != f.v[i * n + m] { same = false } }
+        if !same {
+            to = near.of(f.v, i * n, n, pal)
+            for m in 0..n { was[m] = f.v[i * n + m] }
+            first = false
+        }
+        lab[i] = to.0.to_u8()
+        if calm[i] == 1 && to.1 > 1 { off += 1 }
+    }
+    // Where calm paint changes from one value to the next there is no border but a slope. Among many borders a few of those are only noise.
+    let steps: u64 = 0
+    for y in 0..f.h - 1 { for x in 0..f.w - 1 {
+        let i = y * f.w + x
+        if calm[i] == 0 || lab[i] == NOTHING { continue }
+        for j in [i + 1, i + f.w] { if calm[j] == 1 && lab[j] != NOTHING && lab[j] != lab[i] { steps += 1 } }
+    } }
+    let busy = (there - even).to_f64() / there.to_f64()
+    if steps.to_f64() > even.to_f64() * (0.0002 + 0.08 * busy) || off.to_f64() > even.to_f64() * (0.02 + 0.7 * busy) { return .None }
+    let o = Few {}
+    if n == 1 {
+        for k in 0..pal.len() { if pal[k].r > 2.0 { o.level.push(pal[k].r.to_u8()) } }
+        o.level.sort()
+    } else {
+        share_out(f, calm, pal, mut lab)
+    }
+    // Paint that is none of the values has to lie on a border between two.
+    let edge: Vec<u8> = Vec.filled(all, 0)
+    for y in 0..f.h - 1 { for x in 0..f.w - 1 {
+        let i = y * f.w + x
+        for j in [i + 1, i + f.w] { if lab[j] != lab[i] {
+            edge[i] = 1
+            edge[j] = 1
+        } }
+    } }
+    let by = reach_out(edge, f.w, f.h, 1, true)
+    edge = reach_out(edge, f.w, f.h, 2, true)
+    let bad: u64 = 0
+    // Pencil and other grain is soft in all of a square, crisp paint has a stray soft pixel at its borders.
+    let soft: Vec<u8> = Vec.filled(all, 0)
+    let gentle: u64 = 0
+    for i in 0..all { if calm[i] == 0 && slope[i] < 40 && (n == 1 || f.wt[i] > 63) && near.of(f.v, i * n, n, pal).1 > 8 {
+        soft[i] = 1
+        gentle += 1
+    } }
+    if n == 1 && gentle * 50 > there { return .None }
+    soft = crowds(soft, f.w, f.h)
+    // Something small of another colour, that is more than a pixel or two.
+    let lost: Vec<u8> = Vec.filled(if n == 3 { all } else { 0 }, 0)
+    if n == 3 {
+        let odd = lost.clone()
+        for i in 0..all { if calm[i] == 0 && f.wt[i] > 127 && lab[i] != NOTHING && edge[i] == 1 && astray(f, pal, lab, i) { odd[i] = 1 } }
+        lost = crowds(odd, f.w, f.h)
+    }
+    o.only = Vec.filled((f.w / PATCH_LEAST) * (f.h / PATCH_LEAST), 0)
+    for i in 0..all { if calm[i] == 0 && (n == 1 || f.wt[i] > 63) && lab[i] != NOTHING { if soft[i] == 1 || even_gap(f.v, i * n, n, pal[lab[i].to_u64()]) > (if edge[i] == 0 { 16 } else { if by[i] == 0 { 70 } else { 128 } }) || n == 3 && lost[i] == 1 {
+        bad += 1
+        // A thread too thin to have a middle, or a chink between two strokes: a mesh goes over it, with a little around it.
+        let x = i % f.w
+        let y = i / f.w
+        for q in (if y > 2 { y - 2 } else { 0 }) / PATCH_LEAST..=(if y + 2 < f.h { y + 2 } else { f.h - 1 }) / PATCH_LEAST { for p in (if x > 2 { x - 2 } else { 0 }) / PATCH_LEAST..=(if x + 2 < f.w { x + 2 } else { f.w - 1 }) / PATCH_LEAST { o.only[q * (f.w / PATCH_LEAST) + p] = 1 } }
+    } } }
+    if bad * 20 > there { return .None }
+    o.more = bad > 0
+    o.pal = move pal
+    o.lab = move lab
+    .Some(move o)
+}
+/// Only the pixels that have most of those around them with them.
+fn crowds(on: Vec<u8>, w: u64, h: u64) -> Vec<u8> {
+    let o: Vec<u8> = Vec.filled(on.len(), 0)
+    for y in 1..h - 1 { for x in 1..w - 1 {
+        let i = y * w + x
+        if on[i] == 0 { continue }
+        let some: u64 = 0
+        for j in [i - w - 1, i - w, i - w + 1, i - 1, i, i + 1, i + w - 1, i + w, i + w + 1] { some += on[j].to_u64() }
+        if some > 6 { o[i] = 1 }
+    } }
+    o
+}
+/// Whether a pixel near a border is no blend of its own colour and one beside it: something small of another colour lies there.
+fn astray(f: Field, pal: Vec<Col>, lab: Vec<u8>, i: u64) -> bool {
+    let l = lab[i]
+    let c = pal[l.to_u64()]
+    if even_gap(f.v, i * 3, 3, c) < ASTRAY { return false }
+    let p = (f.v[i * 3].to_f32() - c.r, f.v[i * 3 + 1].to_f32() - c.g, f.v[i * 3 + 2].to_f32() - c.b)
+    let x = i % f.w
+    let y = i / f.w
+    let last = l
+    for v in (if y > 2 { y - 2 } else { 0 })..=(if y + 2 < f.h { y + 2 } else { f.h - 1 }) { for u in (if x > 2 { x - 2 } else { 0 })..=(if x + 2 < f.w { x + 2 } else { f.w - 1 }) {
+        let k = lab[v * f.w + u]
+        if k == l || k == last || k == NOTHING { continue }
+        last = k
+        let d = pal[k.to_u64()]
+        let r = d.r - c.r
+        let g = d.g - c.g
+        let b = d.b - c.b
+        let at = clampf((p.0 * r + p.1 * g + p.2 * b) / fmax(r * r + g * g + b * b, 1.0), 0.0, 1.0)
+        if fmax(std.f32.abs(p.0 - r * at), fmax(std.f32.abs(p.1 - g * at), std.f32.abs(p.2 - b * at))) < ASTRAY.to_f32() { return false }
+    } }
+    true
+}
+/// How far a colour may be from such a blend.
+const ASTRAY: i64 = 48
+/// A pixel on a border is a blend of what lies on either side, so it is one of the colours beside it and never a third that happens to look
+/// like the blend. A thread carries its colour along itself. Then colour goes on past where there is paint, so what cuts it there always has some.
+fn share_out(f: Field, calm: Vec<u8>, pal: Vec<Col>, mut lab: Vec<u8>) {
+    let all = f.w * f.h
+    let far: Vec<u8> = Vec.filled(all, 0)
+    let q: Vec<u32> = []
+    let read = lab.clone()
+    for i in 0..all { if calm[i] == 0 { lab[i] = NOTHING } }
+    // Noise between two colours that are nearly one.
+    for y in 1..f.h - 1 { for x in 1..f.w - 1 {
+        let i = y * f.w + x
+        let l = lab[i - 1]
+        if lab[i] == l || lab[i] == NOTHING || l == NOTHING { continue }
+        let same: u64 = 0
+        for j in [i + 1, i - f.w, i + f.w] { if lab[j] == l { same += 1 } }
+        if same > 1 && even_gap(f.v, i * 3, 3, pal[l.to_u64()]) <= EVEN * 2 { lab[i] = l }
+    } }
+    for i in 0..all { if lab[i] != NOTHING { q.push(i.to_u32()) } }
+    let k: u64 = 0
+    while k < q.len() {
+        let i = q[k].to_u64()
+        k += 1
+        if far[i] > 48 { continue }
+        let x = i % f.w
+        let y = i / f.w
+        for d in 0..4u64 {
+            if d == 0 && x == 0 || d == 1 && x + 1 == f.w || d == 2 && y == 0 || d == 3 && y + 1 == f.h { continue }
+            let j = if d == 0 { i - 1 } else { if d == 1 { i + 1 } else { if d == 2 { i - f.w } else { i + f.w } } }
+            if lab[j] != NOTHING { continue }
+            far[j] = far[i] + 1
+            lab[j] = lab[i]
+            q.push(j.to_u32())
+        }
+    }
+    // A spot too small to be calm, but in just one of the colours, is that colour.
+    for i in 0..all { if calm[i] == 0 && read[i] != NOTHING && lab[i] != NOTHING && read[i] != lab[i] {
+        if even_gap(f.v, i * 3, 3, pal[read[i].to_u64()]) < 5 && even_gap(f.v, i * 3, 3, pal[lab[i].to_u64()]) > 40 {
+            let x = i % f.w
+            if x == 0 || x + 1 == f.w || i < f.w || i + f.w >= all { continue }
+            let near: u64 = 0
+            for j in [i - 1, i + 1, i - f.w, i + f.w, i - f.w - 1, i - f.w + 1, i + f.w - 1, i + f.w + 1] { if even_gap(f.v, j * 3, 3, pal[read[i].to_u64()]) < 12 { near += 1 } }
+            if near > 2 { lab[i] = read[i] }
+        }
+    } }
+    for turn in 0..4u64 { for at in 0..all {
+        let i = if turn % 2 == 0 { at } else { all - 1 - at }
+        if calm[i] == 1 || read[i] == NOTHING || lab[i] == NOTHING { continue }
+        let x = i % f.w
+        let y = i / f.w
+        if x == 0 || y == 0 || x + 1 == f.w || y + 1 == f.h { continue }
+        let g = even_gap(f.v, i * 3, 3, pal[lab[i].to_u64()])
+        for j in [i - 1, i + 1, i - f.w, i + f.w, i - f.w - 1, i - f.w + 1, i + f.w - 1, i + f.w + 1] {
+            if lab[j] == lab[i] || lab[j] == NOTHING { continue }
+            let c = even_gap(f.v, i * 3, 3, pal[lab[j].to_u64()])
+            if c < g {
+                g = c
+                lab[i] = lab[j]
+            }
+        }
+    } }
+}
+/// How far even paint goes on past its square, in pixels.
+const UNDER_NEXT: u64 = 24
+/// Which pixels a square draws, by the value each has: its own, and past it a little of everything so that borders run on. Paint with no border
+/// near goes much further under the next square: a page that is seen small would show the paper in a hairline between them otherwise.
+fn drawn(v: Vec<u8>, w: u64, h: u64, b: [u64; 4]) -> Vec<u8> {
+    let lo = reach_out(v, w, h, 5, false)
+    let hi = reach_out(v, w, h, 5, true)
+    let o: Vec<u8> = Vec.filled(w * h, 0)
+    for y in 0..h { for x in 0..w {
+        let i = y * w + x
+        let near = x + PAST >= b[0] && x < b[2] + PAST && y + PAST >= b[1] && y < b[3] + PAST
+        let far = lo[i] == hi[i] && x + UNDER_NEXT >= b[0] && x < b[2] + UNDER_NEXT && y + UNDER_NEXT >= b[1] && y < b[3] + UNDER_NEXT
+        if near || far { o[i] = 1 }
+    } }
+    o
+}
+/// The strength each pixel has, out of the few there are. The soft border of one shape runs through every strength below its own, and must not
+/// get a rim of another's: between two strengths that lie close by, a pixel is the nearer of those two.
+fn strengths_of(f: Field, level: Vec<u8>) -> Vec<u8> {
+    let all = f.w * f.h
+    let v: Vec<u8> = [0]
+    for g in level { v.push(g) }
+    let o: Vec<u8> = Vec.filled(all, 0)
+    for i in 0..all {
+        let k: u64 = 0
+        while k + 1 < v.len() && f.v[i].to_u64() * 2 >= v[k].to_u64() + v[k + 1].to_u64() { k += 1 }
+        o[i] = k.to_u8()
+    }
+    let lo = reach_out(f.v, f.w, f.h, 1, false)
+    let hi = reach_out(f.v, f.w, f.h, 1, true)
+    let top = reach_out(f.v, f.w, f.h, 3, true)
+    let below: Vec<u8> = Vec.filled(all, NOTHING)
+    let above: Vec<u8> = Vec.filled(all, NOTHING)
+    let own: Vec<u8> = Vec.filled(all, 0)
+    for k in 0..v.len() {
+        let on: Vec<u8> = Vec.filled(all, 0)
+        for i in 0..all { if o[i].to_u64() == k && hi[i].to_i64() - lo[i].to_i64() <= 24 { on[i] = 1 } }
+        let by = reach_out(on, f.w, f.h, 3, true)
+        on = reach_out(by, f.w, f.h, 5, true)
+        for i in 0..all {
+            if on[i] == 0 { continue }
+            if o[i].to_u64() == k && by[i] == 1 { own[i] = 1 }
+            if o[i].to_u64() > k { below[i] = k.to_u8() }
+            if o[i].to_u64() < k && above[i] == NOTHING { above[i] = k.to_u8() }
+        }
+    }
+    for i in 0..all {
+        // What climbs to something stronger right beside it, not the middle of a thin stem.
+        let k = o[i].to_u64()
+        let climbs = k + 1 < v.len() && top[i].to_u64() * 2 >= v[k].to_u64() + v[k + 1].to_u64()
+        if own[i] == 0 && climbs && below[i] != NOTHING && above[i] != NOTHING {
+            o[i] = if f.v[i].to_u64() * 2 >= v[below[i].to_u64()].to_u64() + v[above[i].to_u64()].to_u64() { above[i] } else { below[i] }
+        }
+        o[i] = v[o[i].to_u64()]
+    }
+    o
+}
+/// The strengths of a square as outlines in greys, each a little under the stronger ones beside it. Counted from the corner of its picture.
+fn even_strengths(f: Field, s: Shot, b: [u64; 4], less: bool) -> Option<Evened> {
+    let .Some(q) = few_of(f, s) else { return .None }
+    let o = std.bytes.Bytes.new()
+    let lev = strengths_of(f, q.level)
+    let goes = drawn(lev, f.w, f.h, b)
+    for g in q.level {
+        let own: Vec<u8> = Vec.filled(f.w * f.h, 0)
+        for i in 0..own.len() { if lev[i] == g { own[i] = 1 } }
+        let near = reach_out(own, f.w, f.h, 2, true)
+        let z = Fieldmap { on: Vec.filled((f.w + 2) * (f.h + 2), 0), w: f.w, h: f.h, lev: lev.clone() }
+        for y in 0..f.h { for x in 0..f.w { if near[y * f.w + x] == 1 && lev[y * f.w + x] >= g && goes[y * f.w + x] == 1 { z.on[(y + 1) * (f.w + 2) + x + 1] = 1 } } }
+        let r = borders(z, f.v, s, Tinted {}, 0.5)
+        if r.ends.len() == 0 { continue }
+        put_n(mut o, (if less { 255 - g } else { g }).to_f64() / 255.0)
+        o.push_str("g\n")
+        put_lines(mut o, r)
+        o.push_str("f\n")
+    }
+    .Some(Evened { o: packed(std.bytes.Bytes.into_vec(move o)), only: q.only, more: q.more })
+}
+/// How far an outline may be off, in pixels.
+const EVEN_TOL: f32 = 0.42
+/// How much of a bend is no bend, in pixels: a straight line takes a third of what a curve does.
+const EVEN_LINE: f32 = 0.25
+fn put_at(mut o: std.bytes.Bytes, p: P) {
+    o.push_i64(std.f32.round(p.x * LINE_M).to_i64())
+    o.push_byte(' ')
+    o.push_i64(std.f32.round(p.y * LINE_M).to_i64())
+    o.push_byte(' ')
+}
+/// Rings as a page wants them, in as few words as will do.
+fn put_lines(mut o: std.bytes.Bytes, r: Rings) {
+    let from: u64 = 0
+    for end in r.ends {
+        let v: Vec<P> = []
+        for i in from..end {
+            if v.len() > 0 && i + 1 < end && r.p[i].dist(v[v.len() - 1]) < 0.45 { continue }
+            v.push(r.p[i])
+        }
+        v.push(r.p[from])
+        from = end
+        let q = fit_ring(v, EVEN_TOL)
+        let n = q.a.len()
+        if n < 2 { continue }
+        put_at(mut o, q.a[0].p)
+        o.push_str("m\n")
+        for k in 0..n {
+            let e = q.a[k]
+            let g = q.a[(k + 1) % n]
+            if seg_dist(e.o, e.p, g.p) * 0.75 < EVEN_LINE && seg_dist(g.i, e.p, g.p) * 0.75 < EVEN_LINE {
+                if k + 1 == n { break }
+                put_at(mut o, g.p)
+                o.push_str("l\n")
+            } else {
+                put_at(mut o, e.o)
+                put_at(mut o, g.i)
+                put_at(mut o, g.p)
+                o.push_str("c\n")
+            }
+        }
+        o.push_str("h\n")
+    }
+}
+/// The colours of a square, each reaching a little under those after it. The commonest lies under all of it, so nothing is ever open.
+fn even_colours(f: Field, s: Shot, b: [u64; 4]) -> Option<Evened> {
+    let .Some(q) = few_of(f, s) else { return .None }
+    let o = std.bytes.Bytes.new()
+    put_col(mut o, q.pal[0])
+    for v in [b[0], b[1], b[2] - b[0], b[3] - b[1]] { put_n(mut o, (v.to_f32() * LINE_M).to_f64()) }
+    o.push_str("re f\n")
+    // Past the square only where it is what is seen: under others it would shine through where both end in the middle of a pixel.
+    let goes = drawn(q.lab, f.w, f.h, b)
+    let on: Vec<u8> = Vec.filled((f.w + 2) * (f.h + 2), 0)
+    for y in 0..f.h { for x in 0..f.w {
+        let i = y * f.w + x
+        let inner = x >= b[0] && x < b[2] && y >= b[1] && y < b[3]
+        if inner || q.lab[i] == 0 && goes[i] == 1 { on[(y + 1) * (f.w + 2) + x + 1] = 1 }
+    } }
+    let whole = borders(Fieldmap { on: move on, w: f.w, h: f.h }, Vec.filled(f.w * f.h, 0), s, Tinted {}, 1.0)
+    if whole.ends.len() > 0 {
+        put_lines(mut o, whole)
+        o.push_str("f\n")
+    }
+    if q.pal.len() > 1 {
+        let t = Tinted { pal: q.pal, lab: q.lab }
+        for i in 0..goes.len() { if goes[i] == 0 { t.lab[i] = NOTHING } }
+        t.box = boxes_of(t.lab, f.w, f.h, t.pal.len())
+        for k in 1..t.pal.len() {
+            let .Some(z) = colour_field(t, f.w, f.h, k.to_u8(), 4.0, true) else { continue }
+            // Stronger paint reaches a hair over the weaker beside it, or that would show dark where this outline and the one of the strengths are not quite one.
+            z.lean = 0.35
+            let r = borders(z, f.wt, s, t, 1.5)
+            if r.ends.len() == 0 { continue }
+            put_col(mut o, t.pal[k])
+            put_lines(mut o, r)
+            o.push_str("f\n")
+        }
+    }
+    .Some(Evened { o: packed(std.bytes.Bytes.into_vec(move o)), only: q.only, more: q.more })
+}

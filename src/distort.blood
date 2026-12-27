@@ -1,0 +1,286 @@
+/// Distort: the four corners of a selection go wherever they are pulled, as in perspective. Lines stay lines with nodes, and they get wider
+/// where the picture comes closer. Everything is worked out from how it was when Distort began, so pulling back and forth wears nothing.
+namespace drawslop
+
+/// The corners now (from the top left, clockwise), the box they began as, what was in it, and the handle that is held: 0-3 a corner, 4-7 a side.
+pub struct Bend { on: bool = false, q: [P; 4] = [P {}, P {}, P {}, P {}], lo: P = P {}, hi: P = P {}, base: Vec<Shape> = [], ids: Vec<u64> = [], hold: u64 = 0, due: bool = false, was: [P; 4] = [P {}, P {}, P {}, P {}], from: P = P {} }
+/// A plane seen from an angle: x' = (a u + b v + c) / (g u + h v + 1), with u and v from 0 to 1 in the box.
+@derive(Copy)
+pub struct View { a: f32 = 1.0, b: f32 = 0.0, c: f32 = 0.0, d: f32 = 0.0, e: f32 = 1.0, f: f32 = 0.0, g: f32 = 0.0, h: f32 = 0.0, lo: P = P {}, sx: f32 = 1.0, sy: f32 = 1.0 }
+
+/// The view that takes a box to four corners; `.None` when they don't make a proper four-sided shape.
+pub fn view_to(lo: P, hi: P, q: [P; 4]) -> Option<View> {
+    let sign: f32 = 0.0
+    for k in 0..4u64 {
+        let u = q[(k + 1) % 4].sub(q[k])
+        let v = q[(k + 2) % 4].sub(q[(k + 1) % 4])
+        let c = u.cross(v)
+        if std.f32.abs(c) < 0.02 * u.len() * v.len() + 0.0001 || c * sign < 0.0 { return .None }
+        sign = c
+    }
+    let d1 = q[1].sub(q[2])
+    let d2 = q[3].sub(q[2])
+    let s = q[0].sub(q[1]).add(q[2]).sub(q[3])
+    let den = d1.cross(d2)
+    let g = s.cross(d2) / den
+    let h = d1.cross(s) / den
+    // As good as flat is flat: then everything maps without a trace.
+    if std.f32.abs(g) + std.f32.abs(h) < 0.00002 {
+        g = 0.0
+        h = 0.0
+    }
+    if 1.0 + g < 0.02 || 1.0 + h < 0.02 || 1.0 + g + h < 0.02 { return .None }
+    let x = q[1].sub(q[0]).add(q[1].mul(g))
+    let y = q[3].sub(q[0]).add(q[3].mul(h))
+    .Some(View { a: x.x, b: y.x, c: q[0].x, d: x.y, e: y.y, f: q[0].y, g: g, h: h, lo: lo, sx: 1.0 / fmax(hi.x - lo.x, 0.001), sy: 1.0 / fmax(hi.y - lo.y, 0.001) })
+}
+pub fn View.flat(w: View) -> bool { w.g == 0.0 && w.h == 0.0 }
+pub fn View.mat(w: View) -> Mat { Mat { a: w.a * w.sx, b: w.d * w.sx, c: w.b * w.sy, d: w.e * w.sy, e: w.c - w.a * w.sx * w.lo.x - w.b * w.sy * w.lo.y, f: w.f - w.d * w.sx * w.lo.x - w.e * w.sy * w.lo.y } }
+@inline priv fn View.deep(w: View, p: P) -> f32 { fmax(w.g * (p.x - w.lo.x) * w.sx + w.h * (p.y - w.lo.y) * w.sy + 1.0, 0.01) }
+pub fn View.apply(w: View, p: P) -> P {
+    let u = (p.x - w.lo.x) * w.sx
+    let v = (p.y - w.lo.y) * w.sy
+    let k = 1.0 / w.deep(p)
+    pt((w.a * u + w.b * v + w.c) * k, (w.d * u + w.e * v + w.f) * k)
+}
+/// Nine numbers that take a place seen in `o` to where this view shows it, the last one being 1: x' = (m0 x + m1 y + m2) / (m6 x + m7 y + 1).
+pub fn View.square(w: View, o: View) -> Option<[f32; 8]> {
+    let n = w.rows()
+    let q = o.rows()
+    // Back through o first.
+    let a = q[4] * q[8] - q[5] * q[7]
+    let b = q[5] * q[6] - q[3] * q[8]
+    let c = q[3] * q[7] - q[4] * q[6]
+    let det = q[0] * a + q[1] * b + q[2] * c
+    if std.f32.abs(det) < 1.0e-20 { return .None }
+    let r: [f32; 9] = [a / det, (q[2] * q[7] - q[1] * q[8]) / det, (q[1] * q[5] - q[2] * q[4]) / det, b / det, (q[0] * q[8] - q[2] * q[6]) / det, (q[2] * q[3] - q[0] * q[5]) / det, c / det, (q[1] * q[6] - q[0] * q[7]) / det, (q[0] * q[4] - q[1] * q[3]) / det]
+    let m: [f32; 9] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for i in 0..3u64 { for j in 0..3u64 { m[i * 3 + j] = n[i * 3] * r[j] + n[i * 3 + 1] * r[3 + j] + n[i * 3 + 2] * r[6 + j] } }
+    if std.f32.abs(m[8]) < 1.0e-6 { return .None }
+    let k = 1.0 / m[8]
+    .Some([m[0] * k, m[1] * k, m[2] * k, m[3] * k, m[4] * k, m[5] * k, m[6] * k, m[7] * k])
+}
+fn View.rows(w: View) -> [f32; 9] {
+    let x = 0.0 - w.lo.x * w.sx
+    let y = 0.0 - w.lo.y * w.sy
+    [w.a * w.sx, w.b * w.sy, w.c + w.a * x + w.b * y, w.d * w.sx, w.e * w.sy, w.f + w.d * x + w.e * y, w.g * w.sx, w.h * w.sy, 1.0 + w.g * x + w.h * y]
+}
+/// How the view turns a direction at a place.
+pub fn View.along(w: View, p: P, d: P) -> P {
+    let k = 1.0 / w.deep(p)
+    let o = w.apply(p)
+    let du = d.x * w.sx
+    let dv = d.y * w.sy
+    let z = w.g * du + w.h * dv
+    pt((w.a * du + w.b * dv - o.x * z) * k, (w.d * du + w.e * dv - o.y * z) * k)
+}
+/// How much larger things get at a place.
+pub fn View.size(w: View, p: P) -> f32 { std.f32.sqrt(std.f32.abs(w.along(p, pt(1.0, 0.0)).cross(w.along(p, pt(0.0, 1.0))))) }
+
+/// A path in the view, with extra nodes only where a curve or its width would otherwise be off. `base` is what the brush itself was scaled by.
+pub fn seen_path(old: Path, w: View, base: f32) -> Path {
+    let q = old.clone()
+    let gone = q.missing()
+    if q.whole.len() > 0 {
+        let_go(mut q)
+        let n = q.a.len()
+        q.whole[0].lead = gone.0 * w.size(q.a[0].p)
+        q.whole[0].rest = gone.1 * w.size(q.a[n - 1].p)
+    }
+    let hs: Vec<(P, P)> = []
+    let k: u64 = 0
+    let left: u64 = 200
+    while k < q.segs() {
+        let a = q.a[k]
+        let b = q.a[(k + 1) % q.a.len()]
+        let line = a.p.dist(a.o) < 0.0001 && b.p.dist(b.i) < 0.0001
+        let c: (P, P, f32) = (w.apply(a.p), w.apply(b.p), 0.0)
+        if !line {
+            let ps: Vec<P> = []
+            for i in 0..=16u64 { ps.push(w.apply(cubic(a.p, a.o, b.i, b.p, i.to_f32() / 16.0))) }
+            let u = w.along(a.p, slope(a.p, a.o, b.i, b.p, 0.002)).unit()
+            let v = w.along(b.p, slope(a.p, a.o, b.i, b.p, 0.998)).unit().mul(-1.0)
+            c = span_curve(ps, u, v, 10)
+        }
+        let mid = cubic(a.p, a.o, b.i, b.p, 0.5)
+        let wide = std.f32.abs(w.size(mid) / fmax((w.size(a.p) + w.size(b.p)) * 0.5, 0.0001) - 1.0) > 0.02
+        if (c.2 > 0.02 * fmax(w.size(mid), 0.2) || wide) && left > 0 && a.p.dist(b.p) + a.p.dist(a.o) > 0.05 {
+            left -= 1
+            q = with_node(q, k, 0.5)
+            continue
+        }
+        hs.push((c.0, c.1))
+        k += 1
+    }
+    let r = ruler(q)
+    let out = Path { closed: q.closed, whole: q.whole.clone() }
+    let n = q.a.len()
+    let m = q.segs()
+    for k in 0..n {
+        let e = q.a[k]
+        let p = w.apply(e.p)
+        out.a.push(Anchor { p: p, i: if k > 0 || q.closed { hs[(k + m - 1) % m].1 } else { p }, o: if k < m { hs[k].0 } else { p }, w: e.w * w.size(e.p) / base, ..e })
+    }
+    if q.marked() {
+        let z = ruler(out)
+        let at: Vec<f32> = []
+        for e in q.ws { at.push(e.at) }
+        if q.ws.len() > 0 { for i in 0..=16u64 { if !(q.closed && i == 16) { at.push(i.to_f32() / 16.0) } } }
+        at.sort_by { x, y => if x < y { Ordering.Less } else { if x > y { Ordering.Greater } else { Ordering.Equal } } }
+        let last: f32 = -1.0
+        for u in at {
+            if u - last < 0.00001 { continue }
+            last = u
+            let f = r.find(u)
+            let a = q.a[f.0]
+            let b = q.a[(f.0 + 1) % n]
+            out.ws.push(Wp { at: z.at(f.0, f.1), w: width_in(q.ws, q.closed, u) * w.size(cubic(a.p, a.o, b.i, b.p, f.1)) / base })
+        }
+        for e in q.fs {
+            let f = r.find(e.at)
+            out.fs.push(Fp { at: z.at(f.0, f.1), ..e })
+        }
+    }
+    out
+}
+pub fn seen_shape(s: Shape, w: View) -> Shape {
+    let c = s.clone()
+    if w.flat() {
+        let m = w.mat()
+        c.map(m)
+        c.brush.size = c.brush.size * std.f32.sqrt(std.f32.abs(m.a * m.d - m.b * m.c))
+        return c
+    }
+    let all: Vec<P> = []
+    for q in s.paths { for e in q.a { all.push(e.p) } }
+    if !s.tex.is_empty() || s.burn.len() > 0 {
+        // A texture stays flat: it goes with three of its corners.
+        c.t0 = w.apply(s.t0)
+        c.t1 = w.apply(s.t1)
+        c.t2 = w.apply(s.t2)
+    }
+    if all.len() > 0 {
+        let bb = bounds([move all])
+        let k = w.size(bb.0.mix(bb.1, 0.5))
+        // Dabs may not follow the width of the nodes; points of its own always count.
+        for j in 0..c.paths.len() {
+            if c.stroke && c.brush.mode == MODE_DAB && c.paths[j].ws.len() == 0 && c.paths[j].segs() > 0 { c.paths[j].ws = width_points(c.paths[j], s.brush) }
+            // Tapers get their places too, or they would be as long at the far end as at the near one.
+            if c.stroke && !c.paths[j].closed && s.brush.taper_in + s.brush.taper_out > 0.0 && c.paths[j].segs() > 0 { c.paths[j] = tapers_in(c.paths[j], s.brush) }
+            c.paths[j] = seen_path(c.paths[j], w, k)
+        }
+        c.brush.size = s.brush.size * k
+        if c.stroke {
+            c.brush.taper_in = 0.0
+            c.brush.taper_out = 0.0
+        }
+        c.grow = s.grow * k
+    }
+    for r in mut c.area { for p in mut r { p = w.apply(p) } }
+    for r in mut c.own { for p in mut r { p = w.apply(p) } }
+    if c.grad.kind > 0 {
+        c.grad.a = w.apply(c.grad.a)
+        c.grad.b = w.apply(c.grad.b)
+        c.grad.c = w.apply(c.grad.c)
+    }
+    c
+}
+
+// ---- In the app
+/// Is Distort on for this selection? Begins anew when the selection became another one.
+pub fn App.bending(mut a: App) -> bool {
+    if !a.bend.on { return false }
+    if a.sel.len() == 0 || a.tool != .Select {
+        a.bend = Bend {}
+        return false
+    }
+    if !same_ids(a.sel, a.bend.ids) {
+        let b = a.sel_box()
+        let v: Vec<Shape> = []
+        for i in a.sel { v.push(a.pool[i].sh.clone()) }
+        a.bend = Bend { on: true, q: [b.0, pt(b.1.x, b.0.y), b.1, pt(b.0.x, b.1.y)], lo: b.0, hi: b.1, base: move v, ids: a.sel.clone() }
+    }
+    true
+}
+/// Takes hold of a corner or a side near `p`.
+pub fn App.grab_bend(mut a: App, p: P, r: f32) -> bool {
+    if !a.bending() { return false }
+    let best = r
+    let found = false
+    for k in 0..8u64 {
+        let h = if k < 4 { a.bend.q[k] } else { a.bend.q[k - 4].mix(a.bend.q[(k - 3) % 4], 0.5) }
+        if h.dist(p) < best {
+            best = h.dist(p)
+            a.bend.hold = k
+            found = true
+        }
+    }
+    a.bend.was = a.bend.q
+    a.bend.from = p
+    found
+}
+pub fn App.drag_bend(mut a: App, p: P) needs { Host, std.tasks.Tasks } {
+    let d = p.sub(a.bend.from)
+    let q = a.bend.was
+    let k = a.bend.hold
+    if k < 4 { q[k] = q[k].add(d) } else {
+        let i = k - 4
+        let j = (k - 3) % 4
+        if a.shift || a.circle {
+            // Only along the side: a plain skew.
+            let u = q[j].sub(q[i]).unit()
+            d = u.mul(d.dot(u))
+        }
+        q[i] = q[i].add(d)
+        q[j] = q[j].add(d)
+    }
+    let .Some(w) = view_to(a.bend.lo, a.bend.hi, q) else { return }
+    // Its picture goes along; the lines are worked out where the hand lets go.
+    if !a.moved || a.bend.due { if view_to(a.bend.lo, a.bend.hi, a.bend.was) is .Some(o) { if a.hand_bent(o, w) {
+        a.bend.q = q
+        a.bend.due = true
+        a.moved = true
+        return
+    } } }
+    a.bend_all(q, w)
+}
+/// Works out everything as the corners are now, and is one step to undo.
+fn App.bend_all(mut a: App, q: [P; 4], w: View) needs { Host, std.tasks.Tasks } {
+    if !a.moved || a.bend.due {
+        a.edit_sel_soon()
+        a.moved = true
+        a.bend.ids = a.sel.clone()
+    }
+    a.bend.due = false
+    a.bend.q = q
+    for j in 0..a.sel.len() { a.pool[a.sel[j]].sh = seen_shape(a.bend.base[j], w) }
+    a.refresh_sel()
+}
+/// The hand let go of a corner.
+pub fn App.drop_bend(mut a: App) needs { Host, std.tasks.Tasks } {
+    if !a.bend.due { return }
+    let still = same_ids(a.sel, a.bend.ids) && a.bend.base.len() == a.sel.len()
+    let q = a.bend.q
+    if still { if view_to(a.bend.lo, a.bend.hi, q) is .Some(w) {
+        let seen = a.hand.state == 6
+        if seen { a.hand.state = 3 }
+        a.bend_all(q, w)
+        if seen { a.hand_unbent() }
+    } }
+    a.bend.due = false
+}
+/// The frame with its eight handles.
+pub fn App.bend_overlay(mut a: App, c: Col) {
+    let m = a.view()
+    let d = a.dpi
+    let q = a.bend.q
+    for k in 0..4u64 { a.line(m.apply(q[k]), m.apply(q[(k + 1) % 4]), 1.4 * d, c) }
+    for k in 0..4u64 {
+        let p = m.apply(q[k])
+        a.dot(p, 8.0 * d, c)
+        a.dot(p, 6.0 * d, rgb(0xffffff))
+        let s = m.apply(q[k].mix(q[(k + 1) % 4], 0.5))
+        a.box(s.x - 5.5 * d, s.y - 5.5 * d, 11.0 * d, 11.0 * d, 2.0 * d, c)
+        a.box(s.x - 4.0 * d, s.y - 4.0 * d, 8.0 * d, 8.0 * d, 1.5 * d, rgb(0xffffff))
+    }
+}

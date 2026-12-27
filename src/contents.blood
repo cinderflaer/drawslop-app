@@ -1,0 +1,767 @@
+/// Layers that open, in the layer panel itself. In a layer lie its groups, and loose strokes in bundles: those one after another with the same brush and
+/// colour are one row. The rows are worked out again only when something in an open layer changed, and only those in view are drawn.
+namespace drawslop
+
+/// One row: kind 0 a layer, 1 a group, 2 a bundle, 3 a single shape. It stands for the items `from` up to `to` of its layer, back to front.
+/// g: its group, or the one it is in, plus one. A hidden group stands for its gap.
+@derive(Copy)
+pub struct Line { kind: u64 = 0, l: u64 = 0, g: u64 = 0, from: u64 = 0, to: u64 = 0, deep: f32 = 0.0, y: f32 = 0.0, name: u64 = 0 }
+/// The picture of a group: what it shows, and its number with the host.
+@derive(Copy)
+struct Small { id: u64 = 0, sig: u64 = 0, used: u64 = 0, w: f32 = 1.0, h: f32 = 1.0, ok: bool = false }
+/// Where a dragged row would land: just over or under a shape of a layer, in a group or not.
+@derive(Copy)
+struct Drop { on: bool = false, l: u64 = 0, by: Option<u64> = .None, over: bool = false, into: u64 = 0, y: f32 = 0.0, x: f32 = 0.0, tall: f32 = 0.0 }
+
+pub struct Book {
+    // What is open: layers by their picture number, groups by theirs, bundles by one of their shapes; `peek` is the bundle that was opened by a tap in the drawing
+    layers: Vec<u64> = [], groups: Vec<u64> = [], runs: Vec<u64> = [], peek: Option<u64> = .None
+    rows: Vec<Line> = [], tall: f32 = 0.0, sig: u64 = 0, turn: u64 = 1, scale: f32 = 0.0
+    // Selected shapes, one flag each, and for which selection that is; own: it was made in the panel
+    lit: Vec<bool> = [], sel: u64 = 0, own: bool = false, find: bool = false
+    // Names of brushes by what the brush is made of
+    known: BrushNames = BrushNames {}, known_for: u64 = 0, tags: Map<u64, u64> = Map.new(), words: Vec<str> = []
+    pics: Vec<Small> = [], dirty: bool = false, asked: Vec<u64> = [], asked_at: u64 = 0
+    // The row that is dragged: what it stands for, whether it is a group, and where it would go
+    grab: Vec<u64> = [], group: u64 = 0, title: str = "", moving: bool = false, at: f32 = 0.0, drop: Drop = Drop {}
+    // The list on the screen, and a second finger on it
+    z: Zone = Zone {}, more: Option<P> = .None, adding: bool = false
+}
+pub const ROW_ID: u64 = 40000
+/// Pictures of groups come after those of the home screen.
+const PIC_FROM: u64 = 192
+const PIC_MOST: u64 = 60
+const TALL_LAYER: f32 = 62.0
+const TALL_ROW: f32 = 44.0
+
+@overflow(wrap) fn mixed(h: u64, v: u64) -> u64 { (h ^ v) * 1099511628211 }
+pub fn App.is_open(a: App, l: u64) -> bool { a.book.layers.contains(a.doc.layers[l].tex) }
+/// Another drawing: nothing of the last one is open.
+pub fn Book.shut(mut b: Book) {
+    b.layers.clear()
+    b.groups.clear()
+    b.runs.clear()
+    b.peek = .None
+    b.rows.clear()
+    b.sig = 0
+    b.sel = 0
+    b.grab.clear()
+    b.moving = false
+    b.pics.clear()
+}
+/// A shape in an open bundle got another number.
+pub fn Book.follow(mut b: Book, id: u64, by: Vec<u64>) {
+    if by.len() == 0 { return }
+    if b.runs.contains(id) { b.runs.push(by[0]) }
+    if b.runs.len() > 600 { let _ = b.runs.remove(0) ?? 0 }
+    if b.peek == .Some(id) { b.peek = .Some(by[0]) }
+}
+/// All that the rows depend on, as one number.
+fn App.book_sig(a: App) -> u64 {
+    let h: u64 = 1469598103934665603
+    h = mixed(h, a.book.turn)
+    for k in 0..a.doc.layers.len() {
+        let l: view Layer = a.doc.layers[k]
+        h = mixed(h, l.tex + 7)
+        h = mixed(h, l.items.len())
+        if !a.is_open(k) { continue }
+        for i in l.items {
+            let e: view Ent = a.pool[i]
+            h = mixed(h, i * 4294967296 + e.ver.to_u64())
+            h = mixed(h, if e.sh.stroke { e.sh.sc.pack().to_u64() } else { e.sh.fc.pack().to_u64() + 1 })
+        }
+        for g in l.groups {
+            h = mixed(h, g.id * 4 + (if g.hide { 1 } else { 0 }) + (if g.lock { 2 } else { 0 }))
+            h = mixed(h, g.items.len())
+        }
+    }
+    h
+}
+/// The number of what a shape is called: its brush, or Fill, Texture and so on.
+fn App.word_of(mut a: App, id: u64) -> u64 {
+    let s: view Shape = a.pool[id].sh
+    let own = ""
+    if s.burn.len() > 0 { own = "Grain" } else { if !s.tex.is_empty() { own = "Texture" } else { if !s.stroke { own = if s.fill { "Fill" } else { "Shape" } } } }
+    let b = s.brush
+    let k: u64 = 1469598103934665603
+    if own.is_empty() {
+        for v in [b.mode, b.tip, b.look.mat, b.look.kind, b.dab.tool, b.dab.main.tip, b.dab.main.grain, b.dab.second.tip, b.dab.dual, if b.dab.ps is .Some(_) { 1 } else { 0 }, if s.wipe { 1 } else { 0 }] { k = mixed(k, v + 3) }
+        for v in [b.min_size, b.round, b.spacing, b.scatter, b.press_op, b.taper_in, b.look.amount, b.look.scale, b.look.rough, b.dab.main.spacing, b.dab.main.flow, b.dab.main.round, b.dab.main.contrast] { k = mixed(k, clampf(v * 4096.0 + 1000000.0, 0.0, 9000000.0).to_u64()) }
+        if a.book.tags.lookup(k) is .Some(n) { return n }
+        own = if s.wipe || erases(s) { "Rubbed out" } else { a.book.known.of(s) }
+    }
+    let at = a.book.words.len()
+    for i in 0..a.book.words.len() { if a.book.words[i] == own { at = i } }
+    if at == a.book.words.len() { a.book.words.push(own.clone()) }
+    if s.stroke && s.tex.is_empty() && s.burn.len() == 0 { a.book.tags.insert(k, at) }
+    at
+}
+/// Whether two shapes go in one bundle: the same name and the same colour.
+fn App.alike(mut a: App, i: u64, j: u64) -> bool {
+    if a.word_of(i) != a.word_of(j) { return false }
+    let p = a.pool[i].sh.stroke
+    if p != a.pool[j].sh.stroke { return false }
+    if p { a.pool[i].sh.sc.pack() == a.pool[j].sh.sc.pack() && a.pool[i].sh.fill == a.pool[j].sh.fill } else { a.pool[i].sh.fc.pack() == a.pool[j].sh.fc.pack() }
+}
+/// Works out the rows again when something changed.
+pub fn App.book_rows(mut a: App) {
+    let new = a.shelf_rev * 65536 + a.presets.len() + 1
+    if a.book.known_for != new && a.book.layers.len() > 0 {
+        a.book.known_for = new
+        a.book.known = a.brush_names()
+        for i in 0..a.presets.len() { a.book.known.names[i] = shown_name(a.presets[i]) }
+        a.book.tags = Map.new()
+        a.book.turn += 1
+    }
+    let s = a.book_sig()
+    if s == a.book.sig && a.book.scale == a.dpi { return }
+    a.book.sig = s
+    a.book.scale = a.dpi
+    a.book.rows.clear()
+    a.book.tall = 0.0
+    let n = a.doc.layers.len()
+    for k in 0..n {
+        let l = n - 1 - k
+        a.put_line(Line { kind: 0, l: l })
+        if !a.is_open(l) { continue }
+        let items = a.doc.layers[l].items.clone()
+        let to = items.len()
+        while to > 0 {
+            let at: u64 = 0
+            for g in 0..a.doc.layers[l].groups.len() {
+                let q: view Group = a.doc.layers[l].groups[g]
+                if (q.hide && q.gap == items[to - 1]) || (!q.hide && q.items[q.items.len() - 1] == items[to - 1]) { at = g + 1 }
+            }
+            if at > 0 {
+                let q: view Group = a.doc.layers[l].groups[at - 1]
+                let size = if q.hide { 1 } else { q.items.len() }
+                let hide = q.hide
+                let id = q.id
+                a.put_line(Line { kind: 1, l: l, g: at, from: to - size, to: to, deep: 1.0 })
+                if !hide && a.book.groups.contains(id) { a.put_runs(items, l, at, to - size, to, 2.0) }
+                to -= size
+                continue
+            }
+            // Loose shapes up to the next group.
+            let from = to
+            while from > 0 && a.doc.layers[l].group_with(items[from - 1]).is_none() && !is_gap(a.pool[items[from - 1]].sh) { from -= 1 }
+            if from == to { from -= 1 }
+            a.put_runs(items, l, 0, from, to, 1.0)
+            to = from
+        }
+    }
+}
+fn App.put_line(mut a: App, r: Line) {
+    a.book.rows.push(Line { y: a.book.tall, ..r })
+    a.book.tall += (if r.kind == 0 { TALL_LAYER } else { TALL_ROW }) * a.dpi
+}
+fn App.put_runs(mut a: App, items: Vec<u64>, l: u64, g: u64, from: u64, to: u64, deep: f32) {
+    let hi = to
+    while hi > from {
+        let lo = hi - 1
+        while lo > from && a.alike(items[lo - 1], items[hi - 1]) { lo -= 1 }
+        let name = a.word_of(items[hi - 1])
+        let open = false
+        if hi - lo > 1 {
+            for i in lo..hi { if a.book.runs.contains(items[i]) || a.book.peek == .Some(items[i]) { open = true } }
+            // A group of one kind of line opens to its lines at once.
+            let only = g > 0 && lo == from && hi == to
+            if !only { a.put_line(Line { kind: 2, l: l, g: g, from: lo, to: hi, deep: deep, name: name }) }
+            if only || open { for i in 0..hi - lo { a.put_line(Line { kind: 3, l: l, g: g, from: hi - 1 - i, to: hi - i, deep: if only { deep } else { deep + 1.0 }, name: name }) } }
+        } else { a.put_line(Line { kind: 3, l: l, g: g, from: lo, to: hi, deep: deep, name: name }) }
+        hi = lo
+    }
+}
+/// What a row stands for.
+fn App.line_ids(a: App, r: Line) -> Vec<u64> {
+    let v: Vec<u64> = []
+    let l: view Layer = a.doc.layers[r.l]
+    if r.kind == 1 && l.groups[r.g - 1].hide { return v }
+    for i in r.from..r.to { if i < l.items.len() { v.push(l.items[i]) } }
+    v
+}
+/// Notes what is selected. When that was done in the drawing, what it is in opens, and the list goes there.
+fn App.book_sel(mut a: App) {
+    let h: u64 = 1469598103934665603
+    for i in a.sel { h = mixed(h, i + 1) }
+    h = mixed(h, a.sel.len())
+    if h == a.book.sel && a.book.lit.len() == a.pool.len() { return }
+    let new = h != a.book.sel
+    a.book.sel = h
+    a.book.lit = Vec.filled(a.pool.len(), false)
+    for i in a.sel { a.book.lit[i] = true }
+    let own = a.book.own
+    a.book.own = false
+    if !new || a.sel.len() == 0 || a.drag != .None && a.drag != .Ui && a.drag != .Move { return }
+    if own { return }
+    a.book.find = true
+    let top = a.sel[a.sel.len() - 1]
+    let l = a.layer_of(top) ?? return
+    if !a.is_open(l) {
+        // A whole layer taken at once needs no list.
+        if a.sel.len() == a.doc.layers[l].items.len() && a.sel.len() > 1 { return }
+        a.book.layers.push(a.doc.layers[l].tex)
+        a.book.turn += 1
+    }
+    let g = a.doc.layers[l].group_with(top)
+    if g is .Some(k) {
+        let id = a.doc.layers[l].groups[k].id
+        if a.within == .Some(id) && !a.book.groups.contains(id) {
+            a.book.groups.push(id)
+            a.book.turn += 1
+        }
+    }
+    // One line out of a bundle shows itself; the next one closes it again.
+    let one: Option<u64> = if a.sel.len() == 1 { .Some(top) } else { .None }
+    if a.book.peek != one {
+        a.book.peek = one
+        a.book.turn += 1
+    }
+}
+/// How many of the shapes of a row are selected.
+fn App.line_lit(a: App, r: Line) -> u64 {
+    let n: u64 = 0
+    let l: view Layer = a.doc.layers[r.l]
+    for i in r.from..r.to { if i < l.items.len() && l.items[i] < a.book.lit.len() && a.book.lit[l.items[i]] { n += 1 } }
+    n
+}
+/// Everything the list needs before it is drawn. `h` is how tall its window is.
+pub fn App.book_begin(mut a: App, h: f32) {
+    // A tap on the eye of a layer, an undo: what was open may be gone.
+    a.book_sel()
+    a.book_rows()
+    if !a.book.find { return }
+    a.book.find = false
+    for r in a.book.rows {
+        if r.kind == 0 || a.line_lit(r) == 0 { continue }
+        // The innermost row, not the bundle around it.
+        if r.kind == 2 && a.sel.len() == 1 { if a.book.peek == .Some(a.sel[0]) { continue } }
+        if r.kind == 1 && a.within.is_some() { continue }
+        if r.y < a.scroll[1] || r.y + TALL_ROW * a.dpi > a.scroll[1] + h { a.scroll[1] = fmax(r.y - (h - TALL_ROW * a.dpi) * 0.5, 0.0) }
+        break
+    }
+}
+/// Opens or closes a layer.
+fn App.book_open(mut a: App, l: u64) {
+    let t = a.doc.layers[l].tex
+    if a.book.layers.contains(t) { a.book.layers.retain { q => q != t } } else { a.book.layers.push(t) }
+    a.book.turn += 1
+}
+/// The little arrow in front of a row; true when it is tapped.
+fn App.fold(mut a: App, id: u64, x: f32, y: f32, w: f32, h: f32, open: bool, c: Col) -> bool {
+    let d = a.dpi
+    let m = pt(x + w * 0.5, y + h * 0.5)
+    let s = 4.0 * d
+    if open {
+        a.line(pt(m.x - s, m.y - s * 0.5), pt(m.x, m.y + s * 0.5), 1.7 * d, c)
+        a.line(pt(m.x, m.y + s * 0.5), pt(m.x + s, m.y - s * 0.5), 1.7 * d, c)
+    } else {
+        a.line(pt(m.x - s * 0.5, m.y - s), pt(m.x + s * 0.5, m.y), 1.7 * d, c)
+        a.line(pt(m.x + s * 0.5, m.y), pt(m.x - s * 0.5, m.y + s), 1.7 * d, c)
+    }
+    let hit = a.tap(id, x, y, w, h)
+    a.bare(id)
+    hit
+}
+/// The arrow of a layer.
+pub fn App.layer_fold(mut a: App, i: u64, l: u64, x: f32, y: f32, w: f32, h: f32, c: Col) {
+    if a.doc.layers[l].items.len() == 0 { return }
+    if a.fold(ROW_ID + i * 8 + 1, x, y, w, h, a.is_open(l), c) { a.book_open(l) }
+}
+fn how_many(n: u64, what: str) -> str {
+    let one = what == "Fill" || what == "Texture" || what == "Shape"
+    "$n ${if one { "shape" } else { "line" }}${if n == 1 { "" } else { "s" }}"
+}
+/// A row inside a layer.
+pub fn App.book_row(mut a: App, i: u64, x: f32, y: f32, w: f32) needs { Host, std.sys.Fs } {
+    let r = a.book.rows[i]
+    let d = a.dpi
+    let t = a.theme()
+    let h = TALL_ROW * d
+    let id = ROW_ID + i * 8
+    let n = a.line_lit(r)
+    let all = n > 0 && n == r.to - r.from
+    let lx = x + 10.0 * d + r.deep * 14.0 * d
+    let rx = x + w - 10.0 * d
+    let lifted = a.book.moving && a.book.grab.len() > 0 && r.from < a.doc.layers[r.l].items.len() && a.book.grab.contains(a.doc.layers[r.l].items[r.from])
+    a.box(lx, y + 1.5 * d, rx - lx, h - 3.0 * d, 8.0 * d, if all { t.on.fade(if lifted { 0.4 } else { 0.9 }) } else { if a.over(x, y, w, h) && !a.scrolling && !a.book.moving { t.field } else { t.panel.mix(t.ink, if r.deep > 1.5 { 0.06 } else { 0.03 }) } })
+    if n > 0 && !all { a.ring(lx, y + 1.5 * d, rx - lx, h - 3.0 * d, 8.0 * d, t.on) }
+    let ink = if all { rgb(0xffffff) } else { t.ink }
+    let gone = r.kind == 1 && a.doc.layers[r.l].groups[r.g - 1].hide
+    let shut = r.kind == 1 && a.doc.layers[r.l].groups[r.g - 1].lock
+    if gone || lifted { ink = ink.fade(0.5) }
+    let mid = y + h * 0.5
+    // The handle, the lock and the eye, from the right.
+    let ex = rx - 34.0 * d
+    for k in 0..3u64 { a.box(ex + 10.0 * d, mid + (k.to_f32() - 1.0) * 5.0 * d - 0.8 * d, 14.0 * d, 1.6 * d, 0.8 * d, ink.fade(0.55)) }
+    if a.grabs(id + 4, ex, y, 34.0 * d, h, "") { a.lift_row(r) }
+    a.bare(id + 4)
+    let end = ex
+    if r.kind == 1 {
+        let g = a.doc.layers[r.l].groups[r.g - 1].id
+        end -= 72.0 * d
+        a.icon(if shut { I_LOCK } else { I_OPEN }, ex - 18.0 * d, mid, 16.0 * d, ink.fade(if shut { 1.0 } else { 0.45 }))
+        a.icon(if gone { I_EYE_OFF } else { I_EYE }, ex - 54.0 * d, mid, 17.0 * d, ink.fade(0.9))
+        let lock = a.tap(id + 3, ex - 36.0 * d, y, 36.0 * d, h)
+        a.bare(id + 3)
+        let eye = a.tap(id + 2, ex - 72.0 * d, y, 36.0 * d, h)
+        a.bare(id + 2)
+        if lock { a.lock_group(g, !shut) }
+        if eye { a.hide_group(g, !gone) }
+        if lock || eye { return }
+    }
+    let ax = lx + 2.0 * d
+    let can = r.kind == 1 && !gone || r.kind == 2
+    let items = a.doc.layers[r.l].items.clone()
+    if can {
+        let open = false
+        if r.kind == 1 { open = a.book.groups.contains(a.doc.layers[r.l].groups[r.g - 1].id) } else { for k in r.from..r.to { if a.book.runs.contains(items[k]) || a.book.peek == .Some(items[k]) { open = true } } }
+        if a.fold(id + 1, ax - 2.0 * d, y, 30.0 * d, h, open, ink) {
+            a.book.turn += 1
+            if r.kind == 1 {
+                let g = a.doc.layers[r.l].groups[r.g - 1].id
+                if open { a.book.groups.retain { q => q != g } } else { a.book.groups.push(g) }
+            } else { if open {
+                let mine: Vec<u64> = []
+                for k in r.from..r.to { mine.push(items[k]) }
+                a.book.runs.retain { q => !mine.contains(q) }
+                a.book.peek = .None
+            } else { a.book.runs.push(items[r.from]) } }
+            return
+        }
+    }
+    let px = ax + 26.0 * d
+    let tx = px + 24.0 * d
+    let name = ""
+    if r.kind == 1 {
+        let q = a.doc.layers[r.l].groups[r.g - 1].clone()
+        name = q.name.clone()
+        tx = px + 46.0 * d
+        a.group_pic(q, px, y + 6.0 * d, 40.0 * d, h - 12.0 * d)
+        let room = end - tx - 4.0 * d
+        a.text(1, tx, mid - 8.0 * d, a.fitted(1, plain(name), room), ink)
+        a.text(3, tx, mid + 9.0 * d, if n > 0 && !all { "$n of ${q.items.len()}" } else { how_many(q.items.len(), "") }, ink.fade(0.7))
+    } else {
+        let e: view Shape = a.pool[items[r.from]].sh
+        let c = Col { a: 1.0, ..(if e.stroke { e.sc } else { e.fc }) }
+        let rub = e.wipe || e.stroke && erases(e)
+        let square = !e.stroke
+        let o = pt(px + 9.0 * d, mid)
+        if rub { a.ring(o.x - 7.0 * d, o.y - 7.0 * d, 14.0 * d, 14.0 * d, 7.0 * d, ink.fade(0.7)) } else {
+            // A light rim, or black is lost on a dark panel.
+            a.box(o.x - 8.0 * d, o.y - 8.0 * d, 16.0 * d, 16.0 * d, if square { 4.0 * d } else { 8.0 * d }, ink.fade(0.35))
+            a.box(o.x - 7.0 * d, o.y - 7.0 * d, 14.0 * d, 14.0 * d, if square { 3.0 * d } else { 7.0 * d }, c)
+        }
+        if r.kind == 3 {
+            // Lines with the same name are told apart by their form.
+            end -= 44.0 * d
+            a.tiny(items[r.from], end + 4.0 * d, y + 8.0 * d, 36.0 * d, h - 16.0 * d, ink.fade(0.8))
+        }
+        name = a.book.words[r.name].clone()
+        let say = if r.kind == 3 { "" } else { ", ${how_many(r.to - r.from, name)}" }
+        let some = if n > 0 && !all { "$n of " } else { "" }
+        if !some.is_empty() { say = ", $some${how_many(r.to - r.from, name)}" }
+        let room = end - tx - 4.0 * d - a.text_w(3, say)
+        let s = a.fitted(1, plain(name), room)
+        a.text(1, tx, mid, s, ink)
+        a.text(3, tx + a.text_w(1, s), mid, say, ink.fade(0.75))
+        name = "$name$say"
+    }
+    let bx = if can { lx + 30.0 * d } else { lx }
+    let hit = a.tap(id, bx, y, end - bx, h)
+    a.reads(id, name)
+    // A second finger adds, while the first one stays down.
+    if a.book.more is .Some(p) { if p.x >= bx && p.x < end && p.y >= y && p.y < y + h {
+        a.book.more = .None
+        a.take_row(r, true)
+        return
+    } }
+    if hit {
+        let g = if r.kind == 1 { a.doc.layers[r.l].groups[r.g - 1].id } else { 0 }
+        if r.kind == 1 && a.twice(id) { return a.name_it(4, g) }
+        a.take_row(r, a.book.adding || a.shift || a.circle)
+    }
+}
+/// The run of a line, small.
+fn App.tiny(mut a: App, id: u64, x: f32, y: f32, w: f32, h: f32, c: Col) {
+    let lo = pt(1.0e9, 1.0e9)
+    let hi = pt(-1.0e9, -1.0e9)
+    let n: u64 = 0
+    for q in a.pool[id].sh.paths { for e in q.a {
+        lo = pt(fmin(lo.x, e.p.x), fmin(lo.y, e.p.y))
+        hi = pt(fmax(hi.x, e.p.x), fmax(hi.y, e.p.y))
+        n += 1
+    } }
+    if n < 2 { return }
+    let k = fmin(w / fmax(hi.x - lo.x, 0.01), h / fmax(hi.y - lo.y, 0.01))
+    let o = pt(x + (w - (hi.x - lo.x) * k) * 0.5 - lo.x * k, y + (h - (hi.y - lo.y) * k) * 0.5 - lo.y * k)
+    // No more than some thirty pieces, however long it is.
+    let skip = n / 32 + 1
+    let v: Vec<(P, P)> = []
+    for q in a.pool[id].sh.paths {
+        let m = q.a.len()
+        let was = P {}
+        let i: u64 = 0
+        while i < m {
+            let e = q.a[i]
+            let p = o.add(e.p.mul(k))
+            if i > 0 {
+                // One step in between where the line has few nodes and bends.
+                if skip == 1 {
+                    let b = q.a[i - 1]
+                    for z in 1..4u64 {
+                        let mid = o.add(cubic(b.p, b.o, e.i, e.p, z.to_f32() * 0.25).mul(k))
+                        v.push((was, mid))
+                        was = mid
+                    }
+                }
+                v.push((was, p))
+            }
+            was = p
+            i = if i + skip < m { i + skip } else { if i + 1 < m { m - 1 } else { m } }
+        }
+        if q.closed && m > 1 { v.push((was, o.add(q.a[0].p.mul(k)))) }
+    }
+    for e in v { a.line(e.0, e.1, 1.3 * a.dpi, c) }
+}
+/// Selects what a row stands for.
+fn App.take_row(mut a: App, r: Line, add: bool) {
+    let l: view Layer = a.doc.layers[r.l]
+    if l.locked { return a.say("This layer is locked") }
+    if !l.visible || l.ghost { return a.say("This layer is hidden") }
+    if r.g > 0 {
+        if l.groups[r.g - 1].hide { return a.say("Hidden. Tap its eye to show it") }
+        if l.groups[r.g - 1].lock { return a.say("Locked. Tap its lock first") }
+    }
+    let ids = a.line_ids(r)
+    if a.tying && a.sel.len() > 0 {
+        a.tie_for = ids.clone()
+        return
+    }
+    let within: Option<u64> = if r.kind != 1 && r.g > 0 { .Some(l.groups[r.g - 1].id) } else { .None }
+    a.cur = r.l
+    a.nodes.clear()
+    a.bend = Bend {}
+    a.only.clear()
+    if a.tool == .Eraser {
+        // The eraser stays in the hand, and is about this from now on.
+        if !a.picky() { a.say("The eraser takes away only this now") }
+    } else { if a.tool != .Select {
+        if a.tool == .Brush { a.circ_trim = false }
+        a.tool = .Select
+        a.sel.clear()
+    } }
+    a.book.own = true
+    a.within = if add && a.within != within { .None } else { within }
+    if !add {
+        a.sel = ids.clone()
+        return
+    }
+    let had = true
+    for i in ids { if !a.sel.contains(i) { had = false } }
+    if had { a.sel.retain { i => !ids.contains(i) } } else { for i in ids { if !a.sel.contains(i) { a.sel.push(i) } } }
+}
+/// Whether something is picked inside the open layer in hand: the copy and bin buttons are about that then, not about the layer.
+pub fn App.picked_inside(a: App) -> bool {
+    if a.sel.len() == 0 || a.cur >= a.doc.layers.len() || !a.is_open(a.cur) { return false }
+    let l: view Layer = a.doc.layers[a.cur]
+    for i in a.sel { if l.items.contains(i) { return true } }
+    false
+}
+/// A second finger came down on the list while the first one is there.
+pub fn App.book_finger(mut a: App, p: P) -> bool {
+    let z = a.book.z
+    if a.drag != .Ui || a.pop != .Layers || a.help || p.x < z.x || p.y < z.y || p.x >= z.x + z.w || p.y >= z.y + z.h { return false }
+    a.book.more = .Some(p)
+    a.book.adding = true
+    a.mouse = a.touches[0].at
+    true
+}
+
+// ---- Another order
+fn App.lift_row(mut a: App, r: Line) {
+    let l: view Layer = a.doc.layers[r.l]
+    if l.locked { return a.say("This layer is locked") }
+    if r.g > 0 && l.groups[r.g - 1].lock { return a.say("Locked. Tap its lock first") }
+    let ids = a.line_ids(r)
+    let g: u64 = 0
+    let title = ""
+    if r.kind == 1 {
+        g = l.groups[r.g - 1].id
+        title = l.groups[r.g - 1].name.clone()
+        if l.groups[r.g - 1].hide { ids = [l.groups[r.g - 1].gap] }
+    } else { title = a.book.words[r.name].clone() }
+    // A selected row takes everything along that is selected.
+    let some = ids.len() > 0
+    for i in ids { if !a.sel.contains(i) { some = false } }
+    if some && a.sel.len() > ids.len() {
+        ids = a.sel_in_order()
+        if a.sel_groups().len() > 0 { if g == 0 { g = 1000000000 } } else { g = 0 }
+        title = "${ids.len()} selected"
+    }
+    a.book.grab = move ids
+    a.book.group = g
+    a.book.title = move title
+    a.book.moving = false
+    a.book.drop = Drop {}
+}
+/// Where the row in the hand would land, from the place of the pointer in the list.
+fn App.drop_at(a: App, my: f32) -> Drop {
+    let d = a.dpi
+    let n = a.book.rows.len()
+    if n == 0 { return Drop {} }
+    let at = n - 1
+    for i in 0..n { if my >= a.book.rows[i].y { at = i } }
+    let r = a.book.rows[at]
+    let h = (if r.kind == 0 { TALL_LAYER } else { TALL_ROW }) * d
+    let part = clampf((my - r.y) / h, 0.0, 1.0)
+    let l: view Layer = a.doc.layers[r.l]
+    let x = (10.0 + r.deep * 14.0) * d
+    if r.kind == 0 {
+        // Onto a layer: on top of what it has.
+        let to = Drop { on: true, l: r.l, over: true, y: r.y, x: x, tall: h }
+        if part > 0.75 && a.is_open(r.l) && at + 1 < n { to = Drop { y: r.y + h, x: x + 14.0 * d, tall: 0.0, ..to } }
+        return to
+    }
+    let solo = a.book.group == 0
+    if r.kind == 1 {
+        let g: view Group = l.groups[r.g - 1]
+        let top = l.items[r.to - 1]
+        let low = l.items[r.from]
+        let open = a.book.groups.contains(g.id) && !g.hide
+        if solo && !g.hide && !g.lock && part > 0.28 && (part < 0.72 || open) { return Drop { on: true, l: r.l, by: .Some(top), over: true, into: g.id, y: if open && part >= 0.72 { r.y + h } else { r.y }, x: if open && part >= 0.72 { x + 14.0 * d } else { x }, tall: if open && part >= 0.72 { 0.0 } else { h } } }
+        if part < 0.5 || open { return Drop { on: true, l: r.l, by: .Some(top), over: true, y: r.y, x: x } }
+        return Drop { on: true, l: r.l, by: .Some(low), over: false, y: r.y + h, x: x }
+    }
+    if r.g > 0 && (!solo || l.groups[r.g - 1].lock) {
+        // Groups don't go into groups: next to it, on the side that is closest.
+        let g: view Group = l.groups[r.g - 1]
+        let first = at
+        let last = at
+        for i in 0..n { if a.book.rows[i].l == r.l && a.book.rows[i].g == r.g {
+            if i < first { first = i }
+            if i > last { last = i }
+        } }
+        let y0 = a.book.rows[first].y
+        let y1 = a.book.rows[last].y + TALL_ROW * d
+        let up = my - y0 < y1 - my
+        return Drop { on: true, l: r.l, by: .Some(if up { g.items[g.items.len() - 1] } else { g.items[0] }), over: up, y: if up { y0 } else { y1 }, x: 24.0 * d }
+    }
+    let up = part < 0.5
+    Drop { on: true, l: r.l, by: .Some(l.items[if up { r.to - 1 } else { r.from }]), over: up, into: if r.g > 0 { l.groups[r.g - 1].id } else { 0 }, y: if up { r.y } else { r.y + h }, x: x }
+}
+/// Puts shapes just over or under another one, or on top of a layer, as one step. Whole groups stay groups.
+pub fn App.move_to(mut a: App, ids: Vec<u64>, l: u64, by: Option<u64>, above: bool, into: u64) -> bool {
+    let over = above
+    if ids.len() == 0 || l >= a.doc.layers.len() { return false }
+    if a.doc.layers[l].locked {
+        a.say("${a.doc.layers[l].name} is locked")
+        return false
+    }
+    let q = by
+    if q is .Some(i) { if ids.contains(i) {
+        // Next to itself: the neighbour that stays decides.
+        let v = a.doc.layers[l].items.clone()
+        let at: u64 = 0
+        for k in 0..v.len() { if v[k] == i { at = k } }
+        while at > 0 && ids.contains(v[at]) { at -= 1 }
+        if ids.contains(v[at]) {
+            for k in 0..v.len() { if !ids.contains(v[k]) {
+                q = .Some(v[k])
+                over = false
+                break
+            } }
+        } else {
+            q = .Some(v[at])
+            over = true
+        }
+        if q == by { return false }
+    } }
+    let before = a.doc.layers.clone()
+    a.mark()
+    // Hidden groups travel as their gap.
+    let gs = if into == 0 { a.groups_among(ids) } else { [] }
+    let away: Vec<Group> = []
+    for k in a.doc.layers { for g in k.groups { if g.hide && ids.contains(g.gap) { away.push(g.clone()) } } }
+    for k in mut a.doc.layers { k.groups.retain { g => !(g.hide && ids.contains(g.gap)) } }
+    for i in ids { a.swap_in(i, []) }
+    let out: Vec<u64> = []
+    let put = false
+    for i in a.doc.layers[l].items {
+        if q == .Some(i) {
+            if over { out.push(i) }
+            out.append_copy(ids)
+            if !over { out.push(i) }
+            put = true
+        } else { out.push(i) }
+    }
+    if !put { out.append_copy(ids) }
+    a.doc.layers[l].items = move out
+    if into > 0 { if a.group_at(into) is .Some(z) { a.doc.layers[z.0].groups[z.1].items.append_copy(ids) } }
+    a.regroup(l, gs, ids, true)
+    for g in away { a.doc.layers[l].groups.push(g.clone()) }
+    a.doc.layers[l].knit()
+    a.soil(l)
+    a.nav_new = true
+    // Nothing moved after all: no step to undo.
+    let same = before.len() == a.doc.layers.len()
+    for k in 0..before.len() {
+        if !same || !same_ids(before[k].items, a.doc.layers[k].items) || before[k].groups.len() != a.doc.layers[k].groups.len() {
+            same = false
+            break
+        }
+        for g in before[k].groups { if a.group_at(g.id) is .Some(z) { if !same_ids(g.items, a.doc.layers[z.0].groups[z.1].items) { same = false } } else { same = false } }
+    }
+    if same {
+        a.undo.truncate(a.undo.len() - 1)
+        a.marks -= 1
+        return false
+    }
+    a.cur = l
+    true
+}
+/// The row in the hand, while it is dragged and when it lands. `y` is where the list starts on the screen, less how far it is scrolled.
+pub fn App.book_drag(mut a: App, x: f32, y: f32, w: f32, z: Zone) {
+    if a.book.grab.len() == 0 { return }
+    let d = a.dpi
+    let t = a.theme()
+    if !a.down && !a.rel {
+        a.book.grab.clear()
+        a.book.moving = false
+        return
+    }
+    if !a.book.moving && std.f32.abs(a.mouse.y - a.press_at.y) > 5.0 * d { a.book.moving = true }
+    if a.book.moving {
+        if a.down {
+            // Near an end the list goes on.
+            let edge = 36.0 * d
+            let v = if a.mouse.y < z.y + edge { a.mouse.y - z.y - edge } else { if a.mouse.y > z.y + z.h - edge { a.mouse.y - z.y - z.h + edge } else { 0.0 } }
+            if v != 0.0 {
+                a.scroll[1] = clampf(a.scroll[1] + clampf(v / d / 36.0, -1.0, 1.0) * 0.45 * d * clampf(a.now - a.book.at, 0.0, 40.0), 0.0, fmax(a.book.tall - z.h, 0.0))
+                a.frames = 3
+            }
+        }
+        a.book.at = a.now
+        a.book.drop = a.drop_at(clampf(a.mouse.y, z.y, z.y + z.h) - y)
+        let q = a.book.drop
+        if q.on {
+            let lx = x + q.x
+            let rw = x + w - 10.0 * d - lx
+            if q.tall > 0.0 { a.ring(lx, y + q.y + 1.5 * d, rw, q.tall - 3.0 * d, 9.0 * d, t.on) } else {
+                a.box(lx, y + q.y - 1.25 * d, rw, 2.5 * d, 1.2 * d, t.on)
+                a.dot(pt(lx, y + q.y), 4.0 * d, t.on)
+            }
+        }
+        let s = a.fitted(1, plain(a.book.title), 150.0 * d)
+        let tw = a.text_w(1, s) + 28.0 * d
+        a.shadow(a.mouse.x - tw - 14.0 * d, a.mouse.y - 16.0 * d, tw, 32.0 * d, 9.0 * d)
+        a.box(a.mouse.x - tw - 14.0 * d, a.mouse.y - 16.0 * d, tw, 32.0 * d, 9.0 * d, t.on)
+        a.text(1, a.mouse.x - tw, a.mouse.y, s, rgb(0xffffff))
+    }
+    if !a.rel { return }
+    let ids = std.mem.replace(mut a.book.grab, [])
+    let q = a.book.drop
+    if a.book.moving && q.on {
+        let was = a.sel.clone()
+        if a.move_to(ids, q.l, q.by, q.over, q.into) {
+            if q.into == 0 && a.within.is_some() { a.within = .None }
+            a.sel = move was
+            a.book.own = true
+            a.book.sel = 0
+        }
+    }
+    a.book.moving = false
+}
+
+// ---- Pictures of groups
+/// A few numbers of a bitmap file, lowest byte first.
+fn put_low(mut o: Vec<u8>, v: u64, n: u64) { for k in 0..n { o.push(((v >> (k * 8)) & 255).to_u8()) } }
+/// A picture on paper as a file every system can read.
+fn bmp_of(px: Vec<u8>, w: u64, h: u64, bg: Col) -> Vec<u8> {
+    let row = (w * 3 + 3) / 4 * 4
+    let o: Vec<u8> = [66, 77]
+    put_low(mut o, 54 + row * h, 4)
+    put_low(mut o, 0, 4)
+    put_low(mut o, 54, 4)
+    put_low(mut o, 40, 4)
+    put_low(mut o, w, 4)
+    put_low(mut o, h, 4)
+    put_low(mut o, 1, 2)
+    put_low(mut o, 24, 2)
+    put_low(mut o, 0, 4)
+    put_low(mut o, row * h, 4)
+    for _ in 0..4u64 { put_low(mut o, 0, 4) }
+    let p: [f32; 3] = [bg.b * 255.0, bg.g * 255.0, bg.r * 255.0]
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((h - 1 - y) * w + x) * 4
+            let k = 1.0 - px[i + 3].to_f32() / 255.0
+            for c in 0..3u64 { o.push(clampf(px[i + 2 - c].to_f32() + p[c] * k, 0.0, 255.0).to_u8()) }
+        }
+        for _ in 0..row - w * 3 { o.push(0) }
+    }
+    o
+}
+/// The small picture of a group, made once and again when its strokes changed, one at a time and only while the hand rests.
+fn App.group_pic(mut a: App, g: Group, x: f32, y: f32, w: f32, h: f32) needs { Host, std.sys.Fs } {
+    let d = a.dpi
+    a.box(x, y, w, h, 5.0 * d, Col { a: 1.0, ..a.doc.bg })
+    let sig: u64 = 1469598103934665603
+    for i in g.items { sig = mixed(mixed(sig, i * 4294967296 + a.pool[i].ver.to_u64()), a.pool[i].sh.sc.pack().to_u64() * 4294967296 + a.pool[i].sh.fc.pack().to_u64()) }
+    let at = a.book.pics.len()
+    for k in 0..a.book.pics.len() { if a.book.pics[k].id == g.id { at = k } }
+    let calm = !a.down && a.drag == .None && a.want.len() == 0 && !a.opening && a.fling == 99 && a.wheel == 0.0
+    if (at == a.book.pics.len() || a.book.pics[at].sig != sig) && calm && !a.data.is_empty() {
+        a.frames = 3
+        // Not before the strokes as they are now have been on the screen: until then the graphics card does not know them.
+        if !a.book.asked.contains(sig) {
+            if a.book.asked.len() > 200 { a.book.asked.clear() }
+            a.book.asked.push(sig)
+            a.book.asked_at = a.stamp
+        } else { if !a.book.dirty && a.stamp > a.book.asked_at {
+            a.book.dirty = true
+            if at == a.book.pics.len() {
+                if at < PIC_MOST { a.book.pics.push(Small {}) } else {
+                    at = 0
+                    for k in 0..a.book.pics.len() { if a.book.pics[k].used < a.book.pics[at].used { at = k } }
+                }
+            }
+            a.book.pics[at] = a.small_of(g, sig, at)
+        } }
+    }
+    if at >= a.book.pics.len() { return }
+    a.book.pics[at].used = a.stamp
+    let q = a.book.pics[at]
+    if !q.ok { return }
+    let k = fmin((w - 4.0 * d) / q.w, (h - 4.0 * d) / q.h)
+    a.pic_image((PIC_FROM + at).to_u32(), x + (w - q.w * k) * 0.5, y + (h - q.h * k) * 0.5, q.w * k, q.h * k)
+}
+fn App.small_of(mut a: App, g: Group, sig: u64, at: u64) -> Small needs { Host, std.sys.Fs } {
+    let none = Small { id: g.id, sig: sig, used: a.stamp }
+    let lo = pt(1.0e9, 1.0e9)
+    let hi = pt(-1.0e9, -1.0e9)
+    for i in g.items {
+        if a.pool[i].hi.x <= a.pool[i].lo.x { continue }
+        lo = pt(fmin(lo.x, a.pool[i].lo.x), fmin(lo.y, a.pool[i].lo.y))
+        hi = pt(fmax(hi.x, a.pool[i].hi.x), fmax(hi.y, a.pool[i].hi.y))
+    }
+    let side = fmax(hi.x - lo.x, hi.y - lo.y)
+    if lo.x > hi.x || side <= 0.0 { return none }
+    let s = a.shot(g.items, lo, hi, 144.0 / side, false)
+    if s.bad || s.w == 0 || s.h == 0 { return none }
+    let dir = "${a.data}/Previews"
+    let p = "$dir/group-$at.bmp"
+    let _ = try std.sys.Fs.create_dir(dir)
+    if !(try std.sys.Fs.write_atomic(p, bmp_of(s.px, s.w, s.h, a.doc.bg))).is_ok() { return none }
+    let ok = Host.pic((PIC_FROM + at).to_u32(), p) != 0
+    let _ = try std.sys.Fs.remove(p)
+    Small { w: s.w.to_f32(), h: s.h.to_f32(), ok: ok, ..none }
+}
+/// What was needed to make pictures is let go of once there is nothing more to make.
+pub fn App.book_rest(mut a: App) needs { Host } {
+    if a.book.dirty {
+        a.book.dirty = false
+        let nil: Vec<u8> = []
+        let _ = Host.paint_piece(GFrame {}, [], [], mut nil)
+    }
+}

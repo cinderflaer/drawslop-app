@@ -1,0 +1,23 @@
+/// The last known picture only ever goes with the very file it was made from.
+namespace drawslop
+
+pub test "a picture of another version of the drawing is never shown" {
+    provide { Host, std.sys.Host } {
+        let a = App { data: "${test_room()}/look-test", w: 1200.0, h: 800.0 }
+        a.sync_dirty()
+        a.reset()
+        let dir = "${a.data}/Previews"
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let _ = try std.sys.Fs.write("${a.data}/autosave.slop", [1])
+        let at = written("${a.data}/autosave.slop")
+        let was = a.doc.w
+        let note = LookNote { pic: "last-$at.jpg", at: at, w: 700.0, h: 500.0 }
+        for q in [LookNote { at: at - 1, pic: "last-${at - 1}.jpg", ..note.clone() }, LookNote { pic: "../x.jpg", ..note.clone() }, LookNote { w: 0.0, ..note.clone() }, LookNote {}] {
+            let _ = try std.sys.write_text("$dir/last.json", std.json.encode(q))
+            assert !a.look_first() && a.doc.w == was
+        }
+        // The right one gets as far as asking for the picture itself, and there is no such file here.
+        let _ = try std.sys.write_text("$dir/last.json", std.json.encode(note))
+        assert !a.look_first() && a.doc.w == 700.0 && !a.look.on
+    }
+}

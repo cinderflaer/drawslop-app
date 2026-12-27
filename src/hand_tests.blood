@@ -1,0 +1,124 @@
+namespace drawslop
+
+/// Three layers of short lines: twelve, twelve, and the first one's shapes shared once more; with a group in the first.
+fn crowd() -> App needs { Host } {
+    let a = App { w: 1200.0, h: 800.0 }
+    a.doc = Doc { w: 400.0, h: 400.0 }
+    a.new_layer("One")
+    a.new_layer("Two")
+    for l in 0..2u64 { for k in 0..12u64 { a.doc.layers[l].items.push(a.alloc(beam(10.0 + k.to_f32() * 20.0))) } }
+    a.new_layer("One again")
+    a.doc.layers[2].items = a.doc.layers[0].items.clone()
+    let g: Vec<u64> = []
+    for k in 2..6u64 { g.push(a.doc.layers[0].items[k]) }
+    a.doc.layers[0].groups.push(Group { id: 5, name: "G", items: move g })
+    a.undo.clear()
+    a.cur = 0
+    a.tool = .Select
+    a
+}
+test "a step of whole dots is whole on a turned and enlarged page" {
+    let a = App { zoom: 1.37, rot: 0.4, pan: pt(31.0, -12.0) }
+    let d = a.whole_dots(pt(17.3, -4.9))
+    let q = a.screen(d).sub(a.screen(pt(0.0, 0.0)))
+    assert std.f32.abs(q.x - std.f32.round(q.x)) < 0.002 && std.f32.abs(q.y - std.f32.round(q.y)) < 0.002
+    assert d.dist(pt(17.3, -4.9)) < 1.0
+}
+test "a duplicate lies next to its first, and one undo takes it away" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = crowd()
+        a.sel = a.doc.layers[1].items.clone()
+        let first = a.pool[a.sel[0]].sh.paths[0].a[0].p
+        a.duplicate_sel()
+        assert a.doc.layers[1].items.len() == 24 && a.sel.len() == 12 && a.doc.layers[0].items.len() == 12
+        let p = a.pool[a.sel[0]].sh.paths[0].a[0].p
+        assert std.f32.abs(p.x - first.x - 24.0) < 0.5 && std.f32.abs(p.y - first.y - 24.0) < 0.5
+        a.do_undo()
+        assert a.doc.layers[1].items.len() == 12
+    }
+}
+test "what takes its look from the canvas is painted again after a move, the rest is not" {
+    let s = Shape { stroke: true, paths: [poly_path([pt(0.0, 0.0), pt(50.0, 0.0)])], brush: Brush { mode: MODE_DAB, size: 10.0 } }
+    assert moves_along(s)
+    s.brush.dab.hue = 0.2
+    assert !moves_along(s)
+    s.brush.dab.hue = 0.0
+    s.brush.dab.main.grain = 3
+    assert !moves_along(s)
+    s.lie = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]
+    assert moves_along(s)
+    assert !moves_along(Shape { stroke: true, brush: Brush { mode: MODE_OIL } }) && !moves_along(Shape { stroke: true, brush: Brush { mode: MODE_WATER } })
+}
+test "settings that change with a slider reach every stroke, the last step always, and one undo takes them back" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = crowd()
+        let was = a.doc.layers[1].items.clone()
+        a.sel = was.clone()
+        a.edit_sel()
+        a.down = true
+        // Working it out took so long that the next steps have to wait.
+        a.hand.took = 1000.0
+        a.hand.redo_t = 100.0
+        a.now = 200.0
+        for w in [21.0f32, 25.0, 30.0] {
+            for i in a.sel { a.pool[i].sh.brush.size = w }
+            a.refresh_soon()
+            a.redo_step()
+        }
+        assert a.hand.owed.len() == a.sel.len()
+        a.down = false
+        a.redo_step()
+        assert a.hand.owed.len() == 0
+        for i in a.sel { assert std.f32.abs(a.pool[i].hi.y - a.pool[i].lo.y - 30.0) < 3.0 }
+        a.do_undo()
+        assert a.doc.layers[1].items == was
+    }
+}
+test "a colour laid over the picture is only for strokes that have one and the same colour all over" {
+    provide { Host, std.sys.Host } {
+        let a = crowd()
+        let i = a.doc.layers[0].items[0]
+        a.pool[i].sh = Shape { stroke: true, paths: [poly_path([pt(0.0, 0.0), pt(50.0, 0.0)])], brush: Brush { mode: MODE_DAB, size: 10.0 } }
+        assert a.one_ink(i)
+        a.pool[i].sh.brush.dab.mix = 0.3
+        assert !a.one_ink(i)
+        a.pool[i].sh.brush = Brush { mode: MODE_WATER, size: 10.0 }
+        assert !a.one_ink(i)
+    }
+}
+test "erasers by themselves can be in the hand, smudges by themselves can't" {
+    provide { Host, std.sys.Host } {
+        let a = crowd()
+        a.hand.most = 3
+        let rub = Shape { stroke: true, paths: [poly_path([pt(0.0, 0.0), pt(50.0, 0.0)])], brush: Brush { mode: MODE_DAB, size: 10.0 } }
+        rub.brush.dab.tool = 3
+        let ids = a.doc.layers[1].items.clone()
+        a.pool[ids[2]].sh = rub.clone()
+        a.pool[ids[3]].sh = rub.clone()
+        a.sel = [ids[2], ids[3]]
+        a.look_at_hand()
+        assert a.hand.ok && a.hand.layers[0].1 == 3
+        // With paint they do to that what they did.
+        a.sel = [ids[2], ids[3], ids[4]]
+        a.look_at_hand()
+        assert a.hand.ok && a.hand.layers[0].1 == 0
+        rub.brush.dab.tool = 1
+        a.pool[ids[2]].sh = rub.clone()
+        a.sel = [ids[2]]
+        a.look_at_hand()
+        assert !a.hand.ok
+    }
+}
+test "a picture seen from an angle goes where the strokes themselves go" {
+    let lo = pt(10.0, 20.0)
+    let hi = pt(210.0, 160.0)
+    let one = view_to(lo, hi, [pt(5.0, 25.0), pt(220.0, 10.0), pt(200.0, 170.0), pt(20.0, 150.0)]) ?? View {}
+    let two = view_to(lo, hi, [pt(30.0, 60.0), pt(260.0, 5.0), pt(190.0, 210.0), pt(0.0, 140.0)]) ?? View {}
+    let m = two.square(one) ?? [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    for p in [pt(12.0, 30.0), pt(120.0, 90.0), pt(205.0, 150.0), pt(60.0, 158.0)] {
+        let from = one.apply(p)
+        let z = m[6] * from.x + m[7] * from.y + 1.0
+        let to = pt((m[0] * from.x + m[1] * from.y + m[2]) / z, (m[3] * from.x + m[4] * from.y + m[5]) / z)
+        assert to.dist(two.apply(p)) < 0.02
+    }
+}

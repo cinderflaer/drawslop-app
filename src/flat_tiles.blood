@@ -1,0 +1,288 @@
+/// Paint as flat tones, for Illustrator's own file (ai_file.blood) alone: every strength and every colour an outline of its own, on squares of
+/// its own. In the mask every tone is one shape across all squares, and nothing is ever cut off at a square's edge: they run on over each other,
+/// so there is no seam to see. The PDF has meshes instead (tiles.blood).
+namespace drawslop
+
+/// One square: its colours and how strong they are, and what is cut out of clean shapes under them, packed.
+pub struct FlatTile { x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0, tint: Vec<u8> = [], tones: Vec<(u64, Vec<u8>)> = [], cuts: Vec<(u64, Vec<u8>)> = [] }
+/// The strengths a mask knows, the same for every square, or a tone would stop at the edge of one.
+pub const GREYS: u64 = 32
+/// How far squares lie over each other, and how much more is painted around them so no outline ends in sight.
+/// Dots looked at for every canvas unit, compared at 400% in Illustrator: 4 loses threads of canvas, 5 with lines this close does not, and 8 takes 2.5 times the work.
+const FLAT_CLOSE: f32 = 5.0
+const FLAT_LAP: f32 = 0.5
+const FLAT_ROOM: f32 = 1.5
+fn close_look(k: f32) -> Detail { Detail { k: k, tones: 1, cols: 250, tol: 0.3, speck: 1.6 / (k * k), grid: 100.0, err: 1.6, cerr: 1.5 } }
+/// The squares of a layer that have something in them, within a part of the canvas.
+pub fn App.flat_squares(a: App, v: [Piece], items: Vec<u64>, from: P, to: P) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    if v.len() == 0 { return out }
+    let lo = v[0].lo
+    let hi = v[0].hi
+    for q in v {
+        lo = pt(fmin(lo.x, q.lo.x), fmin(lo.y, q.lo.y))
+        hi = pt(fmax(hi.x, q.hi.x), fmax(hi.y, q.hi.y))
+    }
+    lo = pt(fmax(lo.x - 1.0, from.x - FLAT_LAP), fmax(lo.y - 1.0, from.y - FLAT_LAP))
+    hi = pt(fmin(hi.x + 1.0, to.x + FLAT_LAP), fmin(hi.y + 1.0, to.y + FLAT_LAP))
+    let y = lo.y
+    while y < hi.y {
+        let x = lo.x
+        while x < hi.x {
+            let p = Piece { lo: pt(x, y), hi: pt(fmin(x + TILE_WIDE, hi.x) + FLAT_LAP, fmin(y + TILE_WIDE, hi.y) + FLAT_LAP), way: .Alone, whole: true, flat: true }
+            // All of the layer goes along, not only what touches the square: a smear carries colour from far outside it.
+            let any = false
+            for i in items { if a.pool[i].lo.x < p.hi.x + 2.0 && a.pool[i].hi.x > p.lo.x - 2.0 && a.pool[i].lo.y < p.hi.y + 2.0 && a.pool[i].hi.y > p.lo.y - 2.0 { any = true } }
+            if any { p.ids = items.clone() }
+            if p.ids.len() > 0 { out.push(move p) }
+            x += TILE_WIDE
+        }
+        y += TILE_WIDE
+    }
+    out
+}
+/// Paints a square and outlines it. .None when it could not be painted; an empty body when nothing is there.
+pub fn App.flat_square_of(a: App, p: Piece, look: GLayer) -> Option<FlatTile> needs { Host } {
+    a.flat_raw(p, look, [], .None).map { move r => measured(r).flat }
+}
+/// A square of a layer whose clean shapes go in as themselves (`base`): what has to be cut out of those, and the paint that lies over them.
+fn flat_over(s: Shot, u: Shot, p: Piece, own: Vec<Col>) -> FlatTile {
+    let n = s.w * s.h
+    // Where paint of another colour lies, or more than the shapes have: there it is outlined as it is seen.
+    // So it is where paint is half gone: a border between the two ways never runs through see-through paint, where both would show.
+    let other: Vec<u8> = Vec.filled(n, 0)
+    let any = false
+    let seen: Vec<u8> = Vec.filled(n, 0)
+    for i in 0..n { seen[i] = s.px[i * 4 + 3] }
+    let soft = crisped(seen, s.w, s.h)
+    for i in 0..n {
+        let c = i * 4
+        let t = s.px[c + 3].to_i64()
+        let b = u.px[c + 3].to_i64()
+        if t < 3 && b < 3 { continue }
+        let bad = t > b + 7 || (soft[i] > 10 && soft[i] < 242)
+        if !bad && t > 24 { for j in 0..3u64 {
+            let e = s.px[c + j].to_i64() * 255 / t - (if b > 0 { u.px[c + j].to_i64() * 255 / b } else { 0 })
+            if (e > 9 || e < -9) && (e * t / 255 > 7 || e * t / 255 < -7) { bad = true }
+        } }
+        if bad { other[i] = 1 }
+    }
+    // Lone pixels along an edge are no paint.
+    let core = shrunk(other, s.w, s.h, 1)
+    for i in 0..n { if core[i] == 1 { any = true } }
+    let t = FlatTile { x: p.lo.x, y: p.lo.y, w: p.hi.x - p.lo.x, h: p.hi.y - p.lo.y }
+    let over = if any { grown(core, s.w, s.h, 7) } else { core.clone() }
+    if any {
+        let v = s.clone()
+        for i in 0..n { if over[i] == 0 { for j in 0..4u64 { v.px[i * 4 + j] = 0 } } }
+        t = flat_from(v, p, FLAT_CLOSE, own)
+    }
+    // What is cut out of the shapes: grain, erasing, and what lies well under other paint.
+    let deep = if any { shrunk(over, s.w, s.h, 3) } else { core }
+    let cut = Shot { px: Vec.filled(n * 4, 0), w: s.w, h: s.h, x: s.x, y: s.y, k: s.k }
+    let some = false
+    for i in 0..n {
+        let b = u.px[i * 4 + 3].to_i64()
+        if b < 6 && deep[i] != 1 { continue }
+        let q = s.px[i * 4 + 3].to_i64()
+        let v = if deep[i] == 1 { 255 } else { if q >= b { 0 } else { 255 - q * 255 / b } }
+        if v < 6 { continue }
+        cut.px[i * 4 + 3] = v.to_u8()
+        some = true
+    }
+    // What is cut away at the very edge of a shape is cut a little past it too, or a hairline of the edge would stay.
+    if some { for _ in 0..3u64 {
+        let was = cut.clone()
+        for y in 1..s.h - 1 { for x in 1..s.w - 1 {
+            let i = y * s.w + x
+            if was.px[i * 4 + 3] > 0 || u.px[i * 4 + 3] > 250 { continue }
+            let m = was.px[i * 4 - 1]
+            for j in [i + 1, i - s.w, i + s.w] { if was.px[j * 4 + 3] > m { m = was.px[j * 4 + 3] } }
+            if m > 40 { cut.px[i * 4 + 3] = m }
+        } }
+    } }
+    if some { t.cuts = flat_from(cut, p, FLAT_CLOSE, []).tones }
+    t
+}
+/// The colours that were picked for these strokes, 0 to 255: where one is seen as it is, it stays exactly that.
+pub fn App.own_colours(a: App, ids: [u64]) -> Vec<Col> {
+    let out: Vec<Col> = []
+    for i in ids {
+        for w in [a.pool[i].sh.fill, false] {
+            if w && !a.pool[i].sh.fill || !w && !a.pool[i].sh.stroke { continue }
+            let c = if w { a.pool[i].sh.fc } else { a.pool[i].sh.sc }
+            // As it comes out of the picture, in whole steps.
+            let v = Col { r: std.f32.round(clampf(c.r, 0.0, 1.0) * 255.0), g: std.f32.round(clampf(c.g, 0.0, 1.0) * 255.0), b: std.f32.round(clampf(c.b, 0.0, 1.0) * 255.0) }
+            let had = false
+            for q in out { if col_gap(q, v) < 30.0 { had = true } }
+            if !had && out.len() < 60 { out.push(v) }
+        }
+    }
+    out
+}
+/// Outlines what was painted of a square. No mask when nothing is there.
+pub fn flat_from(s: Shot, p: Piece, k: f32, own: Vec<Col>) -> FlatTile {
+    let t = FlatTile { x: p.lo.x, y: p.lo.y, w: p.hi.x - p.lo.x, h: p.hi.y - p.lo.y }
+    let n = s.w * s.h
+    let a: Vec<u8> = Vec.filled(n, 0)
+    for i in 0..n { a[i] = s.px[i * 4 + 3] }
+    let d = close_look(k)
+    let top: u8 = 0
+    for q in 0..n { if a[q] > top { top = a[q] } }
+    if top < 3 { return t }
+    let far = 255.0 / GREYS.to_f32()
+    let least = d.speck * k * k
+    let m = d.grid / k
+    let none = Tinted {}
+    let at = ((s.x * d.grid).to_f64(), (s.y * d.grid).to_f64())
+    // Whether an edge is crisp or soft is decided spot by spot, never for a whole square: neighbours have to agree.
+    let c = crisped(a, s.w, s.h)
+    let even = soothed(c, s.w, s.h, std.f32.round(k * 0.75).to_u64(), 24)
+    let lab = tones_of(c, even, s.w, s.h, far)
+    let on: Vec<u8> = Vec.filled((s.w + 2) * (s.h + 2), 0)
+    let b = c.clone()
+    for g in 1..=GREYS {
+        let any = false
+        for y in 0..s.h { for x in 0..s.w {
+            let q = y * s.w + x
+            if lab[q].to_u64() != g { continue }
+            any = true
+            on[(y + 1) * (s.w + 2) + x + 1] = 1
+            // Under stronger paint beside it the tone goes on a little, so nothing shows through between the two.
+            if (x > 0 && lab[q - 1] > lab[q]) || (x + 1 < s.w && lab[q + 1] > lab[q]) || (y > 0 && lab[q - s.w] > lab[q]) || (y + 1 < s.h && lab[q + s.w] > lab[q]) {
+                for v in (if y > 3 { y - 3 } else { 0 })..(if y + 4 < s.h { y + 4 } else { s.h }) {
+                    for u in (if x > 3 { x - 3 } else { 0 })..(if x + 4 < s.w { x + 4 } else { s.w }) { if lab[v * s.w + u] > lab[q] { on[(v + 1) * (s.w + 2) + u + 1] = 1 } }
+                }
+            }
+        } }
+        if !any { continue }
+        let fine = g % 4 == 0
+        let low = fmax(std.f32.ceil((g / 4 * 4).to_f32() * far - far * 0.5), 1.0)
+        for q in 0..n { b[q] = if !fine && c[q].to_f32() >= low { even[q] } else { c[q] } }
+        let f = Fieldmap { on: on.clone(), w: s.w, h: s.h, at: fmax(g.to_f32() * far - far * 0.5, 1.0) }
+        let r = borders(f, b, s, none, least)
+        for q in 0..on.len() { on[q] = 0 }
+        if r.ends.len() == 0 { continue }
+        let o = std.bytes.Bytes.new()
+        put_outline(mut o, r, m, if fine { d.tol } else { 0.8 }, at)
+        t.tones.push((g, std.compress.deflate.deflate_zlib(std.bytes.Bytes.into_vec(move o))))
+    }
+    if t.tones.len() == 0 || own.len() == 0 { return t }
+    let floor = clampf(top.to_f32() * 0.25, 3.0, 32.0).to_u8()
+    let z = s.clone()
+    calm(mut z, 2, 8)
+    let g = colour_groups(z, floor, FIXED)
+    if g.len() == 0 { return FlatTile {} }
+    for i in 0..g.len() {
+        let c = fixed_colour(g[i].0)
+        for q in own { if col_gap(q, g[i].1) < 20.0 { c = q } }
+        g[i] = (g[i].0, Col { a: g[i].1.a, ..c })
+    }
+    let ink = std.bytes.Bytes.new()
+    g.sort_by { p, q => if p.1.a > q.1.a { Ordering.Less } else { if p.1.a < q.1.a { Ordering.Greater } else { Ordering.Equal } } }
+    let pal: Vec<Col> = []
+    for e in g {
+        let had = false
+        for q in pal { if col_gap(q, e.1) < 0.5 { had = true } }
+        if !had && pal.len() < d.cols { pal.push(e.1) }
+    }
+    let one = pal.len() == 1
+    // The commonest colour lies under all of it, so nothing is ever open.
+    put_col(mut ink, pal[0])
+    put_n(mut ink, t.x.to_f64())
+    put_n(mut ink, t.y.to_f64())
+    put_n(mut ink, t.w.to_f64())
+    put_n(mut ink, t.h.to_f64())
+    ink.push_str("re f\n")
+    if !one {
+        ink.push_str("0.01 0 0 0.01 0 0 cm\n")
+        let q = tinted(z, g, move pal, floor, true, least, FIXED)
+        for i in 0..q.pal.len() {
+            let .Some(f) = colour_field(q, s.w, s.h, i.to_u8(), 4.0, true) else { continue }
+            let r = borders(f, a, z, q, 0.0)
+            if r.ends.len() == 0 { continue }
+            put_col(mut ink, q.pal[i])
+            put_outline(mut ink, r, m, d.tol, at)
+            ink.push_str("f\n")
+        }
+    }
+    t.tint = std.compress.deflate.deflate_zlib(std.bytes.Bytes.into_vec(move ink))
+    t
+}
+/// Every pixel the mean of its neighbours up to the first that differs clearly: texture goes, borders stay.
+fn soothed(a: Vec<u8>, w: u64, h: u64, reach: u64, most: i64) -> Vec<u8> {
+    let v = a.clone()
+    let row: Vec<i64> = []
+    for turn in 0..4u64 {
+        let along = turn % 2 == 0
+        let lines = if along { h } else { w }
+        let n = if along { w } else { h }
+        let step = if along { 1u64 } else { w }
+        for l in 0..lines {
+            let from = if along { l * w } else { l }
+            row.clear()
+            for i in 0..n { row.push(v[from + i * step].to_i64()) }
+            for i in 0..n {
+                let me = row[i]
+                let sum = me
+                let k: i64 = 1
+                for q in 1..=reach {
+                    if q > i { break }
+                    let g = row[i - q] - me
+                    if g > most || 0 - g > most { break }
+                    sum += row[i - q]
+                    k += 1
+                }
+                for q in 1..=reach {
+                    if i + q >= n { break }
+                    let g = row[i + q] - me
+                    if g > most || 0 - g > most { break }
+                    sum += row[i + q]
+                    k += 1
+                }
+                v[from + i * step] = ((sum + k / 2) / k).to_u8()
+            }
+        }
+    }
+    v
+}
+/// The tone of every pixel, 0 to GREYS. Every fourth tone follows the paint itself and holds its texture; those between are only for smooth
+/// runs, where a coarse step would show, and follow the soothed paint within the last fourth one. So every speck and hole stays open.
+fn tones_of(c: Vec<u8>, even: Vec<u8>, w: u64, h: u64, far: f32) -> Vec<u8> {
+    let n = w * h
+    let lab: Vec<u8> = Vec.filled(n, 0)
+    for q in 0..n {
+        let f = (std.f32.floor((c[q].to_f32() / far + 0.5) / 4.0)).to_u64() * 4
+        let e = (std.f32.floor(even[q].to_f32() / far + 0.5)).to_u64()
+        let g = if f >= GREYS { GREYS } else { if e > f { if e > f + 3 { f + 3 } else { e } } else { f } }
+        // The faintest paint of all still counts as paint.
+        lab[q] = (if g == 0 && c[q] > 2 { 1 } else { g }).to_u8()
+    }
+    let was = lab.clone()
+    for y in 1..fmax(h.to_f32() - 1.0, 1.0).to_u64() { for x in 1..fmax(w.to_f32() - 1.0, 1.0).to_u64() {
+        let i = y * w + x
+        let l = was[i]
+        if was[i - 1] == l && was[i + 1] == l { continue }
+        let r: [u8; 8] = [was[i - 1], was[i + 1], was[i - w], was[i + w], was[i - w - 1], was[i - w + 1], was[i + w - 1], was[i + w + 1]]
+        let same: u64 = 0
+        for q in r { if q == l { same += 1 } }
+        if same > 1 { continue }
+        // A lone pixel goes with the tone most of those around it have.
+        let best = l
+        let bn: u64 = 1
+        for q in r {
+            let k: u64 = 0
+            for z in r { if z == q { k += 1 } }
+            if k > bn {
+                bn = k
+                best = q
+            }
+        }
+        lab[i] = best
+    } }
+    lab
+}
+fn put_col(mut o: std.bytes.Bytes, c: Col) {
+    for x in [c.r, c.g, c.b] { put_n(mut o, clampf(x / 255.0, 0.0, 1.0).to_f64()) }
+    o.push_str("rg\n")
+}

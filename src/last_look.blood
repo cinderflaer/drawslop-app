@@ -1,0 +1,107 @@
+/// The last known picture of a drawing. It goes up at once when the drawing is opened, while the real paint is still being laid behind it, and leaves when that is there.
+/// It is a copy of the finished screen, named after the very file it belongs to: another file, even of the same drawing, never gets it.
+namespace drawslop
+
+/// on: it is up. box: where it lies on the canvas. n: frames painted behind it. want: one has to be taken, of the drawing as `mark` says.
+pub struct LastLook { on: bool = false, x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0, n: u64 = 0, since: f32 = 0.0, want: bool = false, mark: str = "" }
+/// Kept next to the picture: which one, and the file it was made from.
+@derive(std.Json)
+pub struct LookNote { pic: str = "", at: i64 = 0, x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0 }
+const LOOK_SLOT: u32 = 190
+const FULL_SIZE: u32 = 131072
+
+/// Tells whether anything about the drawing changed.
+fn App.look_mark(a: App) -> str { "${a.made}|${a.marks}|${a.undo.len()}|${a.doc_mark()}" }
+fn App.look_dir(a: App) -> str { "${a.data}/Previews" }
+/// Takes one of what is on the screen, for the autosave that was just written. False when the screen does not show all of the drawing, finished.
+pub fn App.look_take(mut a: App) -> bool needs { Host, std.sys.Fs } {
+    a.look.want = false
+    // What is in the hand is not in its layer.
+    if a.lift.on || a.arrive.on { return false }
+    if a.data.is_empty() || a.look.on || a.opening || a.home.on || a.doc.clear || a.is_empty() || !a.drawn { return false }
+    let at = written("${a.data}/autosave.slop")
+    if at == 0 { return false }
+    let dir = a.look_dir()
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let had = a.look_note()
+    let pic = "last-$at.jpg"
+    if had.pic == pic { return true }
+    if Host.export_as("$dir/$pic", 8192, 8192, [a.doc.x, a.doc.y, a.doc.w, a.doc.h, 0.0, -1.0, 0.0, 0.93, 0.0, 2.0]) == 0 { return false }
+    let _ = try std.sys.Fs.write_atomic("$dir/last.json", std.json.encode(LookNote { pic: pic, at: at, x: a.doc.x, y: a.doc.y, w: a.doc.w, h: a.doc.h }))
+    if had.pic.starts_with("last-") && !had.pic.contains("/") { let _ = try std.sys.Fs.remove("$dir/${had.pic}") }
+    true
+}
+fn App.look_note(a: App) -> LookNote needs { std.sys.Fs } {
+    let t = (try std.sys.Fs.read_text("${a.look_dir()}/last.json")).ok() ?? return LookNote {}
+    (try std.json.decode<LookNote>(t)).ok() ?? LookNote {}
+}
+/// At the start: the picture of the autosave, when there is one of exactly this file.
+pub fn App.look_first(mut a: App) -> bool needs { Host, std.sys.Fs } {
+    if a.data.is_empty() { return false }
+    let q = a.look_note()
+    if q.at == 0 || q.pic != "last-${q.at}.jpg" || q.w <= 0.0 || q.h <= 0.0 || written("${a.data}/autosave.slop") != q.at { return false }
+    a.doc.x = q.x
+    a.doc.y = q.y
+    a.doc.w = q.w
+    a.doc.h = q.h
+    a.fit_view()
+    a.look_up("${a.look_dir()}/${q.pic}")
+}
+/// Puts a picture of the whole canvas up.
+pub fn App.look_up(mut a: App, path: str) -> bool needs { Host } {
+    a.look = LastLook { mark: a.look.mark.clone() }
+    if a.doc.clear || Host.pic(LOOK_SLOT + FULL_SIZE, path) == 0 { return false }
+    a.look = LastLook { on: true, x: a.doc.x, y: a.doc.y, w: a.doc.w, h: a.doc.h, since: a.now }
+    a.frames = 3
+    true
+}
+/// The same before the drawing itself is there: only its proportions are known, and those are what tells where it lies on the screen.
+pub fn App.look_past(mut a: App, path: str) -> bool needs { Host } {
+    let z = Host.pic(LOOK_SLOT + FULL_SIZE, path)
+    if z <= 0 { return false }
+    let n = z.to_u32()
+    a.doc.w = 2400.0
+    a.doc.h = 2400.0 * (n & 65535).to_f32() / fmax((n >> 16).to_f32(), 1.0)
+    a.fit_view()
+    a.look = LastLook { on: true, x: a.doc.x, y: a.doc.y, w: a.doc.w, h: a.doc.h, since: a.now, mark: a.look.mark.clone() }
+    true
+}
+/// Now its size is known.
+pub fn App.look_fits(mut a: App) needs { Host } {
+    if !a.look.on { return }
+    if a.doc.clear { return a.look_down() }
+    a.look.x = a.doc.x
+    a.look.y = a.doc.y
+    a.look.w = a.doc.w
+    a.look.h = a.doc.h
+}
+fn App.look_down(mut a: App) needs { Host } {
+    if !a.look.on { return }
+    a.look.on = false
+    let _ = Host.pic(LOOK_SLOT, "")
+    a.frames = 3
+}
+pub fn App.look_draw(mut a: App) {
+    if !a.look.on { return }
+    let (x, y, w, h) = (a.look.x, a.look.y, a.look.w, a.look.h)
+    a.pic_on(LOOK_SLOT, [a.screen(pt(x, y)), a.screen(pt(x + w, y)), a.screen(pt(x + w, y + h)), a.screen(pt(x, y + h))], 1.0)
+}
+/// It used to leave after half a minute whatever happened, and somebody looked at a white page for another minute.
+fn App.look_stays(a: App) -> bool { a.now - a.look.since < 600000.0 }
+/// Every round: takes it down once the paint is there, or something is done to the drawing; and takes a new one when that is due and the screen is finished.
+/// `busy`: the host is still at it; `painting`: at the screen itself, not only at pictures for later.
+pub fn App.look_rest(mut a: App, busy: bool, painting: bool) needs { Host, std.sys.Fs } {
+    if a.look.on {
+        if a.opening { return }
+        a.look.n += 1
+        let other = a.doc.x != a.look.x || a.doc.y != a.look.y || a.doc.w != a.look.w || a.doc.h != a.look.h
+        if a.look.n > 3 && !painting || a.drag != .None && a.drag != .Ui && a.drag != .Pan || other || a.home.on || a.changed && a.marks > 0 || !a.look_stays() { a.look_down() } else { a.frames = 3 }
+        return
+    }
+    if !a.look.want || busy || a.frames > 0 || a.drag != .None || a.down || a.lift.on { return }
+    if a.look.mark != a.look_mark() {
+        a.look.want = false
+        return
+    }
+    let _ = a.look_take()
+}

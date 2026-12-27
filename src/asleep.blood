@@ -1,0 +1,234 @@
+/// Undo without copies. Every change to a stroke gives it a new entry in the pool, and the old one stays for undo. Most changes move a stroke or give
+/// it another colour: its lines are those of the entry it came from, only somewhere else. Such an entry goes to sleep: it lets go of its lines and
+/// remembers the move, and undo works them out again, the same to the last bit. Entries no undo step leads to any more are used again.
+namespace drawslop
+
+/// How many entries in a row may each depend on the one before: undo has to work out no more than that many moves in one step.
+const NAPS: u32 = 4
+/// How many points of lines one frame may look at while it tidies.
+const TIDY: u64 = 12000
+
+@inline fn same_p(a: P, b: P) -> bool { a.x == b.x && a.y == b.y }
+fn same_rings(a: Vec<Vec<P>>, b: Vec<Vec<P>>) -> bool {
+    if a.len() != b.len() { return false }
+    for k in 0..a.len() {
+        if a[k].len() != b[k].len() { return false }
+        for i in 0..a[k].len() { if !same_p(a[k][i], b[k][i]) { return false } }
+    }
+    true
+}
+fn same_line(a: Path, b: Path) -> bool {
+    if a.a.len() != b.a.len() || a.closed != b.closed || a.ws.len() != b.ws.len() || a.fs.len() != b.fs.len() || a.whole.len() > 0 || b.whole.len() > 0 { return false }
+    for i in 0..a.a.len() {
+        let p = a.a[i]
+        let q = b.a[i]
+        if !same_p(p.p, q.p) || !same_p(p.i, q.i) || !same_p(p.o, q.o) || p.w != q.w || p.smooth != q.smooth || p.f != q.f || !same_p(p.t, q.t) || p.v != q.v { return false }
+    }
+    for i in 0..a.ws.len() { if a.ws[i].at != b.ws[i].at || a.ws[i].w != b.ws[i].w { return false } }
+    for i in 0..a.fs.len() { if a.fs[i].at != b.fs[i].at || a.fs[i].f != b.fs[i].f || !same_p(a.fs[i].t, b.fs[i].t) || a.fs[i].v != b.fs[i].v { return false } }
+    true
+}
+/// Whether a stroke has the lines of `s`.
+fn same_lines(s: Shape, o: Shape) -> bool {
+    if s.paths.len() != o.paths.len() { return false }
+    for k in 0..s.paths.len() { if !same_line(s.paths[k], o.paths[k]) { return false } }
+    same_rings(s.area, o.area) && same_rings(s.own, o.own)
+}
+/// The lines of an entry, and nothing else of it, also while it sleeps.
+fn App.lines_awake(a: App, id: u64) -> Shape {
+    let way: Vec<u64> = []
+    let at = id
+    while a.pool[at].asleep {
+        way.push(at)
+        at = a.pool[at].from ?? at
+    }
+    let s = Shape { paths: a.pool[at].sh.paths.clone(), area: a.pool[at].sh.area.clone(), own: a.pool[at].sh.own.clone() }
+    for k in 0..way.len() { s.map(a.pool[way[way.len() - 1 - k]].by) }
+    s
+}
+@inline @overflow(wrap) fn stir(h: u64, x: f32) -> u64 { (h ^ x.to_bits().to_u64()) * 1099511628211 }
+@inline fn stir_p(h: u64, p: P) -> u64 { stir(stir(h, p.x), p.y) }
+/// A number for the lines of a stroke, to see later that they are still the same. 0: these lines never sleep.
+@overflow(wrap) fn mark_lines(s: Shape) -> u64 {
+    let h: u64 = 14695981039346656037
+    for q in s.paths {
+        if q.whole.len() > 0 { return 0 }
+        h = (h ^ (q.a.len() * 4 + (if q.closed { 1 } else { 0 }))) * 1099511628211
+        for a in q.a {
+            h = stir_p(stir_p(stir_p(stir_p(h, a.p), a.i), a.o), a.t)
+            h = stir(stir(stir(h, a.w), a.f), a.v) ^ (if a.smooth { 7 } else { 0 })
+        }
+        for w in q.ws { h = stir(stir(h, w.at), w.w) }
+        for f in q.fs { h = stir(stir_p(stir(stir(h, f.at), f.f), f.t), f.v) }
+    }
+    for r in s.area { for p in r { h = stir_p(h, p) } }
+    for r in s.own { for p in r { h = stir_p(h, p) } }
+    h | 1
+}
+fn weight_of(s: Shape) -> u64 {
+    let n: u64 = 20
+    for q in s.paths { n += q.a.len() * 3 + q.ws.len() + q.fs.len() * 2 }
+    for r in s.area { n += r.len() }
+    for r in s.own { n += r.len() }
+    n
+}
+/// Entry `n` was just made from entry `id`. From now on only undo may need the old one.
+fn App.born(mut a: App, n: u64, id: u64) {
+    a.pool[n].from = .Some(id)
+    a.pool[n].by = Mat {}
+    a.pool[n].root = mark_lines(a.pool[id].sh)
+    a.pool[n].mark = a.pool[n].root
+    a.drowsy.push(id)
+}
+/// Entry `id` has the lines of the one it came from, moved by `m`. `sure`: they stay like that; while the hand still moves they don't.
+fn App.moved_by(mut a: App, id: u64, m: Mat, sure: bool) {
+    a.pool[id].by = m
+    a.pool[id].mark = if sure { mark_lines(a.pool[id].sh) } else { 0 }
+}
+/// Everything on the canvas has its lines again. Called wherever undo or redo brings entries back. All it is worked out from wakes up along the way:
+/// that is where undo goes next.
+pub fn App.wake(mut a: App) {
+    if a.naps == 0 { return }
+    for l in 0..a.doc.layers.len() { for k in 0..a.doc.layers[l].items.len() {
+        let id = a.doc.layers[l].items[k]
+        if a.pool[id].asleep { a.rouse(id) }
+    } }
+}
+fn App.rouse(mut a: App, id: u64) {
+    let way: Vec<u64> = []
+    let at = id
+    while a.pool[at].asleep {
+        way.push(at)
+        at = a.pool[at].from ?? at
+    }
+    let s = Shape { paths: a.pool[at].sh.paths.clone(), area: a.pool[at].sh.area.clone(), own: a.pool[at].sh.own.clone() }
+    for k in 0..way.len() {
+        let i = way[way.len() - 1 - k]
+        s.map(a.pool[i].by)
+        a.pool[i].sh.paths = s.paths.clone()
+        a.pool[i].sh.area = s.area.clone()
+        a.pool[i].sh.own = s.own.clone()
+        a.pool[i].asleep = false
+        a.pool[i].naps = 0
+        a.let_go_of(a.pool[i].from)
+        a.naps -= 1
+    }
+}
+/// One sleeper less depends on this entry.
+fn App.let_go_of(mut a: App, p: Option<u64>) { if p is .Some(q) { if a.pool[q].holds > 0 { a.pool[q].holds -= 1 } } }
+fn note_ids(d: Doc, mut on: Vec<bool>) { for l in d.layers {
+    for i in l.items { if i < on.len() { on[i] = true } }
+    for g in l.groups { for i in g.items { if i < on.len() { on[i] = true } } }
+} }
+fn note_all(v: [u64], mut on: Vec<bool>) { for i in v { if i < on.len() { on[i] = true } } }
+/// Lets one entry go to sleep, when its lines are really those of the one it came from.
+fn App.doze(mut a: App, i: u64) {
+    if a.pool[i].asleep || a.pool[i].free || a.pool[i].sh.paths.len() == 0 { return }
+    let .Some(p) = a.pool[i].from else { return }
+    // A place that is used again can come before the one it was made from; then it just stays awake.
+    // One that others already depend on stays awake too, or the way back to its lines would get longer than NAPS.
+    if p >= i || a.pool[p].free || a.pool[p].naps + 1 > NAPS || a.pool[i].holds > 0 { return }
+    let now = mark_lines(a.pool[i].sh)
+    // The one it was made from must still have the lines it had then.
+    let then = if a.pool[p].asleep { a.pool[p].mark } else { mark_lines(a.pool[p].sh) }
+    if now == 0 || a.pool[i].root == 0 || then != a.pool[i].root { return }
+    if a.pool[i].mark != 0 { if now != a.pool[i].mark { return } } else {
+        let s = a.lines_awake(p)
+        s.map(a.pool[i].by)
+        if !same_lines(s, a.pool[i].sh) { return }
+    }
+    a.pool[i].sh.paths = []
+    a.pool[i].sh.area = []
+    a.pool[i].sh.own = []
+    a.pool[i].asleep = true
+    a.pool[i].mark = now
+    a.pool[p].holds += 1
+    a.pool[i].naps = a.pool[p].naps + 1
+    a.naps += 1
+}
+/// What has to stay as it is: all on the canvas, what is picked, and what is still to be worked out.
+fn App.in_use(a: App) -> Vec<bool> {
+    let n = a.pool.len()
+    let here: Vec<bool> = Vec.filled(n, false)
+    note_ids(a.doc, mut here)
+    note_all(a.sel, mut here)
+    note_all(a.only, mut here)
+    note_all(a.hand.sel, mut here)
+    for i in a.raw { if i < n && a.pool[i].bare { here[i] = true } } // still to be worked out
+    for k in a.kin {
+        note_all([k.0], mut here)
+        note_all(k.1, mut here)
+    }
+    here
+}
+/// A little at a time while the hand rests: what only undo needs goes to sleep. When a few thousand entries have come, what nothing needs is freed.
+pub fn App.tidy(mut a: App) {
+    if a.drag != .None || a.lift.on || a.lift.rest || a.job.on || a.wet_busy || a.pen_live || a.placing.is_some() || a.arrive.on { return }
+    if a.drowsy_at >= a.drowsy.len() {
+        a.drowsy.clear()
+        a.drowsy_at = 0
+        let few = a.pool.len() / 4
+        if a.fresh_ents > (if few > 4000 { few } else { 4000 }) && a.now - a.busy_at > 2000.0 { a.free_lost() }
+        return
+    }
+    let here = a.in_use()
+    let left = TIDY
+    // The oldest first: each then depends on one that sleeps already, or stays awake for the next few.
+    while a.drowsy_at < a.drowsy.len() && left > 0 {
+        let i = a.drowsy[a.drowsy_at]
+        a.drowsy_at += 1
+        if i >= here.len() || here[i] { continue }
+        let w = weight_of(a.pool[i].sh)
+        left = if w < left { left - w } else { 0 }
+        a.doze(i)
+    }
+}
+/// All of it at once, for tests.
+pub fn App.tidy_now(mut a: App) {
+    let here = a.in_use()
+    a.drowsy.clear()
+    a.drowsy_at = 0
+    for i in 0..a.pool.len() { if !here[i] { a.doze(i) } }
+    a.free_lost()
+}
+/// Frees what no step of undo leads to any more, and nothing that is there was made from.
+fn App.free_lost(mut a: App) {
+    a.fresh_ents = 0
+    let n = a.pool.len()
+    let here = a.in_use()
+    let kept: Vec<bool> = Vec.filled(n, false)
+    for d in a.undo { note_ids(d, mut kept) }
+    for d in a.redo { note_ids(d, mut kept) }
+    note_ids(a.before, mut kept)
+    // Who sleeps needs the one it came from.
+    let k = n
+    while k > 0 {
+        k -= 1
+        if (here[k] || kept[k]) && a.pool[k].asleep { if a.pool[k].from is .Some(p) { kept[p] = true } }
+    }
+    for i in 0..n { if a.pool[i].from is .Some(p) { if !here[p] && !kept[p] { a.pool[i].from = .None } } }
+    for i in 0..n {
+        if here[i] || kept[i] || a.pool[i].free { continue }
+        if a.pool[i].asleep {
+            a.naps -= 1
+            a.let_go_of(a.pool[i].from)
+        }
+        if a.pool[i].mask is .Some(o) { if o < a.masks.len() && a.masks[o].users > 0 { a.masks[o].users -= 1 } }
+        if a.pool[i].cap > 0 { a.rooms.give(a.pool[i].start, a.pool[i].cap) }
+        // Its place among the colours of live oil goes to the next one here.
+        a.pool[i] = Ent { free: true, oil: a.pool[i].oil }
+        a.frees.push(i)
+    }
+}
+/// A place in the pool for a new entry.
+fn App.place(mut a: App, move s: Shape) -> u64 {
+    a.fresh_ents += 1
+    // A version of its own from the start: whoever remembers a number together with its version never takes the new one for the old.
+    a.made += 1
+    if (try a.frees.pop()).ok() is .Some(i) {
+        a.pool[i] = Ent { sh: move s, oil: a.pool[i].oil, ver: a.made }
+        return i
+    }
+    a.pool.push(Ent { sh: move s, ver: a.made })
+    a.pool.len() - 1
+}

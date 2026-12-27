@@ -1,0 +1,264 @@
+/// The water: nothing is lost, it stays inside the wet paper, it comes to rest, and it plays back the same.
+namespace drawslop
+
+fn wet_line(x0: f32, y0: f32, x1: f32, y1: f32, b: Brush) -> Vec<R> {
+    let q: Vec<S> = []
+    for i in 0..=40u64 { q.push(S { p: pt(mixf(x0, x1, i.to_f32() / 40.0), mixf(y0, y1, i.to_f32() / 40.0)), w: 1.0, f: 0.6 }) }
+    spine(q, b, false)
+}
+fn paint_in(q: Pool) -> f32 {
+    let n: f32 = 0.0
+    for k in 0..q.w * q.h { n += q.c[k * 4 + 3] }
+    n
+}
+fn seen_at(q: Pool, x: f32, y: f32) -> Col { q.at((std.f32.floor(x / q.cell).to_i64() - q.x).to_u64(), (std.f32.floor(y / q.cell).to_i64() - q.y).to_u64()) }
+pub test "water keeps its paint, mixes only through wet paper and comes to rest" {
+    let b = Brush { size: 60.0, min_size: 1.0, mode: MODE_WATER, smooth: 0.0 }
+    let q = Pool { cell: 3.0 }
+    let blue = Col { r: 0.14, g: 0.34, b: 0.72 }
+    let gold = Col { r: 0.95, g: 0.73, b: 0.1 }
+    q.stroke(wet_line(100.0, 100.0, 400.0, 100.0, b), b, blue, 0)
+    let far = seen_at(q, 130.0, 100.0)
+    assert far.b > far.r + 0.3 && far.a > 0.8
+    q.stroke(wet_line(300.0, 40.0, 300.0, 200.0, b), b, gold, 0)
+    let sum = paint_in(q)
+    let beside = seen_at(q, 262.0, 100.0)
+    let n: u64 = 0
+    while q.left > 0 && n < 1000 {
+        q.tick()
+        n += 1
+    }
+    assert n > 60 && n <= SETTLE
+    let after = paint_in(q)
+    assert std.f32.abs(after - sum) < sum * 0.001
+    // The blue next to the gold stroke has turned; blue far away has not; dry paper stays dry.
+    let turned = seen_at(q, 262.0, 100.0)
+    assert turned.b < beside.b - 0.02
+    assert std.f32.abs(seen_at(q, 130.0, 100.0).b - far.b) < 0.01
+    assert seen_at(q, 200.0, 160.0).a == 0.0
+    // Where they cross it is green.
+    let mid = seen_at(q, 300.0, 100.0)
+    assert mid.g > mid.r && mid.g > mid.b - 0.04
+}
+pub test "the same strokes make the same water" {
+    let b = Brush { size: 40.0, min_size: 1.0, mode: MODE_WATER }
+    let one = Pool { cell: 3.0 }
+    let two = Pool { cell: 3.0 }
+    // The second grid starts elsewhere and grows, which must not matter.
+    two.fit(pt(-400.0, -300.0), pt(-390.0, -290.0))
+    let red = Col { r: 0.8, g: 0.1, b: 0.1 }
+    let l = wet_line(20.0, 30.0, 220.0, 60.0, b)
+    let k = wet_line(120.0, 0.0, 120.0, 120.0, b)
+    for q in 0..2u64 {
+        let p = if q == 0 { one.clone() } else { two.clone() }
+        p.stroke(l, b, red, 12)
+        for _ in 0..30u64 { p.tick() }
+        p.stroke(k, b, Col { r: 0.1, g: 0.2, b: 0.8 }, 9)
+        while p.left > 0 { p.tick() }
+        if q == 0 { one = move p } else { two = move p }
+    }
+    for i in 0..12u64 { for j in 0..5u64 {
+        let c = seen_at(one, 25.0 + i.to_f32() * 17.0, 20.0 + j.to_f32() * 13.0)
+        let d = seen_at(two, 25.0 + i.to_f32() * 17.0, 20.0 + j.to_f32() * 13.0)
+        assert std.f32.abs(c.r - d.r) < 0.02 && std.f32.abs(c.b - d.b) < 0.02 && std.f32.abs(c.a - d.a) < 0.02
+    } }
+}
+pub test "colours mix as they do in Fresco" {
+    // blue then yellow, yellow then blue, blue then red, green then yellow, red then green: what Fresco painted
+    let ink: [Col; 4] = [rgb(0x2657ba), rgb(0xf2b91a), rgb(0xdc322c), rgb(0x27984f)]
+    let pair: [u64; 10] = [0, 1, 1, 0, 0, 2, 3, 1, 2, 3]
+    let want: [u32; 5] = [0x618976, 0x9ca74a, 0x6c4a8b, 0x7aa43d, 0xb0553e]
+    for k in 0..5u64 {
+        let a = to_pig(ink[pair[k * 2]])
+        let b = to_pig(ink[pair[k * 2 + 1]])
+        let c = from_pig([mixf(a[0], b[0], 0.35), mixf(a[1], b[1], 0.35), mixf(a[2], b[2], 0.35)])
+        let w = rgb(want[k])
+        assert std.f32.abs(c.r - w.r) < 0.05 && std.f32.abs(c.g - w.g) < 0.05 && std.f32.abs(c.b - w.b) < 0.05
+    }
+    let g = from_pig(to_pig(rgb(0x3399cc)))
+    assert std.f32.abs(g.r - 0.2) < 0.01 && std.f32.abs(g.g - 0.6) < 0.01 && std.f32.abs(g.b - 0.8) < 0.01
+}
+pub test "the newest part of a ribbon that crosses itself is drawn first, so it ends up on top" {
+    let q: Vec<S> = []
+    for i in 0..=20u64 { q.push(S { p: pt(i.to_f32() * 10.0, 0.0), w: 1.0, f: 0.5 }) }
+    let m = Mesh {}
+    stroke_mesh(mut m, q, Brush { size: 10.0, min_size: 1.0 }, false, 0, 1, [])
+    let n = m.v.len()
+    assert n % 3 == 0 && m.v[0].t > 0.9 && m.v[n - 1].t < 0.1
+    let u = Mesh {}
+    stroke_mesh(mut u, q, Brush { size: 10.0, min_size: 1.0, under: true }, false, 0, 1, [])
+    assert u.v.len() == n && u.v[0].t < 0.1 && u.v[n - 1].t > 0.9
+}
+pub test "a wet outline has no gaps between its pieces, also far from the canvas corner" {
+    let q: Vec<S> = []
+    for i in 0..200u64 { q.push(S { p: pt(9000.0 + i.to_f32() * 3.0, 7000.0 + std.f32.sin(i.to_f32() * 0.03) * 90.0), w: 1.0, f: 0.6 }) }
+    let b = Brush { size: 90.0, min_size: 1.0, mode: MODE_WATER }
+    let m = Mesh {}
+    wet_mesh(mut m, q, b, false, 0)
+    let r = spine(q, b, false)
+    let bare: u64 = 0
+    for n in 0..240u64 {
+        // Points spread over the inside of the stroke, most of them near its outer rim.
+        let e = r[(10 + n * 7 % 180)]
+        let side: f32 = if n % 2 == 0 { 1.0 } else { -1.0 }
+        let p = e.p.add(e.d.perp().mul(side * e.h * (0.6 + 0.38 * rand01(n)))).add(e.d.mul(rand01(n + 999) * 3.0))
+        let hit = false
+        for k in 0..m.segs[0].count - 1 {
+            if hit || m.v[k].w < 0.5 { continue }
+            if inside([pt(m.v[k].u, m.v[k].v), pt(m.v[k].x, m.v[k].y), pt(m.v[k + 1].x, m.v[k + 1].y)], p) { hit = true }
+        }
+        if !hit { bare += 1 }
+    }
+    assert bare == 0
+}
+pub test "the exact eraser is a clearing stroke, and the painting brush comes back afterwards" {
+    let b = rubber(40.0)
+    assert b.dab.tool == 3 && b.dab.stroke_blend() == 17 && b.min_size == 1.0
+    let a = App {}
+    a.brush = Brush { size: 12.0 }
+    a.own_brush = a.brush
+    a.lent = true
+    a.brush = b
+    a.take_back()
+    assert a.brush.size == 12.0 && !a.lent
+    a.take_back()
+    assert a.brush.size == 12.0
+}
+/// How much of a hand's shake is left in a line drawn from left to right, as a share: 1 = all of it.
+fn shake_left(smooth: f32, speed: f32) -> f32 {
+    let b = Brush { smooth: smooth, min_size: 1.0 }
+    let k = Ink {}
+    let n: u64 = 480
+    let raw: f32 = 0.0
+    for i in 0..n {
+        let t = i.to_f32() * 4.1667
+        let j = std.f32.sin(t * 0.0565) * 4.0 + std.f32.sin(t * 0.0817 + 1.0) * 2.5
+        let r = Raw { p: pt(t * speed, 100.0 + j), w: 0.5, t: t }
+        if i == 0 { k.begin(r, b, true) } else { k.add(r, b, true, 0.0, 1.0) }
+        raw += j * j / n.to_f32()
+    }
+    k.finish(b)
+    let left: f32 = 0.0
+    let c: f32 = 0.0
+    for s in k.pts { if s.p.x > 200.0 * speed && s.p.x < 1750.0 * speed {
+        left += (s.p.y - 100.0) * (s.p.y - 100.0)
+        c += 1.0
+    } }
+    std.f32.sqrt(left / fmax(c, 1.0) / raw)
+}
+test "the top of the smoothing slider calms a shaking hand, slow or fast" {
+    for speed in [0.2f32, 0.8f32, 2.0f32] {
+        let low = shake_left(0.35, speed)
+        let mid = shake_left(0.7, speed)
+        let top = shake_left(1.0, speed)
+        let note = "shake left at speed $speed: 35% $low, 70% $mid, 100% $top"
+        assert note.len() > 0 && top < 0.06 && mid < low && mid < 0.6
+    }
+}
+/// The water as it was first written, cell by cell: whatever is made faster has to give the very same numbers.
+fn plain_tick(mut q: Pool) {
+    if q.left == 0 { return }
+    q.left -= 1
+    let w = q.w
+    let x0 = q.ax
+    let y0 = q.ay
+    let x1 = q.bx
+    let y1 = q.by
+    for _ in 0..ROUNDS {
+        // Each pair of neighbours trades once per round, one half of the pairs after the other: nothing is lost and nothing overshoots.
+        for odd in 0..2u64 { for j in y0..y1 {
+            let i = x0 + (x0 + odd) % 2
+            while i + 1 < x1 {
+                plain_trade(mut q, j * w + i, j * w + i + 1)
+                i += 2
+            }
+        } }
+        for odd in 0..2u64 {
+            let j = y0 + (y0 + odd) % 2
+            while j + 1 < y1 {
+                for i in x0..x1 { plain_trade(mut q, j * w + i, (j + 1) * w + i) }
+                j += 2
+            }
+        }
+    }
+    // Forget the parts that have come to rest.
+    let nx0 = x1
+    let ny0 = y1
+    let nx1: u64 = 0
+    let ny1: u64 = 0
+    for j in y0..y1 { for i in x0..x1 {
+        let v = q.lively[j * w + i] * FADE
+        if v < 0.012 { v = 0.0 }
+        q.lively[j * w + i] = v
+        if v > 0.0 {
+            if i < nx0 { nx0 = i }
+            if i >= nx1 { nx1 = i + 1 }
+            if j < ny0 { ny0 = j }
+            ny1 = j + 1
+        }
+    } }
+    if nx1 == 0 { q.left = 0 } else {
+        // Water moves a few cells per tick at most.
+        let pad: u64 = 7
+        q.ax = if nx0 > pad { nx0 - pad } else { 0 }
+        q.ay = if ny0 > pad { ny0 - pad } else { 0 }
+        q.bx = if nx1 + pad < w { nx1 + pad } else { w }
+        q.by = if ny1 + pad < q.h { ny1 + pad } else { q.h }
+    }
+    if q.left == 0 { for v in 0..q.lively.len() { q.lively[v] = 0.0 } }
+}
+fn plain_trade(mut q: Pool, a: u64, b: u64) {
+    let la = q.lively[a]
+    let lb = q.lively[b]
+    let l = la + lb
+    if l < 0.006 { return }
+    if q.wet[a] <= 0.0 || q.wet[b] <= 0.0 { return }
+    // Water itself evens out faster than paint and wakes up wet paper around it.
+    let m = (la - lb) * 0.3
+    q.lively[a] = la - m
+    q.lively[b] = lb + m
+    let k = fmin(l * 0.5, 1.0) * 0.38 * (q.ease[a] + q.ease[b])
+    for z in 0..4u64 {
+        let d = (q.c[a * 4 + z] - q.c[b * 4 + z]) * k
+        q.c[a * 4 + z] -= d
+        q.c[b * 4 + z] += d
+    }
+}
+pub test "faster water gives the very same numbers" {
+    let b = Brush { size: 40.0, min_size: 1.0, mode: MODE_WATER }
+    for z in 0..3u64 {
+        let one = Pool { cell: 3.0 }
+        one.fit(pt(-300.0, -200.0), pt(420.0 + z.to_f32() * 3.0, 380.0))
+        one.stroke(wet_line(20.0 + z.to_f32() * 3.0, 30.0, 280.0, 200.0, b), b, Col { r: 0.8, g: 0.1, b: 0.1 }, 5)
+        one.stroke(wet_line(120.0, 0.0, 120.0, 160.0, b), b, Col { r: 0.1, g: 0.2, b: 0.8 }, 3)
+        let two = one.clone()
+        for n in 0..200u64 {
+            one.tick()
+            plain_tick(mut two)
+            assert one.left == two.left && one.ax == two.ax && one.ay == two.ay && one.bx == two.bx && one.by == two.by
+            if n % 20 != 0 { continue }
+            for k in 0..one.c.len() { assert one.c[k] == two.c[k] }
+            for k in 0..one.lively.len() { assert one.lively[k] == two.lively[k] }
+        }
+    }
+}
+pub test "only what changed is painted again, and nothing is missed" {
+    provide { Host, std.sys.Host } {
+        let b = Brush { size: 60.0, min_size: 1.0, mode: MODE_WATER }
+        let a = App { wets: [Wet {}] }
+        a.wets[0].pool.cell = 3.0
+        a.wets[0].pool.stroke(wet_line(100.0, 100.0, 400.0, 160.0, b), b, Col { r: 0.14, g: 0.34, b: 0.72 }, 0)
+        a.send_water(0)
+        a.wets[0].pool.stroke(wet_line(300.0, 90.0, 320.0, 190.0, b), b, Col { r: 0.95, g: 0.73, b: 0.1 }, 0)
+        for n in 0..60u64 {
+            a.wets[0].pool.tick()
+            a.send_water(0)
+            let w = a.wets[0].pool.w
+            let h = a.wets[0].pool.h
+            let all: Vec<u8> = Vec.filled(w * h * 4, 0)
+            a.wets[0].pool.pixels(a.pig, mut all, 0, 0, w, h)
+            // Cells that dried out of reach keep an old colour under no cover: only what shows counts.
+            for k in 0..w * h { assert all[k * 4 + 3] == a.wets[0].px[k * 4 + 3] && (all[k * 4 + 3] == 0 || all[k * 4] == a.wets[0].px[k * 4] && all[k * 4 + 1] == a.wets[0].px[k * 4 + 1] && all[k * 4 + 2] == a.wets[0].px[k * 4 + 2]) }
+        }
+    }
+}

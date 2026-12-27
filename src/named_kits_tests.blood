@@ -1,0 +1,78 @@
+namespace drawslop
+
+test "the illustrators' brushes sit in the media that were there, and searching a name finds them" {
+    let a = App {}
+    a.presets = presets()
+    a.place_brushes()
+    let old: Vec<u64> = []
+    for i in 0..a.presets.len() { if !a.presets[i].name.starts_with("Story ") && !a.presets[i].name.starts_with("Poster ") { old.push(a.placed[i]) } }
+    for q in named_brushes() {
+        let m = medium_of(q, "")
+        assert m == q.med && old.contains(m)
+        let n: u64 = 0
+        for p in a.presets { if p.name == q.name { n += 1 } }
+        assert n == 1
+    }
+    let hunt: [(str, u64); 2] = [(kit_shown("Story ").trim(), 7), (kit_shown("Poster ").trim(), 12)]
+    for h in hunt {
+        a.query = std.text.ascii_lower_str(h.0)
+        a.list_brushes()
+        assert a.rows.len() == h.1
+    }
+}
+/// How wide a stroke of the line brush is at a share of its length, 1 being its full width.
+priv fn wide_at(b: Brush, len: f32, u: f32) -> f32 {
+    let q: Vec<S> = []
+    for i in 0..=400u64 { q.push(S { p: pt(i.to_f32() / 400.0 * len, 0.0), w: 1.0, f: 0.7 }) }
+    let best: f32 = 0.0
+    let off: f32 = 1.0e9
+    for r in spine(q, b, false) { if std.f32.abs(r.s - u * len) < off {
+        off = std.f32.abs(r.s - u * len)
+        best = r.h / (b.size * 0.5)
+    } }
+    best
+}
+test "the story line tapers as measured in videos: 6.5 widths long, and all the way in a short stroke" {
+    let b = named_brushes()[0].b
+    // A straight line 45 widths long.
+    let long = b.size * 45.0
+    assert std.f32.abs(wide_at(b, long, 12.0 / 340.0) - 0.39) < 0.06
+    assert std.f32.abs(wide_at(b, long, 24.0 / 340.0) - 0.67) < 0.06
+    assert wide_at(b, long, 0.17) > 0.99 && wide_at(b, long, 0.83) > 0.99
+    // The stroke in Fresco's settings panel, 11 widths long.
+    let short = b.size * 11.0
+    assert std.f32.abs(wide_at(b, short, 0.25) - 0.78) < 0.06 && std.f32.abs(wide_at(b, short, 0.75) - 0.76) < 0.06
+    assert wide_at(b, short, 0.5) > 0.99
+}
+test "strokes of Riso in one colour share their holes, so going over it again is no darker" {
+    let n: u64 = 0
+    for q in presets() { if q.name == "Poster Riso" {
+        n += 1
+        assert q.b.one_grain && new_lie(q.b, pt(40.0, 90.0), 0.37).len() == 0
+    } }
+    assert n == 1
+}
+test "stars, sizes and own names from before the kits had neutral names find the same brush" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        // Every number belongs to one brush that is there, and none is there twice.
+        let v = named_brushes()
+        assert v.len() == KIT_KEYS.len()
+        for i in 0..v.len() { assert (KIT_KEYS[i].split_once("|") ?? return).after == v[i].name }
+        for q in v { 
+            let n: u64 = 0
+            for p in presets() { if p.name == q.name { n += 1 } }
+            assert n == 1 && kit_now(q.name) == q.name }
+        let a = desk_of("kits")
+        a.presets = presets()
+        a.place_brushes()
+        let old = "Story Line"
+        assert kit_now(old) == "Story Line"
+        let key = "*$NUMB$old"
+        let kept = Shelf { fav: [key.clone(), "*${NUMB}Pencil"], recent: [key.clone()], hands: [Hand { key: key.clone(), size: 77.0, op: 0.5 }], names: [Called { key: key.clone(), label: "My line" }] }
+        let _ = try std.sys.Fs.write_atomic("${a.data}/shelf.json", std.json.encode(kept))
+        a.load_shelf()
+        let .Some(i) = a.brush_at("*${NUMB}Story Line") else { assert false; return }
+        assert a.preset == i && a.held == a.key_of(i) && a.brush.size == 77.0 && shown_name(a.presets[i]) == "My line"
+        assert a.shelf.fav.contains(a.key_of(i)) && a.shelf.fav.contains("*${NUMB}Pencil") && a.shelf.fav.len() == 2
+    }
+}

@@ -1,0 +1,162 @@
+/// What cuts strokes in the Illustrator file: areas, paint below, layers they are clipped to, erasers.
+namespace drawslop
+
+priv fn mask_page() -> App needs { Host } {
+    let a = App {}
+    a.presets = presets()
+    a.sync_dirty()
+    a.reset()
+    a
+}
+priv fn mask_ink(y: f32) -> Shape { Shape { paths: [Path { a: [corner_at(pt(100.0, y)), corner_at(pt(500.0, y))] }], brush: Brush { size: 10.0, min_size: 1.0 } } }
+priv fn mask_box(x: f32, y: f32, w: f32, h: f32) -> Vec<P> { corners4(pt(x, y), pt(x + w, y + h)) }
+priv fn mask_block(c: Col) -> Shape { Shape { paths: [poly_path(mask_box(100.0, 50.0, 400.0, 200.0))], fill: true, stroke: false, fc: c } }
+priv fn mask_words(mut a: App) -> str needs { Host, std.tasks.Tasks, std.sys.Fs } {
+    let set = ExportSet { kind: OUT_AI, paper: false }
+    let j = a.pens_begin(set)
+    while a.pens_step(mut j) {}
+    let o = std.bytes.Bytes.new()
+    for q in a.stroke_blocks(j, set, a.export_area(set), a.doc.w, a.doc.h) { o.push_bytes(inflated(q)) }
+    o.to_str() ?? ""
+}
+priv fn mask_count(s: str, q: str) -> u64 { s.split(q).len() - 1 }
+
+test "neighbours in the same area share one clipping group, and holes stay holes" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = mask_page()
+        let hole = mask_box(250.0, 80.0, 40.0, 40.0)
+        hole.reverse()
+        let ring: Vec<Vec<P>> = [mask_box(200.0, 50.0, 200.0, 200.0), hole]
+        for y in [100.0f32, 110.0, 120.0] { let _ = a.add(Shape { area: ring.clone(), ..mask_ink(y) }) }
+        let _ = a.add(Shape { area: [mask_box(200.0, 50.0, 100.0, 100.0)], ..mask_ink(130.0) })
+        let w = mask_words(mut a)
+        assert mask_count(w, "\nq\n") == 2 && mask_count(w, "\nQ\n") == 2 && mask_count(w, "\nW\n") == 3 && mask_count(w, "%_/Mask :") == 0
+    }
+}
+test "an area is as wide in the file as it is in the app" {
+    let s = Shape { area: [mask_box(200.0, 50.0, 200.0, 200.0)], grow: 4.0 }
+    let w = AiFile {}
+    let v = w.area_cut(s)
+    let b = bounds(rings(Shape { paths: v.clone() }, 0.05))
+    assert v.len() == 1 && std.f32.abs(b.0.x - 196.0) < 0.2 && std.f32.abs(b.1.y - 254.0) < 0.2
+    // Rings that turn the other way round give the same.
+    let r = mask_box(200.0, 50.0, 200.0, 200.0)
+    r.reverse()
+    let c = bounds(rings(Shape { paths: w.area_cut(Shape { area: [r], grow: 4.0 }) }, 0.05))
+    assert c.0.dist(b.0) < 0.1 && c.1.dist(b.1) < 0.1
+}
+test "strokes on solid paint are cut by its outline, on see-through or rubbed out paint by a mask" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = mask_page()
+        let _ = a.add(mask_block(Col { r: 1.0, a: 1.0 }))
+        for y in [100.0f32, 120.0] { let _ = a.add(Shape { atop: true, ..mask_ink(y) }) }
+        let w = mask_words(mut a)
+        assert mask_count(w, "\nq\n") == 1 && mask_count(w, "\nQ\n") == 1 && mask_count(w, "%_/Mask :") == 0
+        let b = mask_page()
+        let _ = b.add(mask_block(Col { r: 1.0, a: 0.5 }))
+        for y in [100.0f32, 120.0] { let _ = b.add(Shape { atop: true, ..mask_ink(y) }) }
+        let v = mask_words(mut b)
+        assert mask_count(v, "\nq\n") == 0 && mask_count(v, "%_/Mask :") == 1
+        let c = mask_page()
+        let _ = c.add(mask_block(Col { r: 1.0, a: 1.0 }))
+        let _ = c.add(Shape { brush: Brush { size: 30.0, min_size: 1.0, mode: MODE_DAB, dab: Dab { tool: 3 } }, ..mask_ink(100.0) })
+        let _ = c.add(Shape { atop: true, ..mask_ink(102.0) })
+        // One for the eraser, and one that keeps what comes after it out of the rubbed out place.
+        assert mask_count(mask_words(mut c), "%_/Mask :") == 2
+    }
+}
+test "in a mask brushes keep every tone of their artwork, also those that repeat or scatter" {
+    let q = Path { a: [corner_at(pt(0.0, 0.0)), corner_at(pt(100.0, 0.0))] }
+    let r = paint_run(q, Brush { size: 10.0, min_size: 1.0 })
+    let bit = AiBit { q: [poly_path(mask_box(2.0, -2.0, 6.0, 4.0))], op: 0.3 }
+    let k = AiKind { how: LIVE_ART, bits: [bit.clone(), AiBit { op: 0.6, ..bit.clone() }], long: 10.0, tall: 5.0, half: 5.0 }
+    let v = seen_art(k, r, 0.5)
+    assert v.len() == 2 && v[0].1 == 0.3 && v[1].1 == 0.6 && std.f32.abs(v[0].0[0].a[0].p.x - 20.0) < 1.0
+    // Ten times ten long; and a print every ten.
+    assert seen_art(AiKind { how: LIVE_PATTERN, bits: [bit.clone()], ..k.clone() }, r, 0.5)[0].0.len() == 10
+    assert seen_art(AiKind { how: LIVE_SCATTER, bits: [bit.clone()], gap: 1.0, ..k.clone() }, r, 0.5).len() == 11
+}
+test "a smudge that takes paint away leaves every group closed" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = mask_page()
+        let one = a.add(mask_block(Col { r: 1.0, a: 1.0 }))
+        let two = a.add(mask_ink(100.0))
+        let j = a.pens_begin(ExportSet { kind: OUT_AI, paper: false })
+        while a.pens_step(mut j) {}
+        j.smears.insert(two, Smear { takes: true })
+        let w = AiFile {}
+        a.put_span(mut w, j, 0, [one, two], 0, 2, [], false)
+        let s = "\n${w.o.to_str() ?? ""}"
+        let open: i64 = 0
+        for l in s.split("\n") { if l == "u" { open += 1 } else { if l == "U" { open -= 1 } } }
+        assert open == 0
+    }
+}
+test "brushes that look different are different brushes, whatever they are called, and size or pressure make no difference" {
+    let b = Brush { size: 20.0, look: Look { mat: 2 } }
+    assert look_key(b) == look_key(Brush { size: 55.0, opacity: 0.4, min_size: 0.9, taper_in: 2.0, ..b })
+    assert look_key(b) != look_key(Brush { round: 0.3, ..b }) && look_key(b) != look_key(Brush { look: Look { mat: 2, soft: 0.5 }, ..b })
+}
+test "the width of paint is measured, not promised" {
+    // A line of 200 long with paint 5 to either side, for a brush that says 10.
+    let z = Shot { px: Vec.filled(200 * 40 * 4, 0), w: 200, h: 40, x: 0.0, y: -20.0, k: 1.0 }
+    for y in 15..25u64 { for x in 0..200u64 { z.px[(y * 200 + x) * 4 + 3] = 255 } }
+    let r: Vec<R> = [R { p: pt(0.0, 0.0), d: pt(1.0, 0.0), h: 10.0 }, R { p: pt(200.0, 0.0), d: pt(1.0, 0.0), h: 10.0, s: 200.0 }]
+    let v = true_widths(z, r)
+    assert v.len() > 1 && std.f32.abs(mean_width(v) - 0.5) < 0.03
+    assert std.f32.abs(true_run(r, v, 1.0)[0].h - 5.0) < 0.3
+}
+test "a scribble lies over itself, a gentle line does not" {
+    let b = Brush { size: 30.0, min_size: 1.0 }
+    let zig = Path { a: [corner_at(pt(0.0, 0.0)), corner_at(pt(200.0, 8.0)), corner_at(pt(0.0, 16.0)), corner_at(pt(200.0, 24.0))] }
+    assert over_itself(paint_run(zig, b)) > 0.6
+    assert over_itself(paint_run(Path { a: [corner_at(pt(0.0, 0.0)), corner_at(pt(300.0, 0.0)), corner_at(pt(400.0, 200.0))] }, b)) < 0.05
+}
+test "textured erasers over one another have their own part of what they took, and each is a live line that can be moved" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = mask_page()
+        let rough = Brush { size: 60.0, min_size: 1.0, mode: MODE_DAB, dab: Dab { tool: 3, main: Tip { grain: 3, depth: 0.8 } } }
+        let _ = a.add(mask_ink(100.0))
+        let ids: Vec<u64> = []
+        for y in [96.0f32, 100.0, 104.0] { ids.push(a.add(Shape { brush: rough, ..mask_ink(y) })) }
+        let set = ExportSet { kind: OUT_AI, paper: false }
+        let j = a.pens_begin(set)
+        assert j.wipes.len() == 1 && j.wipes[0] == ids && j.bake.len() == 0
+        for i in ids { j.looks.insert(i, [AiBit { q: [poly_path(mask_box(100.0, 80.0, 300.0, 40.0))], op: 0.5 }]) }
+        let w = AiFile {}
+        a.put_items(mut w, j, 0)
+        let s = w.o.to_str() ?? ""
+        // No object besides them: what is seen is the look of each, and goes when that is drawn anew.
+        assert mask_count(s, "Erased_together") == 0 && mask_count(s, "\n%_N\n") == 3
+        // Where they could not be looked at, each is by itself.
+        assert j.wiped_alone(ids) && j.bake == ids
+    }
+}
+test "dots lie as far apart in the file as in the app" {
+    let b = Brush { mode: MODE_STAMP, size: 20.0, min_size: 1.0, spacing: 1.5 }
+    let v = marks_of(Shape { brush: b, paths: [Path { a: [corner_at(pt(0.0, 0.0)), corner_at(pt(800.0, 0.0))] }] }, [])
+    assert v.len() > 20 && std.f32.abs(print_step(b, v, pt(1.0, 0.0), 800.0) - 30.0) < 0.01
+    assert std.f32.abs((v[v.len() - 1].p.x - v[0].p.x) / (v.len() - 1).to_f32() - 30.0) < 0.1
+}
+test "the parts of erasers laid over each other take away just what all did together" {
+    // Three over the same ten places, the third not as far, and weaker.
+    let v: Vec<Rub> = [Rub { id: 1, w: 10, h: 1, a: [255, 200, 200, 180, 100, 60, 0, 0, 20, 0] }, Rub { id: 2, w: 10, h: 1, a: [255, 200, 120, 60, 90, 60, 80, 0, 0, 0] }, Rub { id: 3, x: 4, w: 3, h: 1, a: [80, 50, 10] }]
+    let all: Vec<u8> = []
+    for i in 0..10u64 {
+        let left: f32 = 1.0
+        for r in v { if i >= r.x && i < r.x + r.w { left *= 1.0 - r.a[i - r.x].to_f32() / 255.0 } }
+        all.push(((1.0 - left) * 255.0 + 0.5).to_u8())
+    }
+    let m = rub_shares(all, 10, 1, v, 0)
+    for i in 0..10u64 {
+        let left: f32 = 1.0
+        let some: u64 = 0
+        for k in 0..3u64 { if i >= v[k].x && i < v[k].x + v[k].w {
+            left *= 1.0 - m[k][i - v[k].x].to_f32() / 255.0
+            if m[k][i - v[k].x] > 0 { some += 1 }
+        } }
+        assert std.f32.abs((1.0 - left) * 255.0 - all[i].to_f32()) < 3.0 && some <= 2
+    }
+    // Who hardly takes anything beside a strong one has no part there; who took all still takes all.
+    assert m[1][3] == 0 && m[0][0] == 255 && m[1][0] == 255 && m[0][8] == 20
+}

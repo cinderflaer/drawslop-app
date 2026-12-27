@@ -1,0 +1,89 @@
+/// Tips and papers as the graphics card wants them. Working one out needs nothing of the app, so it can be done on any core.
+namespace drawslop
+
+/// A tile to be made. how: 0 one that is made in the old way, on the spot; 1 a paper of the app's own, 2 a paper from a picture, 3 a tip pixel for pixel, 4 a round one of a hardness, 5 any other tip.
+pub struct Batter { how: u64 = 0, w: Want = Want {}, q: Drawn = Drawn {}, raw: Vec<u8> = [] }
+pub struct Baked { w: u64 = 0, h: u64 = 0, px: Vec<u8> = [] }
+
+pub fn cook(t: Batter) -> Baked {
+    match t.how {
+        1 => Baked { w: TILE, h: TILE, px: grain_draw(t.w.key) }
+        2 => {
+            let .Some(p) = t.q.pic else { return Baked {} }
+            let z = p.size()
+            let px = px_of(p, t.raw)
+            if px.len() == z.0 * z.1 { Baked { w: z.0, h: z.1, px: guided(px, z.0, z.1) } } else { Baked {} }
+        }
+        3 => {
+            let e = exact_of(t.q, t.raw)
+            let q = tip_layers(e.0, e.1, e.2)
+            Baked { w: q.1, h: q.2, px: move q.0 }
+        }
+        4 | 5 => {
+            let v = if t.how == 4 { hard_tone((t.w.key - HARD_KEY).to_f32()) } else { tone_of(t.q, t.raw) }
+            Baked { w: v.n, h: v.n, px: tip_tile(v) }
+        }
+        // The small ones for the brush lists.
+        6 => Baked { w: 128, h: 128, px: tip_tile(Tone { n: 128, v: tip_draw_at(t.w.key - LITTLE, 128) }) }
+        7 => Baked { w: 256, h: 256, px: grain_draw_at(t.w.key - LITTLE, 2) }
+        _ => Baked {}
+    }
+}
+/// Gathers what a tile is made from.
+fn App.batter(a: App, w: Want) -> Batter needs { std.sys.Fs } {
+    if w.key >= LITTLE {
+        let k = w.key - LITTLE
+        return Batter { how: if w.kind == 1 && k < USER_GRAIN { 7 } else { if w.kind == 0 && k < USER_TIP { 6 } else { 0 } }, w: w }
+    }
+    if w.kind == 1 {
+        if w.key < USER_GRAIN { return Batter { how: 1, w: w } }
+        if w.key - USER_GRAIN >= a.grains.len() { return Batter { how: 9, w: w } }
+        let p = a.grains[w.key - USER_GRAIN].clone()
+        let raw = pic_raw(p, a.data)
+        return Batter { how: 2, w: w, q: Drawn { pic: .Some(p) }, raw: move raw }
+    }
+    if w.key >= PS_KEY { return Batter { how: 3, w: w, q: a.pic_of(w.key - PS_KEY), raw: a.raw_of_tip(w.key - PS_KEY) } }
+    if w.key >= HARD_KEY { return Batter { how: 4, w: w } }
+    Batter { how: 5, w: w, q: a.pic_of(w.key), raw: a.raw_of_tip(w.key) }
+}
+/// Has these tiles made on the other thread.
+fn App.to_oven(mut a: App, all: Vec<Want>) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    let v: Vec<Batter> = []
+    for w in all {
+        let t = a.batter(w)
+        if t.how == 0 { a.little_tile(w) } else { v.push(move t) }
+    }
+    if v.len() == 0 { return }
+    a.arrive.oven += 1
+    a.arrive.jobs.push(.Bake { v: move v })
+}
+/// Hands a finished tile to the graphics card, unless its place has gone to another one meanwhile.
+fn App.serve(mut a: App, t: Batter, q: Baked) needs { Host } {
+    if q.px.len() == 0 || (if t.w.kind == 0 { a.tip_at[t.w.slot].key } else { a.grain_at[t.w.slot].key }) != t.w.key { return }
+    let _ = Host.tile(t.w.kind.to_u32(), t.w.slot.to_u32(), q.w.to_u32(), q.h.to_u32(), q.px)
+    // The drawing itself never shows the small ones.
+    if !a.opening && !t.w.hand && t.w.key < LITTLE { a.touch() }
+}
+/// Makes these tiles and hands them over. More than one are made side by side, a few at a time to stay small.
+pub fn App.bake_all(mut a: App, all: Vec<Want>) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    a.frames = 3
+    let at: u64 = 0
+    while at < all.len() {
+        let v: Vec<Batter> = []
+        while at < all.len() && v.len() < 8 {
+            let w = all[at]
+            at += 1
+            // The place may have gone to another tile while this one waited.
+            if (if w.kind == 0 { a.tip_at[w.slot].key } else { a.grain_at[w.slot].key }) != w.key { continue }
+            v.push(a.batter(w))
+        }
+        let done: Vec<Baked> = if v.len() == 1 { [cook(v[0])] } else { std.tasks.par_map_dynamic(v, 1, { t => cook(t) }) }
+        for i in 0..v.len() {
+            if v[i].how == 0 {
+                a.little_tile(v[i].w)
+                continue
+            }
+            if done[i].px.len() > 0 { let _ = Host.tile(v[i].w.kind.to_u32(), v[i].w.slot.to_u32(), done[i].w.to_u32(), done[i].h.to_u32(), done[i].px) }
+        }
+    }
+}

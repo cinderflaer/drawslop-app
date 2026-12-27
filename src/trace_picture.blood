@@ -1,0 +1,78 @@
+/// "Exact" in the vector export: a layer with soft or textured paint goes in as one sharp picture with see-through parts,
+/// a layer of clean shapes stays shapes. Every layer is still an object of its own.
+namespace drawslop
+
+fn crc_table() -> Vec<u32> {
+    let t: Vec<u32> = []
+    for n in 0..256u32 {
+        let c = n
+        for _ in 0..8u64 { c = if c & 1 == 1 { 0xedb88320u32 ^ (c >> 1) } else { c >> 1 } }
+        t.push(c)
+    }
+    t
+}
+fn put_u32(mut o: Vec<u8>, v: u32) { for k in [24u32, 16, 8, 0] { o.push(((v >> k) & 255).to_u8()) } }
+fn put_chunk(mut o: Vec<u8>, name: [u8; 4], body: [u8], t: [u32]) {
+    put_u32(mut o, body.len().to_u32())
+    let from = o.len()
+    for b in name { o.push(b) }
+    for b in body { o.push(b) }
+    let c = 0xffffffffu32
+    for i in from..o.len() { c = t[((c ^ o[i].to_u32()) & 255).to_u64()] ^ (c >> 8) }
+    put_u32(mut o, c ^ 0xffffffffu32)
+}
+/// A PNG of a painted piece.
+pub fn png_of(s: Shot) -> Vec<u8> {
+    let raw: Vec<u8> = Vec.with_capacity((s.w * 4 + 1) * s.h)
+    let up: Vec<u8> = Vec.filled(s.w * 4, 0)
+    let now: Vec<u8> = Vec.filled(s.w * 4, 0)
+    for y in 0..s.h {
+        // Each line as what changed from the one above: that packs far smaller.
+        raw.push(2)
+        for x in 0..s.w {
+            let c = (y * s.w + x) * 4
+            let a = s.px[c + 3].to_u64()
+            for j in 0..3u64 {
+                let v = if a == 0 { 0u64 } else { (s.px[c + j].to_u64() * 255 + a / 2) / a }
+                now[x * 4 + j] = (if v > 255 { 255 } else { v }).to_u8()
+            }
+            now[x * 4 + 3] = s.px[c + 3]
+        }
+        for i in 0..s.w * 4 {
+            raw.push(((now[i].to_u64() + 256 - up[i].to_u64()) & 255).to_u8())
+            up[i] = now[i]
+        }
+    }
+    let t = crc_table()
+    let o: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10]
+    let head: Vec<u8> = []
+    put_u32(mut head, s.w.to_u32())
+    put_u32(mut head, s.h.to_u32())
+    for b in [8u8, 6, 0, 0, 0] { head.push(b) }
+    put_chunk(mut o, ['I', 'H', 'D', 'R'], head, t)
+    put_chunk(mut o, ['I', 'D', 'A', 'T'], std.compress.deflate.deflate_zlib(raw), t)
+    put_chunk(mut o, ['I', 'E', 'N', 'D'], [], t)
+    o
+}
+/// Writes a painted piece as a picture where it lies on the canvas.
+pub fn put_picture(mut o: std.bytes.Bytes, s: Shot, id: str, style: str) -> u64 {
+    if s.w == 0 || s.h == 0 { return 0 }
+    if !style.is_empty() { o.push_str("<g style=\"$style\">") }
+    o.push_str("<image id=\"$id\" x=\"")
+    put_signed(mut o, s.x)
+    o.push_str("\" y=\"")
+    put_signed(mut o, s.y)
+    o.push_str("\" width=\"")
+    put_float(mut o, s.w.to_f32() / s.k)
+    o.push_str("\" height=\"")
+    put_float(mut o, s.h.to_f32() / s.k)
+    o.push_str("\" xlink:href=\"data:image/png;base64,")
+    o.push_str(std.enc.base64_str(png_of(s), .Standard))
+    o.push_str(if style.is_empty() { "\"/>\n" } else { "\"/></g>\n" })
+    1
+}
+/// Whether a layer is more than clean shapes.
+pub fn painted(v: [Piece]) -> bool {
+    for p in v { if p.way != .Plain || p.wipes.len() > 0 { return true } }
+    false
+}

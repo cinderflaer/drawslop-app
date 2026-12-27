@@ -1,0 +1,292 @@
+/// Smooth curves through the outline of something: what fit() in geom.blood gives for a closed ring of bare points, to the last bit, four points at a
+/// time. Outlines have no width, force or lean to follow, and an export fits a hundred thousand of them.
+namespace drawslop
+
+/// The points apart, as the cores want them; u: how far along its curve each point of the stretch at hand lies; qx, qy: from that point to the curve there.
+struct RingFit { x: Vec<f32> = [], y: Vec<f32> = [], u: Vec<f32> = [], qx: Vec<f32> = [], qy: Vec<f32> = [], out: Vec<Anchor> = [], tol: f32 = 0.5 }
+@inline fn RingFit.p(r: RingFit, i: u64) -> P { pt(r.x[i], r.y[i]) }
+
+/// The same as fit(v, true, tol, 9.0), where v are these points; the last has to be the first again.
+fn fit_ring(v: Vec<P>, tol: f32) -> Path {
+    let n = v.len()
+    let r = RingFit { x: Vec.filled(n, 0.0), y: Vec.filled(n, 0.0), u: Vec.filled(n, 0.0), qx: Vec.filled(n, 0.0), qy: Vec.filled(n, 0.0), tol: tol }
+    if n == 0 { return Path { closed: true } }
+    let lo = v[0]
+    let hi = v[0]
+    for i in 0..n {
+        r.x[i] = v[i].x
+        r.y[i] = v[i].y
+        lo = pt(fmin(lo.x, v[i].x), fmin(lo.y, v[i].y))
+        hi = pt(fmax(hi.x, v[i].x), fmax(hi.y, v[i].y))
+    }
+    r.out.push(Anchor { p: v[0], i: v[0], o: v[0] })
+    if n == 1 { return Path { a: std.mem.replace(mut r.out, []), closed: false } }
+    let reach = fmax(tol * 5.0, clampf(fmax(hi.x - lo.x, hi.y - lo.y) * 0.02, 0.01, 1.0))
+    let from: u64 = 0
+    for k in 1..n {
+        let cut = k == n - 1
+        if !cut && k > from {
+            let i = k
+            while i > from && v[i].dist(v[k]) < reach { i -= 1 }
+            let j = k
+            while j < n - 1 && v[j].dist(v[k]) < reach { j += 1 }
+            let v0 = v[k].sub(v[i]).unit()
+            let v1 = v[j].sub(v[k]).unit()
+            if v0.dot(v1) < 0.45 && v[i].dist(v[k]) >= reach && v[j].dist(v[k]) >= reach {
+                let va = v[k - 1].sub(v[i]).unit()
+                let vb = v[j].sub(v[k + 1]).unit()
+                cut = v0.dot(v1) <= va.dot(vb) + 0.2
+            }
+        }
+        if cut {
+            let a = r.way(from, from, k)
+            let b = r.way(k, from, k).mul(-1.0)
+            r.span(from, k, a, b, 0)
+            if k < n - 1 {
+                let last = r.out.len() - 1
+                r.out[last].smooth = false
+            }
+            from = k
+        }
+    }
+    let out = std.mem.replace(mut r.out, [])
+    if out.len() > 2 {
+        let last = out.len() - 1
+        let e = out[last]
+        out[0].i = e.i.add(v[0].sub(e.p))
+        out[0].smooth = false
+        out.truncate(last)
+    }
+    Path { a: move out, closed: true }
+}
+/// Which way the outline goes at a point; see tangent() in geom.blood.
+fn RingFit.way(r: RingFit, at: u64, lo: u64, hi: u64) -> P {
+    let reach = r.tol * 22.0
+    let i = at
+    let run: f32 = 0.0
+    while i > lo && (run < reach || at - i < 3) {
+        run += r.p(i).dist(r.p(i - 1))
+        i -= 1
+    }
+    let s1: f32 = 0.0
+    let s2: f32 = 0.0
+    let s3: f32 = 0.0
+    let s4: f32 = 0.0
+    let n: f32 = 0.0
+    let y0 = pt(0.0, 0.0)
+    let y1 = pt(0.0, 0.0)
+    let y2 = pt(0.0, 0.0)
+    let x = 0.0 - run
+    let k = i
+    let mid = r.p(at)
+    while true {
+        let q = r.p(k).sub(mid)
+        n += 1.0
+        s1 += x
+        s2 += x * x
+        s3 += x * x * x
+        s4 += x * x * x * x
+        y0 = y0.add(q)
+        y1 = y1.add(q.mul(x))
+        y2 = y2.add(q.mul(x * x))
+        if k >= hi || (k >= at + 3 && x > reach) { break }
+        k += 1
+        x += r.p(k).dist(r.p(k - 1))
+    }
+    let flat = r.p(k).sub(r.p(i)).unit()
+    if n < 3.5 { return flat }
+    let det = n * (s2 * s4 - s3 * s3) - s1 * (s1 * s4 - s3 * s2) + s2 * (s1 * s3 - s2 * s2)
+    if std.f32.abs(det) < 0.0000001 { return flat }
+    let u = y1.mul(n * s4 - s2 * s2).sub(y0.mul(s1 * s4 - s2 * s3)).sub(y2.mul(n * s3 - s1 * s2))
+    let e = (if det < 0.0 { u.mul(-1.0) } else { u }).unit()
+    if e.dot(flat) > 0.3 { e } else { flat }
+}
+/// Four places on a curve, one coordinate of it; m: what is left of each way.
+@inline(always) fn cubic4(a: f32, b: f32, c: f32, d: f32, k0: simd<f32, 4>, k1: simd<f32, 4>, k2: simd<f32, 4>, k3: simd<f32, 4>) -> simd<f32, 4> {
+    std.simd.f32x4.splat(a).mul(k0).add(std.simd.f32x4.splat(b).mul(k1)).add(std.simd.f32x4.splat(c).mul(k2)).add(std.simd.f32x4.splat(d).mul(k3))
+}
+/// One curve for a stretch, or two when that is not close enough, and so on; see fit_span() in geom.blood.
+fn RingFit.span(mut r: RingFit, from: u64, to: u64, t0: P, t1: P, depth: u64) {
+    let tol = r.tol
+    let a = r.p(from)
+    let d = r.p(to)
+    let chord = a.dist(d)
+    if to - from < 2 {
+        let h = chord / 3.0
+        let last = r.out.len() - 1
+        r.out[last].o = a.add(t0.mul(h))
+        r.out.push(Anchor { p: d, i: d.add(t1.mul(h)), o: d })
+        return
+    }
+    let n = to - from + 1
+    let acc: f32 = 0.0
+    r.u[0] = 0.0
+    for k in 1..n {
+        acc += r.p(from + k).dist(r.p(from + k - 1))
+        r.u[k] = acc
+    }
+    if acc < 0.000001 { acc = 1.0 }
+    for k in 0..n { r.u[k] = r.u[k] / acc }
+    let one = std.simd.f32x4.splat(1.0)
+    let three = std.simd.f32x4.splat(3.0)
+    let six = std.simd.f32x4.splat(6.0)
+    let b = a
+    let c = d
+    let worst: f32 = 0.0
+    let split = (from + to) / 2
+    let fits = false
+    let da = d.sub(a)
+    for pass in 0..10u64 {
+        let c00: f32 = 0.0
+        let c01: f32 = 0.0
+        let c11: f32 = 0.0
+        let x0: f32 = 0.0
+        let x1: f32 = 0.0
+        let k: u64 = 0
+        while k + 4 <= n {
+            let t = std.simd.f32x4.load_slice(r.u, k)
+            let m = one.sub(t)
+            let b1 = three.mul(m).mul(m).mul(t)
+            let b2 = three.mul(m).mul(t).mul(t)
+            let b23 = t.mul(t).mul(t).add(b2)
+            let v0x = std.simd.f32x4.splat(t0.x).mul(b1)
+            let v0y = std.simd.f32x4.splat(t0.y).mul(b1)
+            let v1x = std.simd.f32x4.splat(t1.x).mul(b2)
+            let v1y = std.simd.f32x4.splat(t1.y).mul(b2)
+            let rx = std.simd.f32x4.load_slice(r.x, from + k).sub(std.simd.f32x4.splat(a.x)).sub(std.simd.f32x4.splat(da.x).mul(b23))
+            let ry = std.simd.f32x4.load_slice(r.y, from + k).sub(std.simd.f32x4.splat(a.y)).sub(std.simd.f32x4.splat(da.y).mul(b23))
+            // Added up one after the other, or the last bit would be another one.
+            let e0 = v0x.mul(v0x).add(v0y.mul(v0y)).to_array()
+            let e1 = v0x.mul(v1x).add(v0y.mul(v1y)).to_array()
+            let e2 = v1x.mul(v1x).add(v1y.mul(v1y)).to_array()
+            let e3 = v0x.mul(rx).add(v0y.mul(ry)).to_array()
+            let e4 = v1x.mul(rx).add(v1y.mul(ry)).to_array()
+            for i in 0..4u64 {
+                c00 += e0[i]
+                c01 += e1[i]
+                c11 += e2[i]
+                x0 += e3[i]
+                x1 += e4[i]
+            }
+            k += 4
+        }
+        for i in k..n {
+            let t = r.u[i]
+            let m = 1.0 - t
+            let b1 = 3.0 * m * m * t
+            let b2 = 3.0 * m * t * t
+            let b23 = t * t * t + b2
+            let v0 = t0.mul(b1)
+            let v1 = t1.mul(b2)
+            c00 += v0.dot(v0)
+            c01 += v0.dot(v1)
+            c11 += v1.dot(v1)
+            let e = r.p(from + i).sub(a).sub(da.mul(b23))
+            x0 += v0.dot(e)
+            x1 += v1.dot(e)
+        }
+        let det = c00 * c11 - c01 * c01
+        let l0 = chord / 3.0
+        let l1 = chord / 3.0
+        if std.f32.abs(det) > 0.0000001 {
+            l0 = (x0 * c11 - x1 * c01) / det
+            l1 = (c00 * x1 - c01 * x0) / det
+        }
+        let lim = acc * 1.2
+        if l0 < chord * 0.01 || l1 < chord * 0.01 || l0 > lim || l1 > lim {
+            l0 = acc / 3.0
+            l1 = acc / 3.0
+        }
+        b = a.add(t0.mul(l0))
+        c = d.add(t1.mul(l1))
+        worst = 0.0
+        k = 1
+        while k + 4 <= n - 1 {
+            let t = std.simd.f32x4.load_slice(r.u, k)
+            let m = one.sub(t)
+            let k0 = m.mul(m).mul(m)
+            let k1 = three.mul(m).mul(m).mul(t)
+            let k2 = three.mul(m).mul(t).mul(t)
+            let k3 = t.mul(t).mul(t)
+            let x = cubic4(a.x, b.x, c.x, d.x, k0, k1, k2, k3).sub(std.simd.f32x4.load_slice(r.x, from + k))
+            let y = cubic4(a.y, b.y, c.y, d.y, k0, k1, k2, k3).sub(std.simd.f32x4.load_slice(r.y, from + k))
+            // The step to the nearest place on the curve needs these again.
+            x.store_slice(mut r.qx, k)
+            y.store_slice(mut r.qy, k)
+            let e = x.mul(x).add(y.mul(y)).sqrt()
+            if e.reduce_max() > worst {
+                let v = e.to_array()
+                for i in 0..4u64 { if v[i] > worst {
+                    worst = v[i]
+                    split = from + k + i
+                } }
+            }
+            k += 4
+        }
+        for i in k..n - 1 {
+            let q = cubic(a, b, c, d, r.u[i]).sub(r.p(from + i))
+            r.qx[i] = q.x
+            r.qy[i] = q.y
+            let e = q.len()
+            if e > worst {
+                worst = e
+                split = from + i
+            }
+        }
+        if worst <= tol {
+            fits = true
+            break
+        }
+        if worst > tol * 30.0 || pass == 9 { break }
+        // One Newton step moves each sample to its nearest curve parameter.
+        let ba = b.sub(a)
+        let cb = c.sub(b)
+        let dc = d.sub(c)
+        let p2 = c.sub(b.mul(2.0)).add(a)
+        let p3 = d.sub(c.mul(2.0)).add(b)
+        k = 1
+        while k + 4 <= n - 1 {
+            let t = std.simd.f32x4.load_slice(r.u, k)
+            let m = one.sub(t)
+            let qx = std.simd.f32x4.load_slice(r.qx, k)
+            let qy = std.simd.f32x4.load_slice(r.qy, k)
+            let e0 = three.mul(m).mul(m)
+            let e1 = six.mul(m).mul(t)
+            let e2 = three.mul(t).mul(t)
+            let q1x = std.simd.f32x4.splat(ba.x).mul(e0).add(std.simd.f32x4.splat(cb.x).mul(e1)).add(std.simd.f32x4.splat(dc.x).mul(e2))
+            let q1y = std.simd.f32x4.splat(ba.y).mul(e0).add(std.simd.f32x4.splat(cb.y).mul(e1)).add(std.simd.f32x4.splat(dc.y).mul(e2))
+            let e3 = six.mul(m)
+            let e4 = six.mul(t)
+            let q2x = std.simd.f32x4.splat(p2.x).mul(e3).add(std.simd.f32x4.splat(p3.x).mul(e4))
+            let q2y = std.simd.f32x4.splat(p2.y).mul(e3).add(std.simd.f32x4.splat(p3.y).mul(e4))
+            let den = q1x.mul(q1x).add(q1y.mul(q1y)).add(qx.mul(q2x).add(qy.mul(q2y)))
+            let num = qx.mul(q1x).add(qy.mul(q1y))
+            if den.abs().reduce_min() > 0.000001 { t.sub(num.div(den)).clamp(0.0, 1.0).store_slice(mut r.u, k) } else {
+                let v = den.to_array()
+                let w = num.to_array()
+                for i in 0..4u64 { if std.f32.abs(v[i]) > 0.000001 { r.u[k + i] = clampf(r.u[k + i] - w[i] / v[i], 0.0, 1.0) } }
+            }
+            k += 4
+        }
+        for i in k..n - 1 {
+            let t = r.u[i]
+            let m = 1.0 - t
+            let q = pt(r.qx[i], r.qy[i])
+            let q1 = ba.mul(3.0 * m * m).add(cb.mul(6.0 * m * t)).add(dc.mul(3.0 * t * t))
+            let q2 = p2.mul(6.0 * m).add(p3.mul(6.0 * t))
+            let den = q1.dot(q1) + q.dot(q2)
+            if std.f32.abs(den) > 0.000001 { r.u[i] = clampf(t - q.dot(q1) / den, 0.0, 1.0) }
+        }
+    }
+    if fits || depth > 24 {
+        let last = r.out.len() - 1
+        r.out[last].o = b
+        r.out.push(Anchor { p: d, i: c, o: d })
+        return
+    }
+    if split <= from { split = from + 1 }
+    if split >= to { split = to - 1 }
+    let mid = r.way(split, from, to).mul(-1.0)
+    r.span(from, split, t0, mid, depth + 1)
+    r.span(split, to, mid.mul(-1.0), t1, depth + 1)
+}

@@ -1,0 +1,757 @@
+/// The stroke under the pen, laid bit by bit, is the stroke laid in one go.
+namespace drawslop
+
+priv fn wander(n: u64) -> Vec<S> {
+    let q: Vec<S> = []
+    for k in 0..n {
+        let u = k.to_f32()
+        let f = 0.5 + 0.45 * std.f32.sin(u * 0.05)
+        q.push(S { p: pt(300.0 + 200.0 * std.f32.sin(u * 0.031), 300.0 + 150.0 * std.f32.sin(u * 0.083)), w: 0.3 + 0.7 * f, f: f, t: pt(0.5 * std.f32.sin(u * 0.02), 0.3), v: 0.2 })
+    }
+    q
+}
+priv fn bit_by_bit(q: Vec<S>, b: Brush, step: u64) -> [Vec<Vtx>; 2] {
+    let k = LiveRun {}
+    let out: [Vec<Vtx>; 2] = [[], []]
+    let at: u64 = 0
+    while at < q.len() {
+        let to = if at + step > q.len() { q.len() } else { at + step }
+        let sure: Vec<S> = []
+        for i in at..to { sure.push(q[i]) }
+        // What is guessed ahead must leave no trace.
+        let tail: Vec<S> = []
+        if to < q.len() { for i in 1..4u64 { tail.push(S { p: q[to - 1].p.add(pt(i.to_f32() * 3.0, 5.0)), w: 1.5, f: 1.0 }) } }
+        let v = k.go(sure, tail, b, 2, 77, [])
+        for j in 0..2u64 { if v[j].segs.len() > 0 {
+            out[j].truncate(k.sure[j])
+            for e in v[j].v { out[j].push(e) }
+            k.sure[j] += v[j].segs[0].count
+        } }
+        at = to
+    }
+    out
+}
+priv fn bitwise(b: Brush) -> bool {
+    let q = wander(700)
+    let m = Mesh {}
+    dab_stroke(mut m, q, b, false, 2, 77)
+    let two = bit_by_bit(q, b, 7)
+    let n: u64 = 0
+    for g in m.segs {
+        let j: u64 = if g.kind == K_DUAL { 1 } else { 0 }
+        if two[j].len() != g.count { return false }
+        for i in 0..g.count {
+            let x = m.v[g.start + i]
+            let y = two[j][i]
+            if std.f32.abs(x.x - y.x) + std.f32.abs(x.y - y.y) + std.f32.abs(x.w - y.w) + std.f32.abs(x.u - y.u) + std.f32.abs(x.v - y.v) > 0.0001 || std.f32.abs(x.t - y.t) > 0.0001 || x.s != y.s { return false }
+            if std.f32.abs(x.a - y.a) > 0.5 && b.press_op <= 0.0 { return false }
+        }
+        n += 1
+    }
+    n > 0
+}
+test "our own dabs, with a second tip, scatter and a lead" {
+    let d = Dab { main: Tip { spacing: 0.1, side: 0.2, turn: 0.3, count: 2.0 }, dual: 1 }
+    assert bitwise(Brush { mode: MODE_DAB, size: 30.0, dab: d })
+    assert bitwise(Brush { mode: MODE_DAB, size: 30.0, at: 12.0, lead: 0.6, wobble: 0.3, dab: d })
+    assert bitwise(Brush { mode: MODE_DAB, size: 30.0, press_op: 0.8, dab: d })
+    // A straight line needs more points for its tapers; the live one has them everywhere, so only that it works is told here.
+    assert bit_by_bit(wander(700), Brush { mode: MODE_DAB, size: 10.0, taper_in: 1.0, taper_out: 1.0, dab: d }, 7)[0].len() > 100
+}
+test "Photoshop's dabs: direction, jitter, second tip, a small brush drawn large" {
+    let p = Ps { size: Ctl { c: 2, jit: 0.4 }, ang: Ctl { c: 6, jit: 0.2 }, fl: Ctl { c: 2 }, a: PsTip { hard: 0.8, scat: 0.3 } }
+    assert bitwise(Brush { mode: MODE_DAB, size: 40.0, dab: Dab { main: Tip { spacing: 0.1 }, dual: 1, ps: .Some(p) } })
+    let q = Ps { ang: Ctl { c: 7 }, op: Ctl { c: 2 } }
+    assert bitwise(Brush { mode: MODE_DAB, size: 60.0, at: 20.0, dab: Dab { main: Tip { spacing: 0.02, flow: 0.3 }, ps: .Some(q) } })
+}
+test "smudging and mixing carry their state along" {
+    assert bitwise(Brush { mode: MODE_DAB, size: 40.0, dab: Dab { tool: 1 } })
+    assert bitwise(Brush { mode: MODE_DAB, size: 40.0, dab: Dab { tool: 2, load: 0.6, ps: .Some(Ps { a: PsTip { hard: 0.5 } }) } })
+}
+test "a ribbon and its stamps come out the same bit by bit" {
+    for b in [Brush { size: 12.0 }, Brush { size: 20.0, press_op: 0.6, lead: 0.9, look: Look { rough: 0.12 } }, Brush { size: 30.0, round: 0.3, angle: 0.7, at: 10.0 }, Brush { size: 20.0, mode: MODE_STAMP, tip: 1, spacing: 0.1, size_jit: 0.4, scatter: 0.3 }] {
+        let q = wander(500)
+        let m = Mesh {}
+        stroke_mesh(mut m, q, Brush { under: true, ..b }, false, 2, 77, [])
+        let v = bit_by_bit(q, b, 7)[0]
+        assert v.len() == m.v.len() && v.len() > 1000
+        // The round end comes later than in one go, so the corners are only counted and added up.
+        let x: f32 = 0.0
+        let y: f32 = 0.0
+        for i in 0..v.len() {
+            x += (v[i].x - 300.0) * 0.001 + (v[i].y - 300.0) * 0.003 + v[i].a * 0.01
+            y += (m.v[i].x - 300.0) * 0.001 + (m.v[i].y - 300.0) * 0.003 + m.v[i].a * 0.01
+        }
+        assert std.f32.abs(x - y) < 0.05
+    }
+}
+test "a long stroke finished bit by bit is the one made in one go" {
+    let d = Dab { main: Tip { spacing: 0.05, flow: 0.4 }, dual: 1, ps: .Some(Ps { size: Ctl { c: 2 }, a: PsTip { hard: 0.7 }, b: PsTip { hard: 0.3 } }) }
+    for b in [Brush { mode: MODE_DAB, size: 30.0, dab: d }, Brush { mode: MODE_DAB, size: 30.0, dab: Dab { tool: 1 } }] {
+        // A long one, and a short one with more mirror images than are laid at a time.
+        for long in [true, false] {
+        let s = wander(if long { 2000 } else { 90 })
+        let ms: Vec<Mat> = [Mat {}, Mat.scale_at(pt(300.0, 300.0), -1.0, 1.0)]
+        if !long { for k in 1..7u64 { ms.push(Mat.turn_at(pt(300.0, 300.0), k.to_f32() * 0.8)) } }
+        let e = late_fit(s, 0.3, dab_fit(b), 9.0)
+        while e.fit(s) {}
+        while e.lay(ms, b, 77) {}
+        let w = fit_lean(s, false, 0.3, dab_fit(b), 9.0)
+        assert e.a.len() == w.a.len()
+        for i in 0..w.a.len() { assert e.a[i].p.dist(w.a[i].p) == 0.0 && e.a[i].i.dist(w.a[i].i) == 0.0 && e.a[i].o.dist(w.a[i].o) == 0.0 && e.a[i].w == w.a[i].w && e.a[i].smooth == w.a[i].smooth }
+        for i in 0..ms.len() {
+            let c = w.clone()
+            c.map(ms[i])
+            let m = Mesh {}
+            dab_stroke(mut m, flatten(c, 0.03, 8), b, false, 9, 77)
+            let o = e.mesh(i, b)
+            o.owned(9)
+            assert o.v.len() == m.v.len() && o.segs.len() == m.segs.len()
+            for g in 0..m.segs.len() { assert o.segs[g].kind == m.segs[g].kind && o.segs[g].start == m.segs[g].start && o.segs[g].count == m.segs[g].count && o.segs[g].cost == m.segs[g].cost && o.segs[g].row == m.segs[g].row }
+            for z in 0..m.v.len() {
+                let x = m.v[z]
+                let y = o.v[z]
+                assert x.x == y.x && x.y == y.y && x.w == y.w && x.a == y.a && x.u == y.u && x.v == y.v && x.t == y.t && x.s == y.s
+            }
+        }
+        }
+    }
+}
+test "live oil bit by bit is the band in one go, with its colours in the same places" {
+    let b = Brush { mode: MODE_OIL, size: 24.0, round: 0.4, angle: 0.6 }
+    let q = wander(500)
+    let k = LiveRun {}
+    let out: Vec<Vtx> = []
+    let at: u64 = 0
+    let step: f32 = 1.7
+    let reach: f32 = 0.0
+    while at < q.len() {
+        let to = if at + 7 > q.len() { q.len() } else { at + 7 }
+        let sure: Vec<S> = []
+        for i in at..to { sure.push(q[i]) }
+        let tail: Vec<S> = []
+        if to < q.len() { for i in 1..4u64 { tail.push(S { p: q[to - 1].p.add(pt(i.to_f32() * 3.0, 5.0)), w: 1.5, f: 1.0 }) } }
+        reach = fmax(k.len - 9.0, 1.0)
+        let m = k.oil_on(sure, tail, b, 3, step, reach)
+        out.truncate(k.sure[0])
+        for e in m.v { out.push(e) }
+        k.sure[0] += m.segs[0].count
+        at = to
+    }
+    assert k.sure[0] > 1000 && k.sure[0] + 400 > out.len() && k.r.len() < 60
+    let m = Mesh {}
+    oil_mesh(mut m, q, b, false, 3, reach)
+    assert m.v.len() == out.len()
+    let span = step * (OIL_SPAN - 1).to_f32()
+    for i in 0..out.len() {
+        let x = m.v[i]
+        let y = out[i]
+        assert std.f32.abs(x.x - y.x) + std.f32.abs(x.y - y.y) + std.f32.abs(x.u - y.u) + std.f32.abs(x.v - y.v) + std.f32.abs(x.a - y.a) + std.f32.abs(x.w - y.w) < 0.0001
+        if x.t < 0.0 || x.t > 2.0 { assert x.t == y.t } else { assert std.f32.abs(x.t * reach - y.t * span) < 0.01 }
+    }
+}
+test "live water bit by bit has the outline and lays the paint of the stroke in one go" {
+    let b = Brush { mode: MODE_WATER, size: 40.0, press_op: 0.0 }
+    let q = wander(500)
+    let k = LiveRun {}
+    let out: Vec<Vtx> = []
+    let last = Mesh {}
+    let at: u64 = 0
+    while at < q.len() {
+        let to = if at + 7 > q.len() { q.len() } else { at + 7 }
+        let tail: Vec<S> = []
+        if to < q.len() { for i in 1..4u64 { tail.push(S { p: q[to - 1].p.add(pt(i.to_f32() * 3.0, 5.0)), w: 1.5, f: 1.0 }) } }
+        let m = k.wet_on(q[at..to], tail, b, 3)
+        out.truncate(k.sure[0])
+        for i in 0..m.segs[1].start { out.push(m.v[i]) }
+        k.sure[0] += m.segs[0].count
+        last = move m
+        at = to
+    }
+    assert k.r.len() < 60
+    let m = Mesh {}
+    wet_mesh(mut m, q, b, false, 3)
+    assert m.segs[0].count == out.len() && out.len() > 5000
+    for i in 0..out.len() { assert std.f32.abs(m.v[i].x - out[i].x) + std.f32.abs(m.v[i].y - out[i].y) + std.f32.abs(m.v[i].u - out[i].u) + std.f32.abs(m.v[i].v - out[i].v) < 0.0001 && m.v[i].w == out[i].w }
+    for i in 0..6u64 {
+        let x = m.v[m.segs[1].start + i]
+        let y = last.v[last.segs[1].start + i]
+        assert std.f32.abs(x.x - y.x) + std.f32.abs(x.y - y.y) < 0.0001
+    }
+}
+/// The old way to pour: the whole line, every time.
+priv fn poured_whole(mut p: Pool, mut o: Wash, pts: [S], sure: u64, b: Brush, mut done: u64) {
+    // Rounded, as it is kept.
+    let d = Drip { lines: [spine(pts, b, false)] }
+    d.rounded()
+    let r = d.lines[0].clone()
+    let c = rgb(0x2040c0)
+    if done == 0 { p.lay(mut o, r[0], r[0], c, b.wet, b.opacity, b.size) }
+    for k in (if done == 0 { 1 } else { done })..r.len() { p.lay(mut o, r[k - 1], r[k], c, b.wet, b.opacity, b.size) }
+    done = if sure < r.len() { sure } else { r.len() }
+}
+test "water poured from the end of the line is what it was from all of it" {
+    let a = App { w: 1200.0, h: 800.0 }
+    a.brush = Brush { mode: MODE_WATER, size: 40.0 }
+    a.col = rgb(0x2040c0)
+    a.wets = [Wet {}]
+    a.wet_live = true
+    a.wet_start = true
+    a.ink.snapped = false
+    let q = wander(300)
+    let side = a.doc.long()
+    a.wets[0].pool.suit(40.0, side)
+    a.keep_snap(0)
+    let p = Pool {}
+    p.suit(40.0, side)
+    let o = Wash {}
+    let done: u64 = 0
+    let at: u64 = 0
+    let started = false
+    while at < q.len() {
+        at = if at + 9 > q.len() { q.len() } else { at + 9 }
+        a.ink.pts.clear()
+        for i in 0..at { a.ink.pts.push(q[i]) }
+        a.pour()
+        if !started {
+            // The first bit is laid anew until the pen has gone some way.
+            p = Pool {}
+            p.suit(40.0, side)
+            o = Wash {}
+            done = 0
+            started = !a.wet_start
+        }
+        poured_whole(mut p, mut o, q[..at], at, a.brush, mut done)
+    }
+    assert a.wet_line[0].r.len() < 40 && p.wet.len() > 0
+    let sum: f32 = 0.0
+    // The grid of the live one leaves more room around it.
+    let g: view Pool = a.wets[0].pool
+    for j in 0..p.h { for i in 0..p.w {
+        let k = j * p.w + i
+        let e = (p.y - g.y + j.to_i64()).to_u64() * g.w + (p.x - g.x + i.to_i64()).to_u64()
+        assert p.wet[k] == g.wet[e] && p.c[k * 4 + 3] == g.c[e * 4 + 3] && p.c[k * 4] == g.c[e * 4]
+        sum += p.wet[k]
+    } }
+    let all: f32 = 0.0
+    for v in g.wet { all += v }
+    assert all == sum
+    assert sum > 1.0
+}
+
+test "the picture of live water is the one made from scratch, however the pool has grown" { provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+    for sym in 0..2u64 {
+        let a = App { w: 2224.0, h: 1668.0, dpi: 2.0 }
+        a.sync_dirty()
+        a.reset()
+        a.fit_view()
+        a.brush = Brush { mode: MODE_WATER, size: 40.0, min_size: 0.4, at: 40.0, smooth: 0.25 }
+        if sym > 0 {
+            a.sym = 4
+            a.sym_n = 3.0
+        }
+        a.now = 5000.0
+        let grown: u64 = 0
+        let last: u64 = 0
+        for k in 0..80u64 {
+            a.now += 16.0
+            a.stamp += 1
+            let t = k.to_f32() * 0.05
+            let e = Ev { kind: if k == 0 { 1 } else { 2 }, dev: 1, id: 7, x: 1112.0 + 120.0 * t * std.f32.cos(t * 2.0), y: 834.0 + 100.0 * t * std.f32.sin(t * 2.0), p: 0.6, t: a.now.to_u32() }
+            let _ = a.event(e)
+            a.sync_water()
+            if a.wets.len() == 0 { continue }
+            if a.wets[0].w != last {
+                last = a.wets[0].w
+                grown += 1
+            }
+        }
+        // Without the last step of the water, which the picture gets a frame later.
+        a.send_water(0)
+        let g: view Pool = a.wets[0].pool
+        let o: Vec<u8> = Vec.filled(g.w * g.h * 4, 0)
+        g.pixels(a.pig, mut o, 0, 0, g.w, g.h)
+        assert grown > 3 && a.wets[0].px.len() == o.len()
+        let paint: u64 = 0
+        for i in 0..o.len() {
+            assert o[i] == a.wets[0].px[i]
+            if o[i] > 0 { paint += 1 }
+        }
+        assert paint > 1000
+    }
+} }
+
+/// A stroke of live water of `n` frames, with the pool on the other thread or not; it stays there for `slow` frames.
+priv fn watered(n: u64, sym: bool, far: bool, slow: u64) -> App needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    let a = App { w: 2224.0, h: 1668.0, dpi: 2.0 }
+    a.sync_dirty()
+    a.reset()
+    a.fit_view()
+    a.brush = Brush { mode: MODE_WATER, size: 30.0, min_size: 0.4, at: 30.0, smooth: 0.25 }
+    a.pond_on = far
+    if sym {
+        a.sym = 4
+        a.sym_n = 3.0
+    }
+    a.now = 5000.0
+    let held: u64 = 0
+    let pig = pig_table()
+    for k in 0..n {
+        a.now += 16.0
+        a.stamp += 1
+        let t = k.to_f32() * 0.045
+        let e = Ev { kind: if k == 0 { 1 } else { 2 }, dev: 1, id: 7, x: 1112.0 + 110.0 * t * std.f32.cos(t * 2.0), y: 834.0 + 90.0 * t * std.f32.sin(t * 2.0), p: 0.6, t: a.now.to_u32() }
+        let _ = a.event(e)
+        a.sync_water()
+        if a.ponds.len() > 0 {
+            held += 1
+            if held > slow || k + 1 == n {
+                held = 0
+                let o = a.ponds.remove(0) ?? Pond {}
+                assert a.wet_away()
+                o.run(pig)
+                a.wet_back(move o)
+            }
+        }
+        assert a.ponds.len() < 2
+    }
+    assert !a.wet_away()
+    a.wet_settle()
+    a
+}
+test "live water is the same on another thread, whether that is fast or takes a few frames" { provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+    for sym in [false, true] {
+        let one = watered(60, sym, false, 0)
+        let p: view Pool = one.wets[0].pool
+        for slow in [0u64, 1, 2] {
+            let two = watered(60, sym, true, slow)
+            let q: view Pool = two.wets[0].pool
+            assert one.wet_ran == two.wet_ran && p.left == q.left && p.w == q.w && p.h == q.h && p.x == q.x && p.y == q.y
+            let paint: u64 = 0
+            for i in 0..p.c.len() {
+                assert p.c[i] == q.c[i]
+                if p.c[i] > 0.0 { paint += 1 }
+            }
+            for i in 0..p.lively.len() { assert p.lively[i] == q.lively[i] && p.wet[i] == q.wet[i] }
+            assert paint > 1000
+        }
+        // Far too slow: the water moves less, but all that the pen laid is there, and the picture is that of the pool.
+        let far = watered(60, sym, true, 9)
+        assert far.wet_ran < one.wet_ran
+        far.send_water(0)
+        let g: view Pool = far.wets[0].pool
+        let far_n: u64 = 0
+        let near_n: u64 = 0
+        for v in g.wet { if v > 0.0 { far_n += 1 } }
+        for v in p.wet { if v > 0.0 { near_n += 1 } }
+        assert far_n == near_n
+        let o: Vec<u8> = Vec.filled(g.w * g.h * 4, 0)
+        g.pixels(pig_table(), mut o, 0, 0, g.w, g.h)
+        for i in 0..g.w * g.h { assert o[i * 4 + 3] == far.wets[0].px[i * 4 + 3] && (o[i * 4 + 3] == 0 || o[i * 4] == far.wets[0].px[i * 4]) }
+    }
+} }
+
+/// Frames `from` to `to` of a stroke of live water; what goes to the other thread stays in a.ponds, the last frame's for sure.
+priv fn drip(mut a: App, from: u64, to: u64, x: f32) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    for k in from..to {
+        a.now += 16.0
+        a.stamp += 1
+        let t = k.to_f32() * 0.016
+        let e = Ev { kind: if k == 0 { 1 } else { 2 }, dev: 1, id: 7, x: x + 90.0 * t * std.f32.cos(t * 3.0), y: 700.0 + 60.0 * t * std.f32.sin(t * 3.0), p: 0.6, t: a.now.to_u32() }
+        let _ = a.event(e)
+        a.sync_water()
+        if k + 1 < to { while a.ponds.len() > 0 {
+            let o = a.ponds.remove(0) ?? Pond {}
+            o.run(pig_table())
+            a.wet_back(move o)
+        } }
+    }
+}
+priv fn dripping() -> App needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    let a = App { w: 2224.0, h: 1668.0, dpi: 2.0 }
+    a.sync_dirty()
+    a.reset()
+    a.fit_view()
+    a.brush = Brush { mode: MODE_WATER, size: 40.0, min_size: 0.4, at: 40.0, smooth: 0.25 }
+    a.pond_on = true
+    a.now = 5000.0
+    a
+}
+/// The pool that is away, worked out over there but not back yet.
+priv fn late_one(mut a: App) -> Pond {
+    let o = a.ponds.remove(0) ?? Pond {}
+    o.run(pig_table())
+    o
+}
+priv fn wet_cells(a: App) -> u64 {
+    let n: u64 = 0
+    for w in a.wets { for v in w.pool.wet { if v > 0.0 { n += 1 } } }
+    n
+}
+test "a stroke of water that ends while its pool is away is whole, and what comes back late is not wanted" { provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+    let lift = Ev { kind: 3, dev: 1, id: 7, x: 1100.0, y: 700.0, p: 0.0, t: 9000 }
+    let one = dripping()
+    one.pond_on = false
+    drip(mut one, 0, 90, 1100.0)
+    let _ = one.event(lift)
+    let a = dripping()
+    drip(mut a, 0, 90, 1100.0)
+    assert a.wet_away() && a.ponds.len() == 1
+    let old = late_one(mut a)
+    let _ = a.event(lift)
+    assert !a.wet_away() && a.pool.len() == 1
+    let n = wet_cells(a)
+    // Drawn as usual, what was only guessed at past the pen stays wet too.
+    assert n > 500 && n <= wet_cells(one) && n * 100 > wet_cells(one) * 98
+    // All that the finished stroke covers, as when the drawing is opened again, is wet.
+    let p = Pool { cell: a.wets[0].pool.cell }
+    let sh = a.pool[0].sh.clone()
+    for q in sh.paths { p.stroke(drawn_line(q, sh.brush), sh.brush, sh.sc, 0) }
+    let g: view Pool = a.wets[0].pool
+    let miss: u64 = 0
+    let all: u64 = 0
+    for j in 0..p.h { for i in 0..p.w { if p.wet[j * p.w + i] > 0.0 {
+        all += 1
+        let x = p.x - g.x + i.to_i64()
+        let y = p.y - g.y + j.to_i64()
+        if x < 0 || y < 0 || x >= g.w.to_i64() || y >= g.h.to_i64() { miss += 1 } else { if g.wet[y.to_u64() * g.w + x.to_u64()] == 0.0 { miss += 1 } }
+    } } }
+    assert all > 500 && miss * 100 < all
+    let was = a.wets[0].pool.c.clone()
+    a.wet_back(move old)
+    assert a.wets[0].pool.c.len() == was.len()
+    for i in 0..was.len() { assert a.wets[0].pool.c[i] == was[i] }
+} }
+test "an undo in the middle of a stroke of water leaves nothing of it, however late its pool comes back" { provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+    let a = dripping()
+    drip(mut a, 0, 90, 1100.0)
+    assert a.wet_away()
+    let old = late_one(mut a)
+    // As when a second finger comes down: the stroke is not wanted.
+    a.drag = .None
+    a.stamp += 1
+    a.sync_water()
+    assert !a.wet_away() && !a.wet_live && wet_cells(a) == 0
+    a.wet_back(move old)
+    assert wet_cells(a) == 0
+    // The next stroke is not touched by it either.
+    a.stamp += 1
+    drip(mut a, 0, 60, 700.0)
+    let b = dripping()
+    drip(mut b, 0, 60, 700.0)
+    let p = late_one(mut a)
+    a.wet_back(move p)
+    let q = late_one(mut b)
+    b.wet_back(move q)
+    assert wet_cells(a) == wet_cells(b) && wet_cells(a) > 100
+} }
+test "a drawing closed in the middle of a stroke of water leaves no paint in the next one" { provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+    let a = dripping()
+    drip(mut a, 0, 90, 1100.0)
+    let old = late_one(mut a)
+    a.drag = .None
+    a.reset()
+    a.fit_view()
+    assert !a.wet_away() && a.ponds.len() == 0
+    drip(mut a, 0, 60, 700.0)
+    assert a.wet_away()
+    // The old one comes back just while the new one is away.
+    a.wet_back(move old)
+    assert a.wet_away() && wet_cells(a) == 0
+    let p = late_one(mut a)
+    a.wet_back(move p)
+    let b = dripping()
+    drip(mut b, 0, 60, 700.0)
+    let q = late_one(mut b)
+    b.wet_back(move q)
+    assert !a.wet_away() && a.wets[0].pool.c.len() == b.wets[0].pool.c.len()
+    for i in 0..a.wets[0].pool.c.len() { assert a.wets[0].pool.c[i] == b.wets[0].pool.c[i] }
+} }
+
+test "water that settles after the pen has lifted is the same on another thread, and rests with its last picture" { provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+    let done: Vec<App> = []
+    for far in [false, true] {
+        let a = dripping()
+        a.pond_on = far
+        drip(mut a, 0, 90, 1100.0)
+        while a.ponds.len() > 0 {
+            let o = late_one(mut a)
+            a.wet_back(move o)
+        }
+        a.wet_settle()
+        let _ = a.event(Ev { kind: 3, dev: 1, id: 7, x: 1100.0, y: 700.0, p: 0.0, t: a.now.to_u32() })
+        let went: u64 = 0
+        for k in 0..400u64 {
+            a.now += 16.0
+            a.stamp += 1
+            a.sync_water()
+            // Back after a frame or two.
+            if a.ponds.len() > 0 && k % 3 != 0 {
+                let o = late_one(mut a)
+                a.wet_back(move o)
+                went += 1
+            }
+        }
+        assert !a.wet_away() && a.wets[0].pool.left == 0 && !a.wets[0].owed && !a.wets[0].fresh && (went > 50) == far
+        done.push(move a)
+    }
+    let p: view Pool = done[0].wets[0].pool
+    let q: view Pool = done[1].wets[0].pool
+    assert p.w == q.w && p.h == q.h && wet_cells(done[1]) > 500
+    for i in 0..p.c.len() { assert p.c[i] == q.c[i] }
+    for i in 0..p.w * p.h { assert done[0].wets[0].px[i * 4 + 3] == done[1].wets[0].px[i * 4 + 3] && (done[0].wets[0].px[i * 4 + 3] == 0 || done[0].wets[0].px[i * 4] == done[1].wets[0].px[i * 4]) }
+} }
+
+test "fresh paint shows under the pen while the pool is away, and never stronger than it will be" { provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+    let a = dripping()
+    drip(mut a, 0, 90, 1100.0)
+    assert a.wet_away()
+    let old = late_one(mut a)
+    // Three more frames of the pen, and the pool still out.
+    drip(mut a, 90, 93, 1100.0)
+    assert a.wet_away() && a.drops.len() == 3 && a.wets[0].seen.len() == a.wets[0].cw * a.wets[0].ch * 4
+    let cell = a.wets[0].cell
+    let tip = a.drops[2].lines[0][a.drops[2].lines[0].len() - 1].p
+    let i = (std.f32.floor(tip.x / cell).to_i64() - a.wets[0].cx).to_u64()
+    let j = (std.f32.floor(tip.y / cell).to_i64() - a.wets[0].cy).to_u64()
+    assert a.wets[0].seen[(j * a.wets[0].cw + i) * 4 + 3] > 100
+    // The real thing comes, without the last three frames: they stay on top of it.
+    a.wet_back(move old)
+    assert a.wets[0].seen[(j * a.wets[0].cw + i) * 4 + 3] > 100
+    let shown = a.wets[0].seen.clone()
+    let ow = a.wets[0].cw
+    let ox = a.wets[0].cx
+    let oy = a.wets[0].cy
+    a.wet_settle()
+    a.send_water(0)
+    let more: u64 = 0
+    for y in 0..a.wets[0].h { for x in 0..a.wets[0].w {
+        let u = a.wets[0].x + x.to_i64() - ox
+        let v = a.wets[0].y + y.to_i64() - oy
+        if u < 0 || v < 0 || u >= ow.to_i64() || v >= (shown.len() / 4 / ow).to_i64() { continue }
+        if shown[(v.to_u64() * ow + u.to_u64()) * 4 + 3].to_u64() > a.wets[0].px[(y * a.wets[0].w + x) * 4 + 3].to_u64() + 12 { more += 1 }
+    } }
+    assert more == 0
+} }
+
+/// How many cells of two pools are not the same, by where they lie on the canvas.
+priv fn other_cells(p: Pool, q: Pool) -> u64 {
+    let n: u64 = 0
+    for j in 0..p.h { for i in 0..p.w {
+        let x = p.x - q.x + i.to_i64()
+        let y = p.y - q.y + j.to_i64()
+        let k = j * p.w + i
+        if x < 0 || y < 0 || x >= q.w.to_i64() || y >= q.h.to_i64() {
+            if p.wet[k] > 0.0 { n += 1 }
+            continue
+        }
+        let e = y.to_u64() * q.w + x.to_u64()
+        if p.wet[k] != q.wet[e] || p.lively[k] != q.lively[e] || p.c[k * 4] != q.c[e * 4] || p.c[k * 4 + 1] != q.c[e * 4 + 1] || p.c[k * 4 + 2] != q.c[e * 4 + 2] || p.c[k * 4 + 3] != q.c[e * 4 + 3] { n += 1 }
+    } }
+    n
+}
+test "a watercolour is dot for dot the same when its drawing is opened again" { provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+    for sym in [false, true] { for far in [false, true] {
+        let a = dripping()
+        a.pond_on = far
+        if sym {
+            a.sym = 4
+            a.sym_n = 3.0
+        }
+        let bytes: u64 = 0
+        let points: u64 = 0
+        // Two strokes, the second over the first while that is still wet.
+        for z in 0..2u64 {
+            drip(mut a, 0, 50, 1100.0 + z.to_f32() * 40.0)
+            while a.ponds.len() > 0 {
+                let o = late_one(mut a)
+                a.wet_back(move o)
+            }
+            a.wet_settle()
+            points += a.ink.pts.len()
+            let _ = a.event(Ev { kind: 3, dev: 1, id: 7, x: 1100.0, y: 700.0, p: 0.0, t: a.now.to_u32() })
+            for _ in 0..12u64 {
+                a.now += 16.0
+                a.stamp += 1
+                a.sync_water()
+                while a.ponds.len() > 0 {
+                    let o = late_one(mut a)
+                    a.wet_back(move o)
+                }
+            }
+        }
+        let n: u64 = if sym { 6 } else { 2 }
+        assert a.pool.len() == n
+        // As it comes out of the file.
+        let b = dripping()
+        b.pond_on = false
+        for i in 0..n {
+            let t = std.json.encode(a.pool[i].sh)
+            bytes += a.pool[i].sh.soak.len()
+            let at: u64 = 0
+            let s = (try Shape.from_json(t, mut at)).ok() ?? Shape {}
+            assert s.soak == a.pool[i].sh.soak && !s.soak.is_empty() && soaked(s) == soaked(a.pool[i].sh)
+            let _ = b.add(move s)
+        }
+        b.stamp += 1
+        b.sync_water()
+        assert b.wets[0].ids.len() == n
+        // Until both are at rest.
+        while a.wets[0].pool.left > 0 { a.wets[0].pool.tick() }
+        while b.wets[0].pool.left > 0 { b.wets[0].pool.tick() }
+        assert other_cells(a.wets[0].pool, b.wets[0].pool) == 0 && other_cells(b.wets[0].pool, a.wets[0].pool) == 0
+        assert bytes < points * (if sym { 3u64 } else { 1u64 }) * 18
+        // Moved, it does without, and does not take the wrong record.
+        for q in mut b.pool[0].sh.paths { q.map(Mat.scale_at(pt(0.0, 0.0), 1.2, 1.2)) }
+        assert soaked(b.pool[0].sh) != soaked(a.pool[0].sh)
+    } }
+} }
+
+/// A stroke with five mirror images, up to where the pen is lifted.
+priv fn lifted_five(mode: u64) -> App needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    let a = App { w: 2224.0, h: 1668.0, dpi: 2.0 }
+    a.sync_dirty()
+    a.reset()
+    a.fit_view()
+    a.brush = Brush { mode: mode, size: 40.0, min_size: 0.4, at: 40.0, smooth: 0.25 }
+    a.col = rgb(0x2040c0)
+    a.sym = 4
+    a.sym_n = 5.0
+    a.now = 5000.0
+    for k in 0..121u64 {
+        a.now += 16.0
+        a.stamp += 1
+        let t = k.to_f32() * 0.016
+        let e = Ev { kind: if k == 0 { 1 } else { if k < 120 { 2 } else { 3 } }, dev: 1, id: 7, x: 1112.0 + 200.0 * t * std.f32.cos(t * 2.0), y: 834.0 + 160.0 * t * std.f32.sin(t * 2.0), p: 0.6, t: a.now.to_u32() }
+        let _ = a.event(e)
+        a.sync_oil()
+    }
+    a
+}
+test "mirror images of oil, lines and stamps finished one by one are those made in one go" { provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+    for mode in [MODE_OIL, MODE_RIBBON, MODE_STAMP] {
+        let one = lifted_five(mode)
+        assert one.late.on && one.late.whole && one.pool.len() == 0
+        let two = lifted_five(mode)
+        // In one go, as before.
+        let q = one.late.path.clone()
+        one.late = Late { when: one.late.when }
+        one.drag = .None
+        one.stroke_done(q)
+        // One by one, with frames in between.
+        let made: Vec<Mesh> = []
+        while two.late_twin() {
+            two.stamp += 1
+            two.sync_oil()
+        }
+        for m in two.late.ready { made.push(m.clone()) }
+        assert made.len() == 5
+        two.late_step(-1.0)
+        assert !two.late.on && two.drag == .None && one.pool.len() == 5 && two.pool.len() == 5 && one.next_seed == two.next_seed
+        assert one.doc.layers[one.cur].items == two.doc.layers[two.cur].items
+        for i in 0..5u64 {
+            assert one.pool[i].sh.oil == two.pool[i].sh.oil && (mode == MODE_OIL) == !one.pool[i].sh.oil.is_empty()
+            assert one.pool[i].sh.seed == two.pool[i].sh.seed && one.pool[i].lo.dist(two.pool[i].lo) == 0.0 && one.pool[i].hi.dist(two.pool[i].hi) == 0.0
+            let m = shape_mesh(one.pool[i].sh, (SLOTS + i * ROWS).to_u32(), one.art)
+            assert m.v.len() == made[i].v.len() && m.v.len() > 50 && m.segs.len() == made[i].segs.len() && m.segs.len() == two.pool[i].segs.len()
+            for k in 0..m.v.len() {
+                let x = m.v[k]
+                let y = made[i].v[k]
+                assert x.x == y.x && x.y == y.y && x.w == y.w && x.a == y.a && x.u == y.u && x.v == y.v && x.t == y.t && x.s == y.s
+            }
+            for k in 0..m.segs.len() { assert m.segs[k].kind == made[i].segs[k].kind && m.segs[k].row == made[i].segs[k].row && m.segs[k].count == made[i].segs[k].count }
+        }
+    }
+} }
+
+test "a quick stroke of water goes on past the edge of its grid while that is away" { provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+    let a = dripping()
+    let held: u64 = 0
+    let grown: u64 = 0
+    let out: u64 = 0
+    for k in 0..70u64 {
+        a.now += 16.0
+        a.stamp += 1
+        // 25 units a frame, and the pool stays away for five of them.
+        let _ = a.event(Ev { kind: if k == 0 { 1 } else { 2 }, dev: 1, id: 7, x: 300.0 + 22.0 * k.to_f32(), y: 500.0 + 6.0 * k.to_f32(), p: 0.6, t: a.now.to_u32() })
+        a.sync_water()
+        if a.ponds.len() > 0 {
+            held += 1
+            if held > 5 {
+                held = 0
+                let o = late_one(mut a)
+                a.wet_back(move o)
+            }
+        }
+        let t: view Wet = a.wets[0]
+        if t.seen.len() == 0 || a.drops.len() == 0 { continue }
+        assert t.seen.len() == t.cw * t.ch * 4
+        if t.cw > t.w || t.ch > t.h { grown += 1 }
+        // The tip is on the card, all of its width.
+        let r: view Vec<R> = a.drops[a.drops.len() - 1].lines[0]
+        if r.len() < 2 { continue }
+        let e = r[r.len() - 1]
+        let d = e.p.sub(r[0].p)
+        let side = d.perp().mul(e.h * 0.8 / fmax(d.len(), 0.001))
+        for p in [e.p, e.p.add(side), e.p.sub(side)] {
+            let i = std.f32.floor(p.x / t.cell).to_i64() - t.cx
+            let j = std.f32.floor(p.y / t.cell).to_i64() - t.cy
+            assert i >= 0 && j >= 0 && i < t.cw.to_i64() && j < t.ch.to_i64()
+            assert t.seen[(j.to_u64() * t.cw + i.to_u64()) * 4 + 3] > 60
+            out += 1
+        }
+    }
+    assert grown > 3 && out > 60
+} }
+
+test "a bit of line laid in a pool and put back leaves it as it was" {
+    let p = Pool { cell: 3.0 }
+    let c = rgb(0x2040c0)
+    let o: Vec<Wash> = [Wash {}, Wash {}]
+    let line: Vec<R> = [R { p: pt(0.0, 0.0), h: 20.0 }, R { p: pt(150.0, 40.0), h: 24.0, s: 155.0 }, R { p: pt(260.0, 10.0), h: 12.0, s: 270.0 }]
+    p.take(mut o, Drip { lines: [line.clone()], start: true, lo: pt(-30.0, -30.0), hi: pt(300.0, 80.0), due: 5 }, c, 1.0, 0.8, 40.0)
+    let was = p.clone()
+    // Two images that lie over each other and over the wet paint.
+    let up: Vec<R> = [R { p: pt(100.0, -20.0), h: 15.0 }, R { p: pt(140.0, 70.0), h: 15.0, s: 98.0 }]
+    let on: Vec<R> = [R { p: pt(120.0, 60.0), h: 15.0 }, R { p: pt(180.0, 0.0), h: 15.0, s: 85.0 }]
+    let d = Drip { lines: [up, on], start: true }
+    let v = p.spots(d)
+    assert v.len() == 2
+    let n: Vec<Wash> = [Wash {}, Wash {}]
+    p.take(mut n, d, rgb(0xc02020), 1.0, 0.8, 30.0)
+    assert other_cells(p, was) > 200
+    p.put_back(v)
+    assert other_cells(p, was) == 0 && p.left == was.left
+}
+
+test "after an undo the water has the picture that is made from scratch" { provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+    for rest in [0u64, 220] {
+        let a = dripping()
+        a.pond_on = false
+        for z in 0..4u64 {
+            drip(mut a, 0, 90, 900.0 + 90.0 * z.to_f32())
+            let _ = a.event(Ev { kind: 3, dev: 1, id: 7, x: 1100.0, y: 700.0, p: 0.0, t: a.now.to_u32() })
+            for _ in 0..rest {
+                a.now += 16.0
+                a.stamp += 1
+                a.sync_water()
+            }
+        }
+        for _ in 0..3u64 {
+            a.now += 16.0
+            a.stamp += 1
+            a.do_undo()
+            a.sync_water()
+            let n = a.wets.len()
+            for w in 0..n { if a.wets[w].used == a.stamp && a.wets[w].ids.len() > 0 {
+                a.send_water(w)
+                let t: view Wet = a.wets[w]
+                let o: Vec<u8> = Vec.filled(t.w * t.h * 4, 0)
+                t.pool.pixels(pig_table(), mut o, 0, 0, t.w, t.h)
+                for i in 0..t.w * t.h { assert o[i * 4 + 3] == t.px[i * 4 + 3] && (o[i * 4 + 3] == 0 || o[i * 4] == t.px[i * 4] && o[i * 4 + 1] == t.px[i * 4 + 1] && o[i * 4 + 2] == t.px[i * 4 + 2]) }
+                assert t.cw == t.w && t.ch == t.h && t.cx == t.x && t.cy == t.y
+            } }
+        }
+        assert a.pool.len() == 4
+    }
+} }

@@ -1,0 +1,246 @@
+/// Shades of a stroke as steps on each other: the darkest is all of its shape, on that lies all that is lighter, and so on. What is close in shade
+/// lies side by side in fur, washes and brush hairs, so nearly every border is one step and written once, where colours side by side write it twice.
+/// Nothing can show between them either.
+namespace drawslop
+
+/// Gives every pixel the colour that is nearest to its own. tinted() goes by groups of colours eight levels wide, too coarse for shades two or three apart.
+fn nearest(s: Shot, move pal: Vec<Col>, floor: u8, least: f32) -> Tinted {
+    let n = s.w * s.h
+    // Worked out once for each colour that comes by, in steps of two levels; 254 for not yet.
+    let to: Vec<u8> = Vec.filled(bins_of(1), 254)
+    let lab: Vec<u8> = Vec.filled(n, NOTHING)
+    for i in 0..n {
+        if s.px[i * 4 + 3] < floor { continue }
+        let e = bin_of(s, i, 1)
+        if to[e] == 254 {
+            let c = Col { r: (e >> 14).to_f32() * 2.0 + 0.5, g: (e >> 7 & 127).to_f32() * 2.0 + 0.5, b: (e & 127).to_f32() * 2.0 + 0.5 }
+            let b: u64 = 0
+            for j in 1..pal.len() { if col_gap(c, pal[j]) < col_gap(c, pal[b]) { b = j } }
+            to[e] = b.to_u8()
+        }
+        lab[i] = to[e]
+    }
+    settled(s, move lab, move pal, true, least)
+}
+fn lightness(c: Col) -> f32 { c.r * 0.299 + c.g * 0.587 + c.b * 0.114 }
+/// How rough paint is, 0 for even: by how many levels a pixel is lighter or darker than those three to either side of it, on average.
+/// Slow waves in a wash hardly count, hairs and grain do: the fur of a bear has 3.9, a wash with waves 0.5.
+const ROUGH: f32 = 2.0
+/// How far apart the shades of smooth paint are picked, see pick_colours(): so close that no step can be seen.
+const FINEST: f32 = 0.8
+fn roughness(s: Shot) -> f32 {
+    let (sum, n) = (0.0f64, 0.0f64)
+    for y in 1..fmax(s.h.to_f32() / 3.0 - 1.0, 1.0).to_u64() { for x in 1..fmax(s.w.to_f32() / 3.0 - 1.0, 1.0).to_u64() {
+        let i = (y * 3 * s.w + x * 3) * 4
+        let far = s.w * 12
+        if s.px[i + 3] < 250 || s.px[i - 9] < 250 || s.px[i + 15] < 250 || s.px[i - far + 3] < 250 || s.px[i + far + 3] < 250 { continue }
+        let c = light_of(s, i) * 2.0
+        sum += (std.f32.abs(c - light_of(s, i - 12) - light_of(s, i + 12)) + std.f32.abs(c - light_of(s, i - far) - light_of(s, i + far))).to_f64() * 0.5
+        n += 1.0
+    } }
+    (sum / fmax(n.to_f32(), 1.0).to_f64()).to_f32()
+}
+@inline fn light_of(s: Shot, i: u64) -> f32 { s.px[i].to_f32() * 0.299 + s.px[i + 1].to_f32() * 0.587 + s.px[i + 2].to_f32() * 0.114 }
+/// Which colours, of those in order from dark to light, lie on each other as steps; the others are laid on top, each by itself. m: how often each
+/// colour borders on each other one. A few pixels of white in brown fur would be a border for all shades between: such colours go on top.
+/// Also how much there is to write that way.
+fn steps_of(m: Vec<u64>, n: u64) -> (Vec<bool>, u64) {
+    let on: Vec<bool> = Vec.filled(n, true)
+    while true {
+        // What is gained by taking one out: one step less for all that goes past it, and its own borders are written once.
+        let most: i64 = 0
+        let least: i64 = 0
+        let who = n
+        for c in 0..n {
+            if !on[c] { continue }
+            let gain: i64 = 0
+            let own: i64 = 0
+            for x in 0..n { own += m[c * n + x].to_i64() }
+            for a in 0..c { if on[a] { for b in c + 1..n { if on[b] { gain += m[a * n + b].to_i64() } } } }
+            for up in 0..2u64 {
+                let far: i64 = 0
+                for k in 1..n {
+                    if up == 0 && k > c || up == 1 && c + k >= n { break }
+                    let x = if up == 0 { c - k } else { c + k }
+                    if on[x] {
+                        far += 1
+                        gain += m[c * n + x].to_i64() * (far - 1)
+                    } else { gain -= m[c * n + x].to_i64() }
+                }
+            }
+            // It has to be worth it, or a wash would lose shades here and there; of two that gain as much the rarer one goes.
+            if gain * 4 > own && (gain > most || gain == most && who < n && own < least) {
+                most = gain
+                least = own
+                who = c
+            }
+        }
+        if who == n { break }
+        on[who] = false
+    }
+    let all: u64 = 0
+    for a in 0..n {
+        let far: u64 = 0
+        for b in a + 1..n {
+            if on[b] { far += 1 }
+            all += m[a * n + b] * (if on[a] && on[b] { far } else { if on[a] || on[b] { 1 } else { 2 } })
+        }
+    }
+    (on, all)
+}
+/// The shades that lie on each other, from dark to light, everywhere: also under the colours on top. And all colours: first those shades, then the ones on top.
+struct Shaded { under: Tinted = Tinted {}, all: Tinted = Tinted {} }
+/// Puts the colours of a picture so; those that no pixel has are left out. None when it would not be shorter than each colour by itself.
+fn by_shade(t: Tinted, w: u64, h: u64, rough: bool) -> Option<Shaded> {
+    let order: Vec<u64> = []
+    for k in 0..t.pal.len() { if t.box[k * 4 + 2] > 0 {
+        let at = order.len()
+        order.push(k)
+        while at > 0 && lightness(t.pal[order[at - 1]]) > lightness(t.pal[k]) {
+            order[at] = order[at - 1]
+            at -= 1
+        }
+        order[at] = k
+    } }
+    let n = order.len()
+    if n < 3 { return .None }
+    let rank: Vec<u64> = Vec.filled(256, n)
+    for k in 0..n { rank[order[k]] = k }
+    let m: Vec<u64> = Vec.filled(n * n, 0)
+    let twice: u64 = 0
+    for y in 0..h { for x in 0..w {
+        let i = y * w + x
+        let c = t.lab[i]
+        if c == NOTHING { continue }
+        for d in 0..2u64 {
+            if (d == 0 && x == 0) || (d == 1 && y == 0) { continue }
+            let e = t.lab[if d == 0 { i - 1 } else { i - w }]
+            if e == NOTHING || e == c { continue }
+            m[rank[c.to_u64()] * n + rank[e.to_u64()]] += 1
+            m[rank[e.to_u64()] * n + rank[c.to_u64()]] += 1
+            twice += 2
+        }
+    } }
+    let (on, all) = steps_of(m, n)
+    if all * 10 > twice * 8 || twice == 0 { return .None }
+    let to: Vec<u8> = Vec.filled(256, NOTHING)
+    let out = Shaded {}
+    for k in 0..n { if on[k] {
+        to[order[k]] = out.all.pal.len().to_u8()
+        out.all.pal.push(t.pal[order[k]])
+    } }
+    let low = out.all.pal.len()
+    if low < 3 { return .None }
+    out.under.pal = out.all.pal.clone()
+    for k in 0..n { if !on[k] {
+        to[order[k]] = out.all.pal.len().to_u8()
+        out.all.pal.push(t.pal[order[k]])
+    } }
+    out.all.lab = Vec.filled(w * h, NOTHING)
+    for i in 0..w * h { out.all.lab[i] = to[t.lab[i].to_u64()] }
+    out.under.lab = out.all.lab.clone()
+    // Under what lies on top the shades around it go on.
+    let edge: Vec<u32> = []
+    let (top, painted) = (0u64, 0u64)
+    for i in 0..w * h { if out.all.lab[i] != NOTHING {
+        painted += 1
+        if out.all.lab[i].to_u64() >= low {
+            top += 1
+            out.under.lab[i] = HOLE
+        }
+    } }
+    // Smooth paint that goes from one hue to another in one direction and gets darker in the other is no row of shades.
+    if !rough && top * 8 > painted { return .None }
+    for y in 0..h { for x in 0..w {
+        let i = y * w + x
+        if out.under.lab[i] >= HOLE { continue }
+        if (x > 0 && out.under.lab[i - 1] == HOLE) || (x + 1 < w && out.under.lab[i + 1] == HOLE) || (y > 0 && out.under.lab[i - w] == HOLE) || (y + 1 < h && out.under.lab[i + w] == HOLE) { edge.push(i.to_u32()) }
+    } }
+    let k: u64 = 0
+    while k < edge.len() {
+        let i = edge[k].to_u64()
+        k += 1
+        let x = i % w
+        let y = i / w
+        for d in 0..4u64 {
+            if (d == 0 && x == 0) || (d == 1 && x + 1 == w) || (d == 2 && y == 0) || (d == 3 && y + 1 == h) { continue }
+            let e = match d {
+                0 => i - 1
+                1 => i + 1
+                2 => i - w
+                _ => i + w
+            }
+            if out.under.lab[e] != HOLE { continue }
+            out.under.lab[e] = out.under.lab[i]
+            edge.push(e.to_u32())
+        }
+    }
+    // What touches none of them has nothing under it.
+    for i in 0..w * h { if out.under.lab[i] == HOLE { out.under.lab[i] = NOTHING } }
+    out.under.box = boxes_of(out.under.lab, w, h, low)
+    out.all.box = boxes_of(out.all.lab, w, h, out.all.pal.len())
+    .Some(out)
+}
+/// Still to be filled in.
+const HOLE: u8 = 254
+/// Where the shade `own` or a lighter one is.
+fn shade_field(t: Tinted, w: u64, h: u64, own: u8) -> Option<Fieldmap> {
+    let (x0, y0, x1, y1) = (w, h, 0u64, 0u64)
+    for k in own.to_u64()..t.pal.len() {
+        if t.box[k * 4 + 2] == 0 { continue }
+        if t.box[k * 4] < x0 { x0 = t.box[k * 4] }
+        if t.box[k * 4 + 1] < y0 { y0 = t.box[k * 4 + 1] }
+        if t.box[k * 4 + 2] > x1 { x1 = t.box[k * 4 + 2] }
+        if t.box[k * 4 + 3] > y1 { y1 = t.box[k * 4 + 3] }
+    }
+    if x1 == 0 { return .None }
+    let fw = x1 - x0
+    let f = Fieldmap { on: Vec.filled((fw + 2) * (y1 - y0 + 2), 0), w: fw, h: y1 - y0, own: own, colours: true, open: true, ox: x0, oy: y0, nest: true }
+    for y in y0..y1 { for x in x0..x1 {
+        let c = t.lab[y * w + x]
+        if c != NOTHING && c >= own { f.on[(y - y0 + 1) * (fw + 2) + x - x0 + 1] = 1 }
+    } }
+    .Some(f)
+}
+/// How far from pixel i, in the step, to j, outside it, the colour is halfway between this shade and the one below.
+fn step_crossing(f: Fieldmap, s: Shot, t: Tinted, i: u64, j: u64, far: bool) -> f32 {
+    if far || f.own == 0 || t.lab[j] == NOTHING || s.px[i * 4 + 3] == 0 || s.px[j * 4 + 3] == 0 { return 0.5 }
+    let c = t.pal[f.own.to_u64()]
+    let d = t.pal[f.own.to_u64() - 1]
+    // Where two colours far apart meet, all steps between them go over the edge at one place, or each would show as a thin line of its own.
+    let e = t.pal[t.lab[i].to_u64()]
+    let g = t.pal[t.lab[j].to_u64()]
+    if col_gap(e, g) > PLAIN_TO_SEE * PLAIN_TO_SEE {
+        c = e
+        d = g
+    }
+    let u = tint_gap(s, i, c, d)
+    let v = tint_gap(s, j, c, d)
+    if u - v < 0.001 { 0.5 } else { clampf(u / (u - v), 0.05, 0.95) }
+}
+/// How far apart two colours lie side by side before the border between them has to be followed like an edge.
+const PLAIN_TO_SEE: f32 = 60.0
+/// Says how loosely each border may be followed: the closer its two colours, the looser. False when none of it can be seen well.
+fn loosened(mut r: Rings, t: Tinted, w: u64, h: u64) -> bool {
+    let near = false
+    let had = r.loose.len() > 0
+    for i in 0..r.p.len() {
+        let x = clampf(r.p[i].x - 0.5, 0.0, (w - 1).to_f32()).to_u64()
+        let y = clampf(r.p[i].y - 0.5, 0.0, (h - 1).to_f32()).to_u64()
+        let lo: u8 = 255
+        let hi: u8 = 0
+        for q in [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)] {
+            if q.0 >= w || q.1 >= h { continue }
+            let c = t.lab[q.1 * w + q.0]
+            if c == NOTHING { continue }
+            if c < lo { lo = c }
+            if c > hi { hi = c }
+        }
+        let gap = if lo < hi { std.f32.sqrt(col_gap(t.pal[lo.to_u64()], t.pal[hi.to_u64()])) } else { 0.0 }
+        let k = 1.0 + 1.2 * clampf(1.0 - (gap - 20.0) / (PLAIN_TO_SEE - 20.0), 0.0, 1.0)
+        if k < 2.0 { near = true }
+        if had { r.loose[i] = r.loose[i] * k } else { r.loose.push(k) }
+    }
+    if !near { for i in 0..r.loose.len() { r.loose[i] = r.loose[i] / 2.2 } }
+    near
+}

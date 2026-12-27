@@ -1,0 +1,277 @@
+namespace drawslop
+
+/// A layer with level lines, one under the other: `at` gives their heights.
+fn ruled(at: Vec<f32>) -> App needs { Host } {
+    let a = App { w: 1200.0, h: 800.0 }
+    a.doc = Doc { w: 400.0, h: 400.0 }
+    a.new_layer("One")
+    for y in at { a.doc.layers[0].items.push(a.alloc(beam(y))) }
+    a.undo.clear()
+    a.tool = .Select
+    a.now = 10000.0
+    a
+}
+fn push_at(mut a: App, x: f32, y: f32) needs { Host, std.tasks.Tasks } {
+    let p = a.screen(pt(x, y))
+    let e = Ev { kind: 1, x: p.x, y: p.y, p: 0.5 }
+    a.press_canvas(e, false)
+    a.release_canvas(Ev { kind: 3, ..e }, false)
+    a.now += 100.0
+}
+fn slow(mut a: App) { a.now += 1000.0 }
+/// Every group is in one piece, in the order of its layer, and nothing is in two.
+fn sound(a: App) -> bool {
+    for l in a.doc.layers {
+        let had: Vec<u64> = []
+        for g in l.groups {
+            if g.items.len() == 0 { return false }
+            for i in g.items { had.push(i) }
+            if g.hide {
+                if !l.items.contains(g.gap) { return false }
+                for i in g.items { if l.items.contains(i) { return false } }
+                continue
+            }
+            for k in 0..l.items.len() { if l.items[k] == g.items[0] { for z in 0..g.items.len() { if k + z >= l.items.len() || l.items[k + z] != g.items[z] { return false } } } }
+            if !l.items.contains(g.items[0]) { return false }
+        }
+        for i in 0..had.len() { for j in 0..i { if had[i] == had[j] { return false } } }
+    }
+    true
+}
+test "a group lies together at its topmost line, one step back takes it apart" {
+    provide { Host, std.sys.Host } {
+        let a = ruled([50.0, 120.0, 190.0, 260.0, 330.0])
+        let v = a.doc.layers[0].items.clone()
+        a.sel = [v[3], v[0]]
+        a.group_sel()
+        // What lay between goes under it, as in Illustrator.
+        assert a.doc.layers[0].items == [v[1], v[2], v[0], v[3], v[4]] && sound(a)
+        assert a.doc.layers[0].groups[0].name == "Group 1" && a.sel_group() == .Some((0, 0))
+        a.do_undo()
+        assert a.doc.layers[0].items == v && a.doc.layers[0].groups.len() == 0
+        a.do_redo()
+        assert a.doc.layers[0].groups.len() == 1 && sound(a)
+        a.sel = [v[0], v[3]]
+        a.ungroup_sel()
+        assert a.doc.layers[0].groups.len() == 0 && a.doc.layers[0].items.len() == 5 && a.undo.len() == 2
+        // Already next to each other: nothing moves, and the layer need not be painted again.
+        a.doc.layers[0].items = v.clone()
+        for k in 0..a.dirty.len() { a.dirty[k] = false }
+        a.sel = [v[1], v[2]]
+        a.group_sel()
+        assert a.doc.layers[0].items == v && !a.dirty[a.doc.layers[0].tex % 64]
+        // One line is no group.
+        a.sel = [v[4]]
+        a.group_sel()
+        assert a.doc.layers[0].groups.len() == 1
+    }
+}
+test "paint that overlaps keeps its order when that can be" {
+    provide { Host, std.sys.Host } {
+        // The second lies over the first and beside the third: under the group it would vanish under the first, so it goes over it.
+        let a = ruled([50.0, 55.0, 200.0])
+        let v = a.doc.layers[0].items.clone()
+        // In one ink nobody sees which is on top.
+        assert a.upsets(v, [v[1], v[0], v[2]]) == 0
+        a.pool[v[1]].sh.sc = Col { r: 1.0 }
+        assert a.upsets(v, [v[1], v[0], v[2]]) == 1
+        a.sel = [v[0], v[2]]
+        a.group_sel()
+        assert a.doc.layers[0].items == [v[0], v[2], v[1]] && sound(a)
+        // Between two it overlaps both: then as Illustrator does.
+        let b = ruled([50.0, 55.0, 60.0])
+        let w = b.doc.layers[0].items.clone()
+        b.pool[w[1]].sh.sc = Col { r: 1.0 }
+        b.sel = [w[0], w[2]]
+        // That shows, so it is said first and done on the second tap.
+        b.group_sel()
+        assert b.doc.layers[0].groups.len() == 0 && b.doc.layers[0].items == w && b.undo.len() == 0
+        b.group_sel()
+        assert b.doc.layers[0].items == [w[1], w[0], w[2]]
+        // Another group in between stays in one piece.
+        let c = ruled([50.0, 120.0, 190.0, 260.0])
+        let z = c.doc.layers[0].items.clone()
+        c.sel = [z[1], z[2]]
+        c.group_sel()
+        c.sel = [z[0], z[3]]
+        c.group_sel()
+        assert c.doc.layers[0].groups.len() == 2 && sound(c)
+    }
+}
+test "wet strokes that share their water still do" {
+    provide { Host, std.sys.Host } {
+        let b = ruled([50.0, 60.0, 200.0, 260.0])
+        let w = b.doc.layers[0].items.clone()
+        for i in [w[0], w[1]] { b.pool[i].sh.brush.mode = MODE_WATER }
+        // Two dry ones around the two wet ones that touch.
+        let was: Vec<u64> = [w[2], w[0], w[1], w[3]]
+        b.doc.layers[0].items = was.clone()
+        b.sel = [w[2], w[3]]
+        b.group_sel()
+        assert b.upsets(was, b.doc.layers[0].items) == 0 && sound(b)
+        // Dry paint in between parts their water, and that counts as a change.
+        assert b.upsets(was, [w[0], w[2], w[1], w[3]]) == 1
+    }
+}
+test "one tap takes the group, a double tap goes in, a tap outside leaves" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = ruled([50.0, 120.0, 190.0])
+        let v = a.doc.layers[0].items.clone()
+        a.sel = [v[0], v[1]]
+        a.group_sel()
+        a.sel.clear()
+        push_at(mut a, 50.0, 50.0)
+        assert a.sel.len() == 2 && a.within.is_none()
+        push_at(mut a, 50.0, 50.0)
+        assert a.sel == [v[0]] && a.within.is_some()
+        slow(mut a)
+        push_at(mut a, 50.0, 120.0)
+        assert a.sel == [v[1]] && a.within.is_some()
+        slow(mut a)
+        push_at(mut a, 50.0, 190.0)
+        assert a.sel == [v[2]] && a.within.is_none()
+        slow(mut a)
+        push_at(mut a, 50.0, 120.0)
+        assert a.sel.len() == 2
+        // Adding takes and gives back whole groups.
+        slow(mut a)
+        a.shift = true
+        push_at(mut a, 50.0, 190.0)
+        assert a.sel.len() == 3
+        push_at(mut a, 50.0, 50.0)
+        assert a.sel == [v[2]]
+        a.shift = false
+        assert a.undo.len() == 1
+    }
+}
+test "copies are groups of their own, and members copied inside stay inside" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = ruled([50.0, 120.0, 190.0])
+        let v = a.doc.layers[0].items.clone()
+        a.sel = [v[0], v[1]]
+        a.group_sel()
+        a.duplicate_sel()
+        assert a.doc.layers[0].groups.len() == 2 && a.doc.layers[0].groups[1].name == "Group 2" && a.doc.layers[0].groups[0].id != a.doc.layers[0].groups[1].id && a.sel_group() == .Some((0, 1)) && sound(a)
+        a.copy_sel()
+        a.paste_sel()
+        assert a.doc.layers[0].groups.len() == 3 && a.doc.layers[0].items.len() == 7 && sound(a)
+        a.doc.layers[0].groups[2].name = "Dog"
+        a.new_layer("Two")
+        a.sel_to(1)
+        assert a.doc.layers[1].groups.len() == 1 && a.doc.layers[1].groups[0].name == "Dog" && a.doc.layers[0].groups.len() == 2 && sound(a)
+        a.do_undo()
+        assert a.doc.layers[0].groups.len() == 3 && a.doc.layers[1].groups.len() == 0
+        a.cur = 0
+        assert a.go_inside(v[0])
+        a.duplicate_sel()
+        assert a.doc.layers[0].groups[0].items.len() == 3 && a.sel.len() == 1 && sound(a)
+        a.order_sel(false)
+        assert a.doc.layers[0].groups[0].items[0] == a.sel[0] && a.doc.layers[0].items.len() == 8 && sound(a)
+        assert a.step_out() && a.sel.len() == 3
+        a.order_sel(true)
+        assert sound(a)
+        a.cut_sel()
+        assert a.doc.layers[0].groups.len() == 2
+        a.paste_sel()
+        assert a.doc.layers[0].groups.len() == 3 && sound(a)
+        a.delete_sel()
+        assert a.doc.layers[0].groups.len() == 2 && sound(a)
+    }
+}
+test "moving, cutting and erasing keep the pieces in their group" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = ruled([50.0, 120.0])
+        let v = a.doc.layers[0].items.clone()
+        a.sel = v.clone()
+        a.group_sel()
+        a.map_sel(Mat.shift(5.0, 0.0))
+        assert a.sel_group().is_some() && a.sel[0] != v[0] && sound(a)
+        a.tool = .Eraser
+        a.erase_how = 1
+        a.eraser = 16.0
+        let l = a.doc.layers[0].items.len()
+        push_at(mut a, 60.0, 50.0)
+        assert a.doc.layers[0].items.len() == l + 1 && a.doc.layers[0].groups[0].items.len() == l + 1 && sound(a)
+        a.tool = .Cut
+        push_at(mut a, 80.0, 120.0)
+        assert a.doc.layers[0].groups[0].items.len() == l + 2 && sound(a)
+        a.insert_at(0, 1, a.alloc(beam(300.0)))
+        assert a.doc.layers[0].groups[0].items.len() == l + 3 && sound(a)
+        for i in a.doc.layers[0].items.clone() { a.swap_in(i, []) }
+        assert a.doc.layers[0].groups.len() == 0
+    }
+}
+test "a hidden group is nowhere, a locked one is out of reach" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = ruled([50.0, 120.0, 190.0, 260.0])
+        let v = a.doc.layers[0].items.clone()
+        a.sel = [v[1], v[2]]
+        a.group_sel()
+        let id = a.doc.layers[0].groups[0].id
+        a.hide_group(id, true)
+        assert a.sel.len() == 0 && a.doc.layers[0].items.len() == 3 && !a.doc.layers[0].items.contains(v[1]) && sound(a)
+        push_at(mut a, 50.0, 120.0)
+        assert a.sel.len() == 0 && a.free_items(0) == [v[0], v[3]]
+        assert !a.svg_flat(ExportSet {}).contains("Group")
+        a.shift_layer(pt(7.0, 0.0), false)
+        a.hide_group(id, false)
+        assert a.doc.layers[0].items.len() == 4 && a.doc.layers[0].groups[0].items == a.doc.layers[0].items.slice(1, 3) && sound(a)
+        assert std.f32.abs(a.pool[a.doc.layers[0].items[1]].sh.paths[0].a[0].p.x - a.pool[v[1]].sh.paths[0].a[0].p.x - 7.0) < 0.001
+        let now = a.doc.layers[0].items.clone()
+        a.lock_group(id, true)
+        slow(mut a)
+        push_at(mut a, 60.0, 120.0)
+        assert a.sel.len() == 0 && a.fixed(0).len() == 2
+        a.tool = .Eraser
+        a.erase_how = 1
+        a.eraser = 16.0
+        push_at(mut a, 60.0, 120.0)
+        assert a.doc.layers[0].items == now
+        let rub = Shape { brush: rubber(20.0), paths: [Path { a: [corner_at(pt(60.0, 100.0)), corner_at(pt(60.0, 140.0))] }] }
+        assert a.over_locked(rub)
+        rub.map(Mat.shift(0.0, 150.0))
+        assert !a.over_locked(rub)
+        a.lock_group(id, false)
+        push_at(mut a, 60.0, 120.0)
+        assert a.doc.layers[0].items.len() == 5
+    }
+}
+test "groups come back from a file, hidden ones too, and old files are as they were" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = ruled([50.0, 120.0, 190.0, 260.0])
+        let v = a.doc.layers[0].items.clone()
+        assert !a.encode(true).contains("groups")
+        a.sel = [v[0], v[1]]
+        a.group_sel()
+        a.doc.layers[0].groups[0].name = "Dog & cat"
+        a.sel = [v[2], v[3]]
+        a.group_sel()
+        a.lock_group(a.doc.layers[0].groups[0].id, true)
+        a.hide_group(a.doc.layers[0].groups[1].id, true)
+        let t = a.encode(true)
+        // In the file every line is on its layer, for a version that knows no groups.
+        let f = (try std.json.decode<FileDoc>(t)).ok() ?? FileDoc {}
+        assert f.shapes.len() == 4 && f.doc.layers[0].items.len() == 4
+        let b = App { w: 1200.0, h: 800.0 }
+        assert b.load_text(t) && sound(b)
+        assert b.doc.layers[0].groups[0].name == "Dog & cat" && b.doc.layers[0].groups[0].lock && b.doc.layers[0].groups[1].hide && b.doc.layers[0].items.len() == 3
+        b.hide_group(b.doc.layers[0].groups[1].id, false)
+        assert b.doc.layers[0].items.len() == 4 && b.pool[b.doc.layers[0].items[3]].sh.paths[0].a[0].p.y == 260.0
+        // A file that was made a mess of.
+        f.doc.layers[0].groups[0].items = [3, 0, 77]
+        f.doc.layers[0].groups[1].items = [0, 1]
+        f.doc.layers[0].groups[1].id = f.doc.layers[0].groups[0].id
+        assert b.load_text(std.json.encode(f)) && sound(b)
+    }
+}
+test "groups have their names in an svg" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = ruled([50.0, 120.0, 190.0])
+        let v = a.doc.layers[0].items.clone()
+        a.sel = [v[0], v[1]]
+        a.group_sel()
+        a.doc.layers[0].groups[0].name = "My dog"
+        let s = a.svg_flat(ExportSet {})
+        assert s.contains("<g id=\"My_dog\" data-name=\"My dog\"") && s.split("<g ").len() == 3 && s.split("</g>").len() == 3
+    }
+}

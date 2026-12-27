@@ -1,0 +1,13 @@
+/// From a photo: the split between light and dark, and the area of what is taken.
+namespace drawslop
+
+test "a photo with two tones splits between them" {
+    let px: Vec<u8> = []
+    for i in 0..10000u64 { px.push(if i % 4 == 0 { 40 } else { 200 }) }
+    let at = best_split(px)
+    assert at > 60.0 && at < 190.0
+    let ink = scan_ink(px, at / 255.0, false)
+    assert ink[0] == 255 && ink[1] == 0
+    let other = scan_ink(px, at / 255.0, true)
+    assert other[0] == 0 && other[1] == 255
+}

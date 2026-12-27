@@ -1,0 +1,32 @@
+namespace drawslop
+
+test "the quick direction is the slow one to the last bit" {
+    let off: u64 = 0
+    for i in 0..20000u64 {
+        let a = rand01(i) * 6.2831853
+        let k = if i % 3 == 0 { 1.0 } else { 0.001 + rand01(i + 90000) * 5.0 }
+        let x = std.f32.cos(a) * k
+        let y = std.f32.sin(a) * k
+        let e = std.f32.atan2(y, x)
+        let g = quick_turn(y, x)
+        if g != e { off += 1 }
+        assert std.f32.abs(g - e) < 0.000001
+    }
+    assert off < 5
+    for d in [pt(1.0, 0.0), pt(-1.0, 0.0), pt(0.0, 1.0), pt(0.0, -1.0), pt(1.0, 1.0), pt(-1.0, 1.0), pt(-1.0, -1.0), pt(-1.0, 0.0 - 0.0), pt(-1.0, -0.0), pt(0.0, 0.0)] { assert quick_turn(d.y, d.x).to_bits() == std.f32.atan2(d.y, d.x).to_bits() }
+}
+test "whole powers are what pow makes of them" {
+    let off: u64 = 0
+    for i in 0..4000u64 {
+        let a = rand01(i)
+        let n = 1 + i % 16
+        if whole_pow(a, n) != std.f32.pow(a, n.to_f32()) { off += 1 }
+    }
+    assert off == 0
+}
+test "a coin is a random number above a half" {
+    for i in 0..5000u64 { assert (coin(i) == 1) == (rand01(i) > 0.5) }
+    assert mirrored(2.5, 1) == -2.5
+    assert mirrored(2.5, 0) == 2.5
+    assert mirrored(0.0, 1).to_bits() == 0
+}

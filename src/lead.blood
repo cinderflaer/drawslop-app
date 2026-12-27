@@ -1,0 +1,157 @@
+/// The side of a pencil. Held upright a pencil, a crayon or a stick of chalk draws with its point. Laid over, the side of the lead comes down
+/// next to the point, on the side the pen leans to: the mark gets many times wider across the lean, hardly wider along it, and the same
+/// push spread over more paper leaves it lighter and grainier. How far it is laid over is kept with the ink, so strokes stay vectors.
+namespace drawslop
+
+/// What the lead covers at one place: how many times as long as the point is wide, which way it lies, how much paint is left of a
+/// full mark, and how much of the push that fills the paper.
+@derive(Copy)
+pub struct Laid { long: f32 = 1.0, way: P = P {}, tone: f32 = 1.0, push: f32 = 1.0 }
+/// Lying flat, a pencil with `lead` at 1 draws this many times as wide as with its point.
+const LONGEST: f32 = 10.0
+/// The lean is kept as 0 upright .. 1 at 75 degrees. A writing hand holds a pen at 50 to 60 degrees to the paper: that still draws a line.
+const ONSET: f32 = 30.0 / 75.0
+const LAID: f32 = 66.0 / 75.0
+pub fn Brush.side(b: Brush, t: P) -> Laid {
+    let l = t.len()
+    if b.lead <= 0.0 || l <= ONSET { return Laid {} }
+    let x = clampf((l - ONSET) / (LAID - ONSET), 0.0, 1.0)
+    let k = std.f32.pow(x * x * (3.0 - 2.0 * x), 1.25)
+    let long = 1.0 + b.lead * (LONGEST - 1.0) * k
+    Laid { long: long, way: t.mul(1.0 / l), tone: 1.0 / (1.0 + (long - 1.0) * 0.13), push: 1.0 - 0.55 * k }
+}
+/// The lead as dabs: longer copies of the tip, some of them side by side at random along the lead, as one long copy would show the tip's own
+/// grain drawn out into streaks. stretch: how much longer each is; loose: how far it may lie from the middle, in half widths of the point.
+@derive(Copy)
+pub struct Spread { stretch: f32 = 1.0, many: u64 = 1, loose: f32 = 0.0, mid: f32 = 0.0, more: f32 = 1.0, skip: f32 = 1.0, turn: f32 = 0.0 }
+/// Of a point only a pixel or two wide the copies stay round: thinner than that they would fall between the pixels. Such
+/// small ones land pale, as they do along a line, so there are more of them.
+/// `spacing` is the brush's own: spread at random, fewer dabs hide their rhythm as well as many in a row, and a long stroke stays quick.
+pub fn Laid.spread(q: Laid, size: f32, spacing: f32) -> Spread {
+    if q.long <= 1.001 { return Spread {} }
+    let turn = clampf((q.long - 1.0) / 0.6, 0.0, 1.0)
+    let e = fmin(1.0 + (q.long - 1.0) * 0.45, 3.2)
+    let big = clampf((size - 2.0) / 4.0, 0.0, 1.0)
+    e = mixf(1.0, e, big)
+    let more = mixf(4.0, 1.0, big)
+    let n = clampf(std.f32.ceil(q.long / e * more), 1.0, 40.0)
+    Spread { stretch: e, many: n.to_u64(), loose: q.long - e, mid: q.long - 1.0, more: more, skip: mixf(1.0, clampf(0.07 / fmax(spacing, 0.01), 1.0, 1.6), turn * big * clampf((60.0 - size) / 30.0, 0.0, 1.0)), turn: turn }
+}
+/// How much further on the next dabs may be: along the lean the whole lead passes over a spot, across it only its width.
+pub fn Spread.stride(m: Spread, q: Laid, d: P) -> f32 {
+    if m.turn <= 0.0 { return 1.0 }
+    let c = d.dot(q.way)
+    let s = d.cross(q.way) * q.long
+    m.skip * q.long / std.f32.sqrt(c * c + s * s)
+}
+/// How much paint each of the dabs gets, when `f` is what one dab of the point would have and `n` of those lie on every spot. Together
+/// they should come out paler than the point by the lead's tone, less so under a firm hand.
+pub fn Spread.paint(m: Spread, q: Laid, f: f32, n: f32, press: f32) -> f32 {
+    if m.turn <= 0.0 { return f }
+    let all = 1.0 - std.f32.pow(1.0 - clampf(f, 0.0, 1.0), n)
+    let want = fmin(all * mixf(q.tone, 1.0, press * press * 0.5), 0.99)
+    let each = fmax(n * m.many.to_f32() * m.stretch / (q.long * m.more * m.skip), 1.0)
+    mixf(f, 1.0 - std.f32.pow(1.0 - want, 1.0 / each), m.turn)
+}
+/// Turns from `g` towards `to`, the short way round; either end of a tip will do.
+pub fn towards(g: f32, to: f32, k: f32) -> f32 {
+    let half: f32 = 3.1415927
+    let e = to - g
+    e -= std.f32.floor(e / half + 0.5) * half
+    g + e * k
+}
+/// Where the edge of a stroke lies on the left of a path that runs along `d`, seen from its middle; on the right it lies the other way.
+/// For a lead on its side the spot is an ellipse, and this is where that reaches furthest across.
+pub fn R.side(r: R, d: P) -> P {
+    if r.big <= 0.0 { return d.perp().mul(r.h) }
+    let c = d.dot(r.way)
+    let s = d.perp().dot(r.way)
+    let h = std.f32.sqrt(r.big * r.big * s * s + r.small * r.small * c * c)
+    d.perp().mul(h).add(d.mul((r.big * r.big - r.small * r.small) * c * s / h))
+}
+/// How far the end of a stroke reaches on along `d`.
+pub fn R.far(r: R, d: P) -> f32 { if r.big <= 0.0 { r.h } else { r.big * r.small / fmax(r.side(d).dot(d.perp()), 0.0001) } }
+/// The far end of the lead is pressed less than the point: how much paler the left edge is, below 0 for darker.
+pub fn R.fade(r: R, d: P) -> f32 { if r.big <= 0.0 { 0.0 } else { d.perp().dot(r.way) * r.pale } }
+/// Lays the lead of a ribbon over: every point of the path becomes an ellipse from the point of the pencil out to the end of the lead.
+pub fn lead_over(mut r: Vec<R>, b: Brush) {
+    if b.lead <= 0.0 || r.len() == 0 { return }
+    // The first and last steps may be too short to say which way the stroke runs, and a long lead shows it.
+    let n = r.len()
+    for k in 1..n { if r[k].p.dist(r[0].p) > r[0].h * 0.5 {
+        for j in 0..k { if r[j].p.dist(r[0].p) < r[0].h * 0.1 { r[j].d = r[k].p.sub(r[0].p).unit() } }
+        break
+    } }
+    for i in 1..n {
+        let k = n - 1 - i
+        if r[k].p.dist(r[n - 1].p) > r[n - 1].h * 0.5 {
+            for j in k + 1..n { if r[j].p.dist(r[n - 1].p) < r[n - 1].h * 0.1 { r[j].d = r[n - 1].p.sub(r[k].p).unit() } }
+            break
+        }
+    }
+    for k in 0..n {
+        let q = b.side(r[k].t)
+        if q.long <= 1.001 { continue }
+        r[k].small = r[k].h
+        r[k].big = r[k].h * q.long
+        r[k].way = q.way
+        r[k].pale = 1.0 - q.push
+        r[k].h = r[k].side(r[k].d).dot(r[k].d.perp())
+        r[k].p = r[k].p.add(q.way.mul(r[k].big - r[k].small))
+        r[k].a = r[k].a * q.push * (0.55 + 0.45 * q.tone)
+    }
+}
+/// Is the point on the paint that the side of the lead left between two samples of a stroke?
+pub fn under_lead(b: Brush, u: S, v: S, p: P, slack: f32) -> bool {
+    let e = b.side(u.t)
+    let f = b.side(v.t)
+    if e.long <= 1.001 && f.long <= 1.001 { return false }
+    let hu = b.size * 0.5 * u.w
+    let hv = b.size * 0.5 * v.w
+    let a = u.p.add(e.way.mul(2.0 * hu * (e.long - 1.0)))
+    let c = v.p.add(f.way.mul(2.0 * hv * (f.long - 1.0)))
+    seg_dist(p, u.p, a) <= hu + slack || seg_dist(p, v.p, c) <= hv + slack || seg_dist(p, a, c) <= fmin(hu, hv) + slack || inside([u.p, a, c, v.p], p)
+}
+const DRY: [str; 11] = ["pencil", "graphite", "charcoal", "crayon", "chalk", "pastel", "conte", "conté", "bleistift", "kreide", "sanguine"]
+/// How long a lead a brush gets by its name, when it says nothing itself: fine pencils have a long one, broad sticks are wide enough already.
+/// Brushes that already have an answer to the lean from Photoshop keep that.
+pub fn leaning(name: str, b: Brush) -> Brush {
+    if b.lead != 0.0 || b.mode == MODE_WATER || b.mode == MODE_OIL || b.dab.tool != 0 { return b }
+    if b.mode == MODE_DAB { if b.dab.ps is .Some(p) { if p.size.c == 3 { return b } } }
+    let n = std.text.ascii_lower_str(name)
+    for w in DRY { if n.contains(w) {
+        return Brush { lead: clampf(0.9 * std.f32.pow(10.0 / fmax(b.size, 1.0), 0.6), 0.08, 0.9), tilt: 0.0, dab: Dab { t_size: 0.0, t_flow: 0.0, ..b.dab }, ..b }
+    } }
+    b
+}
+/// Does the look of this brush depend on how the pen leans?
+pub fn Brush.leans(b: Brush) -> bool {
+    if b.lead > 0.0 { return true }
+    if b.mode != MODE_DAB { return false }
+    let .Some(p) = b.dab.ps else { return b.dab.t_size > 0.0 || b.dab.t_flow > 0.0 || b.dab.aim > 0.5 }
+    for c in [p.size, p.ang, p.rnd, p.op, p.fl, p.dep, p.fgbg, p.a.sc, p.a.cnt] { if c.c == 3 { return true } }
+    false
+}
+/// The width does not follow the lean in even steps, so where the lean changes there have to be more samples than a straight line needs.
+pub fn eased_lean(r: [R]) -> Vec<R> {
+    let out: Vec<R> = []
+    for k in 0..r.len() {
+        if k > 0 {
+            let a = r[k - 1]
+            let z = r[k]
+            let m = clampf(std.f32.ceil(a.t.dist(z.t) / 0.02), 1.0, 100.0).to_u64()
+            for j in 1..m {
+                let t = j.to_f32() / m.to_f32()
+                out.push(R { p: a.p.mix(z.p, t), h: mixf(a.h, z.h, t), s: mixf(a.s, z.s, t), a: mixf(a.a, z.a, t), f: mixf(a.f, z.f, t), t: a.t.mix(z.t, t), v: mixf(a.v, z.v, t) })
+            }
+        }
+        out.push(r[k])
+    }
+    out
+}
+/// Off is kept as less than nothing: a pencil that was told not to shade stays that way, one that says nothing gets its lead by its name.
+pub fn App.lead_slider(mut a: App, id: u64, x: f32, y: f32, w: f32, lead: f32) -> f32 {
+    let was = fmax(lead, 0.0)
+    let now = a.slider(id, x, y, w, "Lean: shade with the side", was, 0.0, 1.0, 1.0, 0)
+    if now == was { lead } else { if now < 0.01 { -1.0 } else { now } }
+}

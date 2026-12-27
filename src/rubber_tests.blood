@@ -1,0 +1,27 @@
+namespace drawslop
+
+priv fn thick() -> Shape {
+    let q = poly_path([pt(100.0, 200.0), pt(500.0, 200.0)])
+    q.closed = false
+    Shape { paths: [q], stroke: true, brush: Brush { size: 60.0, min_size: 1.0 } }
+}
+test "a thick line cut right across with a small eraser becomes two lines, not a shape" {
+    let v = split_wide(thick(), [pt(300.0, 120.0), pt(300.0, 200.0), pt(300.0, 280.0)], 10.0) ?? []
+    assert v.len() == 2
+    for s in v { assert s.stroke && !s.fill && s.brush.size == 60.0 }
+}
+test "nibbling at the edge of a thick line is no cut" {
+    assert split_wide(thick(), [pt(250.0, 172.0), pt(350.0, 172.0)], 10.0).is_none()
+    assert split_wide(thick(), [pt(300.0, 120.0), pt(300.0, 205.0)], 10.0).is_none()
+}
+test "less opacity never turns Cut into Rub out" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = sheet()
+        a.tool = .Eraser
+        a.erase_how = 1
+        a.erase_op = 0.4
+        a.pop = .Erase
+        for _ in 0..3u64 { a.build_ui() }
+        assert a.erase_how == 1 && a.cuts()
+    }
+}

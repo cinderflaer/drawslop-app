@@ -1,0 +1,37 @@
+namespace drawslop
+
+test "every tone of the print tile covers its true share" {
+    let t = ink_tile()
+    let n = INK_SIDE * INK_SIDE
+    for c in 0..4u64 {
+        let under: [u64; 3] = [0, 0, 0]
+        for i in 0..n {
+            let v = t[i * 4 + c].to_u64()
+            if v < 26 { under[0] += 1 }
+            if v < 102 { under[1] += 1 }
+            if v < 179 { under[2] += 1 }
+        }
+        assert std.f32.abs(under[0].to_f32() / n.to_f32() - 0.10) < 0.02
+        assert std.f32.abs(under[1].to_f32() / n.to_f32() - 0.40) < 0.02
+        assert std.f32.abs(under[2].to_f32() / n.to_f32() - 0.70) < 0.02
+    }
+}
+test "one ink is one print run, another ink another" {
+    let k = ink_look(0)
+    let a = gshape(rgb(0xe8413c), Col {}, k, 1.0, 0.1)
+    let b = gshape(rgb(0xe8413c), Col {}, k, 0.5, 0.9)
+    let c = gshape(rgb(0x1d4682), Col {}, k, 1.0, 0.1)
+    assert a.seed == b.seed && a.seed != c.seed && a.mat == 18.0
+}
+test "older drawings keep their look" {
+    let k = (try std.json.decode<Look>("{\"mat\":9,\"scale\":1.5,\"amount\":0.8,\"angle\":0.3,\"soft\":0.0,\"rough\":0.0,\"follow\":0.0}")).ok() ?? Look {}
+    assert !k.prints() && !k.bite && k.scale == 1.5
+    let g = gshape(rgb(0x102030), Col { r: 0.5 }, k, 1.0, 0.25)
+    assert g.mat == 9.0 && g.seed == 0.25 && g.r1 == 0.5 && g.a1 == 1.0
+}
+test "pressure reaches print ink without making it paler elsewhere" {
+    let q: Vec<S> = [S { p: pt(0.0, 0.0), w: 1.0, f: 0.2 }, S { p: pt(100.0, 0.0), w: 1.0, f: 0.2 }]
+    let r = spine(q, Brush { look: ink_look(0) }, false)
+    let o = spine(q, Brush {}, false)
+    assert r[0].a < 0.3 && o[0].a == 1.0
+}

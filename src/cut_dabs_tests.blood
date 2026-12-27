@@ -1,0 +1,59 @@
+/// A piece of a cut line only works out its own dabs; they have to be the ones the whole line has there.
+namespace drawslop
+
+priv fn cut_wave() -> Vec<S> {
+    let q: Vec<S> = []
+    for k in 0..=80u64 {
+        let u = k.to_f32() / 10.0
+        q.push(S { p: pt(100.0 + u * 60.0, 200.0 + std.f32.sin(u * 1.7) * 40.0), w: 0.6 + 0.4 * std.f32.sin(u), f: 0.5 + 0.5 * std.f32.sin(u * 0.9), g: u })
+    }
+    q
+}
+priv fn cut_mesh(b: Brush) -> Vec<Vtx> {
+    let m = Mesh {}
+    dab_stroke(mut m, cut_wave(), b, false, 0, 7)
+    m.v
+}
+/// How many of the first dabs of `v` have to be left out before `piece` begins; more than there are when it is not in there.
+priv fn cut_at(v: Vec<Vtx>, piece: Vec<Vtx>) -> u64 {
+    for i in 0..v.len() {
+        if i + piece.len() > v.len() { break }
+        let all = true
+        for j in 0..piece.len() {
+            let a = v[i + j]
+            let b = piece[j]
+            if a.x != b.x || a.y != b.y || a.u != b.u || a.v != b.v || a.a != b.a || a.w != b.w || a.t != b.t || a.s != b.s {
+                all = false
+                break
+            }
+        }
+        if all { return i }
+    }
+    v.len() + 1
+}
+test "a piece of a cut line has the dabs the whole line has there" {
+    let ps = Ps { size: Ctl { c: 2, jit: 0.6, min: 0.1 }, fx: true, ang: Ctl { c: 7 }, a: PsTip { scat: 0.8, both: true } }
+    let brushes = [
+        Dab { main: Tip { spacing: 0.2, count: 3.0, flow: 0.5 }, ps: .Some(ps) },
+        Dab { main: Tip { spacing: 0.1, flow: 0.5 }, ps: .Some(Ps { ang: Ctl { c: 7 }, fl: Ctl { c: 2 } }) },
+        Dab { main: Tip { spacing: 0.1, flow: 0.5 }, tool: 1, ps: .Some(Ps { size: Ctl { c: 2 } }) },
+        Dab { main: Tip { spacing: 0.15, size_jit: 0.4, turn: 1.0, flip: 1.0 }, p_flow: 0.5 },
+        Dab { main: Tip { spacing: 0.15, side: 0.3 }, tool: 2 }
+    ]
+    for d in brushes { for lead in [0.0f32, 0.7] {
+        let b = Brush { mode: MODE_DAB, size: 20.0, min_size: 1.0, lead: lead, dab: d }
+        let whole = cut_mesh(b)
+        assert whole.len() > 60
+        let was: u64 = 0
+        for w in [(0.0f32, 1.55f32), (2.0, 3.25), (5.5, 8.0)] {
+            let piece = cut_mesh(Brush { cut: .Some(Window { win: true, from: w.0, to: w.1, segs: 8.0 }), ..b })
+            assert piece.len() > 5
+            assert piece.len() < whole.len() / 2
+            let at = cut_at(whole, piece)
+            assert at <= whole.len()
+            assert at >= was
+            was = at + piece.len()
+        }
+        assert was == whole.len()
+    } }
+}

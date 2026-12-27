@@ -1,0 +1,184 @@
+/// Turns of a stroke that artwork can not go round. Where a line goes back on itself Illustrator swings the artwork about that point: a round cap with
+/// rings in it. A tip of the app is just laid down the other way. When the turn has a little width of its own, Illustrator draws it as it should be.
+namespace drawslop
+
+/// How wide such a turn is made, in half widths of the stroke.
+const TURN_WIDE: f32 = 0.45
+/// Within how much of the line to either side it has to turn back, in half widths.
+const TURN_NEAR: f32 = 0.35
+/// Where a line turns back within its own width: how far along it, and which way it went before.
+fn hairpins(r: Vec<R>) -> Vec<(f32, P, f32)> {
+    let out: Vec<(f32, P, f32)> = []
+    if r.len() < 2 { return out }
+    let len = r[r.len() - 1].s
+    let a: u64 = 0
+    let b: u64 = 0
+    let c: u64 = 0
+    let s: f32 = 0.0
+    // The sharpest place of the turn that is being passed.
+    let best: f32 = 0.0
+    let first: f32 = 0.0
+    let at: (f32, P, f32) = (0.0, P {}, 0.0)
+    while s <= len {
+        let e = along(r, s, mut c)
+        let g = fmax(e.h * TURN_NEAR, 0.02)
+        let sharp: f32 = 0.0
+        let from = P {}
+        if s > g * 1.5 && s < len - g * 1.5 {
+            // The way it goes from place to place: at a node the direction itself says nothing.
+            let p = along(r, s - g, mut a).p
+            let q = along(r, s + g, mut b).p
+            from = e.p.sub(p).unit()
+            let to = q.sub(e.p).unit()
+            sharp = 0.0 - from.dot(to)
+        }
+        if sharp > 0.3 {
+            // At a bare node it is as sharp for a while: the middle of that is the node.
+            if sharp > best + 0.002 {
+                first = s
+                at = (s, from, e.h)
+            }
+            if sharp > best - 0.002 { at.0 = (first + s) * 0.5 }
+            best = fmax(best, sharp)
+        } else { if best > 0.0 {
+            if out.len() == 0 || at.0 - out[out.len() - 1].0 > at.2 * 0.9 { out.push(at) }
+            best = 0.0
+        } }
+        s += fmax(e.h * 0.08, fmax(len / 20000.0, 0.01))
+    }
+    if best > 0.0 { out.push(at) }
+    out
+}
+/// How long a path is up to 32 places on every segment.
+fn path_lengths(q: Path) -> Vec<f32> {
+    let out: Vec<f32> = [0.0]
+    let run: f32 = 0.0
+    for k in 0..q.segs() {
+        let a = q.a[k]
+        let b = q.a[(k + 1) % q.a.len()]
+        let was = a.p
+        for i in 1..=32u64 {
+            let p = cubic(a.p, a.o, b.i, b.p, i.to_f32() / 32.0)
+            run += p.dist(was)
+            was = p
+            out.push(run)
+        }
+    }
+    out
+}
+/// The segment and the part of it that lie this share along the path.
+fn seg_at(v: Vec<f32>, part: f32) -> f64 {
+    let want = v[v.len() - 1] * clampf(part, 0.0, 1.0)
+    let lo: u64 = 0
+    let hi = v.len() - 1
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if v[mid] <= want { lo = mid } else { hi = mid }
+    }
+    (lo.to_f64() + clampf((want - v[lo]) / fmax(v[hi] - v[lo], 0.000001), 0.0, 1.0).to_f64()) / 32.0
+}
+/// The same line with a little width in the turns where it goes back on itself. Everything else stays where it was.
+/// reach: how far the paint goes past each turn, see turn_reach; where it is less than the stroke is wide, the turn comes that much sooner.
+pub fn wide_turns(q: Path, r: Vec<R>, reach: Vec<f32>) -> Path {
+    let same = Path { a: q.a.clone(), closed: q.closed }
+    if q.closed || q.a.len() < 2 || r.len() < 2 { return same }
+    let v = hairpins(r)
+    if v.len() == 0 { return same }
+    let told = reach.len() == v.len()
+    let len = r[r.len() - 1].s
+    let ls = path_lengths(q)
+    if ls[ls.len() - 1] <= 0.0 { return same }
+    // Nodes close to a turn are part of it: a cut beside them would leave them behind as strays.
+    let ends: Vec<(f32, f32)> = []
+    for i in 0..v.len() {
+        let e = v[i]
+        let lo = e.0
+        let hi = e.0
+        let any = false
+        for k in 1..q.a.len() - 1 {
+            let at = ls[k * 32] / ls[ls.len() - 1] * len
+            if std.f32.abs(at - e.0) > e.2 * 0.35 { continue }
+            lo = if any { fmin(lo, at) } else { at }
+            hi = if any { fmax(hi, at) } else { at }
+            any = true
+        }
+        // Artwork reaches as far past a turn as it is wide. Paint often does not: a flat tip, or a pen that pressed less there.
+        if told {
+            let back = clampf(e.2 - reach[i], 0.0, e.2 * 0.9)
+            let before = if i > 0 { ends[i - 1].1 * len } else { 0.0 }
+            let after = if i + 1 < v.len() { v[i + 1].0 } else { len }
+            lo = fmax(lo - back, fmin(before + e.2 * 0.1, lo))
+            hi = fmin(hi + back, fmax(mixf(e.0, after, 0.45), hi))
+        }
+        ends.push((lo / len, hi / len))
+    }
+    let out = Path {}
+    let from: f32 = 0.0
+    let k: u64 = 0
+    for i in 0..=v.len() {
+        let to = if i < v.len() { ends[i].0 } else { 1.0 }
+        let g = if i < v.len() { v[i].2 * 0.06 / len } else { 0.0 }
+        let one = bare_sub_path(q, seg_at(ls, from), seg_at(ls, fmax(to - g, from)))
+        if one.a.len() < 2 { return same }
+        if i > 0 {
+            // The other side of the turn: as far from this one as it takes.
+            let e = v[i - 1]
+            let n = out.a.len() - 1
+            let p = out.a[n].p
+            let u = one.a[0].p
+            let side = e.1.perp()
+            let apart = u.sub(p).dot(side)
+            // A bare node turns to where the line goes next.
+            if std.f32.abs(apart) < e.2 * 0.02 {
+                let on = along(r, fmin(e.0 + e.2 * 1.5, len), mut k).p
+                apart = if on.sub(p).dot(side) < 0.0 { -0.001 } else { 0.001 }
+            }
+            let want = e.2 * TURN_WIDE
+            if std.f32.abs(apart) < want {
+                let push = (want - std.f32.abs(apart)) * 0.5 * (if apart < 0.0 { -1.0 } else { 1.0 })
+                let d = side.mul(push)
+                out.a[n].p = p.sub(d)
+                out.a[n].i = out.a[n].i.sub(d)
+                one.a[0].p = u.add(d)
+                one.a[0].o = one.a[0].o.add(d)
+            }
+            let bow = e.1.mul(want * 0.6)
+            out.a[n].o = out.a[n].p.add(bow)
+            one.a[0].i = one.a[0].p.add(bow)
+        }
+        for a in one.a { out.a.push(a) }
+        if i < v.len() { from = ends[i].1 + g }
+    }
+    out
+}
+/// How far paint goes past every turn of a stroke, in a picture of that stroke by itself: to where it is less than a part of what it is before the
+/// turn. Thin fringes do not count, artwork would make them solid.
+fn turn_reach(z: Shot, r: Vec<R>) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let k: u64 = 0
+    for e in hairpins(r) {
+        let at = along(r, e.0, mut k).p
+        let side = e.1.perp()
+        let row: Vec<f32> = []
+        let n = (e.2 * 2.4 * z.k).to_u64() + 2
+        for i in 0..n {
+            // From a whole half width before the turn to somewhat more past it.
+            let d = i.to_f32() / z.k - e.2
+            let sum: f32 = 0.0
+            for m in 0..13u64 {
+                let p = at.add(e.1.mul(d)).add(side.mul((m.to_f32() / 6.0 - 1.0) * e.2 * 0.6))
+                let x = (p.x - z.x) * z.k
+                let y = (p.y - z.y) * z.k
+                if x >= 0.0 && y >= 0.0 && x < z.w.to_f32() && y < z.h.to_f32() { sum += z.px[(y.to_u64() * z.w + x.to_u64()) * 4 + 3].to_f32() }
+            }
+            row.push(sum)
+        }
+        let inside: f32 = 0.0
+        let m = fmax(e.2 * 0.7 * z.k, 1.0).to_u64()
+        for i in 0..m { if i < row.len() { inside += row[i] / m.to_f32() } }
+        let far: f32 = 0.0
+        for i in 0..row.len() { if row[i] > inside * 0.4 { far = i.to_f32() / z.k - e.2 } }
+        out.push(if inside <= 0.0 { e.2 } else { fmax(far, 0.0) })
+    }
+    out
+}

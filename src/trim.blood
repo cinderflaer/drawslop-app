@@ -1,0 +1,475 @@
+/// Slices behind crossings. A swipe with the Cut tool, or with the brush while the corner circle says Trim, takes away the piece of line it
+/// crosses, as far as the nearest crossings on both sides. A swipe that meets no line takes the fill it runs over.
+namespace drawslop
+
+/// A line as straight bits, each point with its place: segment number plus part. Every sixteen bits share a box, so far ones are skipped at once.
+struct Track { v: Vec<(f64, P)> = [], lo: Vec<P> = [], hi: Vec<P> = [], a: P = P {}, b: P = P {} }
+priv const RUN: u64 = 16
+priv fn track(q: Path) -> Track {
+    let o = Track {}
+    let n = q.a.len()
+    if n > 0 && q.segs() == 0 { o.v.push((0.0, q.a[0].p)) }
+    for k in 0..q.segs() {
+        let a = q.a[k]
+        let b = q.a[(k + 1) % n]
+        let m = flat_steps(a.p, a.o, b.i, b.p, 0.02) * 2
+        for i in (if k == 0 { 0u64 } else { 1u64 })..=m {
+            let t = i.to_f32() / m.to_f32()
+            o.v.push((k.to_f64() + t.to_f64(), cubic(a.p, a.o, b.i, b.p, t)))
+        }
+    }
+    box_runs(mut o)
+    o
+}
+priv fn track_of(t: Vec<P>) -> Track {
+    let o = Track {}
+    for k in 0..t.len() { o.v.push((k.to_f64(), t[k])) }
+    box_runs(mut o)
+    o
+}
+priv fn box_runs(mut o: Track) {
+    let n = o.v.len()
+    o.a = pt(1.0e9, 1.0e9)
+    o.b = pt(-1.0e9, -1.0e9)
+    let i: u64 = 0
+    while i + 1 < n {
+        let lo = o.v[i].1
+        let hi = lo
+        for k in i + 1..(if i + RUN < n { i + RUN + 1 } else { n }) {
+            lo = pt(fmin(lo.x, o.v[k].1.x), fmin(lo.y, o.v[k].1.y))
+            hi = pt(fmax(hi.x, o.v[k].1.x), fmax(hi.y, o.v[k].1.y))
+        }
+        o.lo.push(lo)
+        o.hi.push(hi)
+        o.a = pt(fmin(o.a.x, lo.x), fmin(o.a.y, lo.y))
+        o.b = pt(fmax(o.b.x, hi.x), fmax(o.b.y, hi.y))
+        i += RUN
+    }
+}
+@inline priv fn clear_of(a: P, b: P, c: P, d: P) -> bool { a.x > d.x || b.x < c.x || a.y > d.y || b.y < c.y }
+/// How far along a-b and c-d they cross.
+priv fn cross_at(a: P, b: P, c: P, d: P) -> Option<(f32, f32)> {
+    if fmax(a.x, b.x) < fmin(c.x, d.x) || fmin(a.x, b.x) > fmax(c.x, d.x) || fmax(a.y, b.y) < fmin(c.y, d.y) || fmin(a.y, b.y) > fmax(c.y, d.y) { return .None }
+    let u = b.sub(a)
+    let v = d.sub(c)
+    let k = u.cross(v)
+    if k == 0.0 { return .None }
+    let t = c.sub(a).cross(v) / k
+    let s = c.sub(a).cross(u) / k
+    if t < 0.0 || t > 1.0 || s < 0.0 || s > 1.0 { return .None }
+    .Some((t, s))
+}
+/// Where two lines cross: the place on each, and the sine of the angle between them. `same`: a line with itself.
+priv fn crossings(u: Track, v: Track, same: bool, round: bool) -> Vec<(f64, f64, f32)> {
+    let out: Vec<(f64, f64, f32)> = []
+    if u.lo.len() == 0 || v.lo.len() == 0 || clear_of(u.a, u.b, v.a, v.b) { return out }
+    let n = u.v.len()
+    let m = v.v.len()
+    for x in 0..u.lo.len() {
+        if clear_of(u.lo[x], u.hi[x], v.a, v.b) { continue }
+        for y in (if same { x } else { 0 })..v.lo.len() {
+            if clear_of(u.lo[x], u.hi[x], v.lo[y], v.hi[y]) { continue }
+            for i in x * RUN + 1..(if x * RUN + RUN < n { x * RUN + RUN + 1 } else { n }) {
+                let a = u.v[i - 1]
+                let b = u.v[i]
+                for k in y * RUN + 1..(if y * RUN + RUN < m { y * RUN + RUN + 1 } else { m }) {
+                    if same && (k < i + 2 || (round && i == 1 && k + 1 == m)) { continue }
+                    let c = v.v[k - 1]
+                    let d = v.v[k]
+                    if cross_at(a.1, b.1, c.1, d.1) is .Some(z) {
+                        out.push((a.0 + (b.0 - a.0) * z.0.to_f64(), c.0 + (d.0 - c.0) * z.1.to_f64(), std.f32.abs(b.1.sub(a.1).unit().cross(d.1.sub(c.1).unit()))))
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+/// Is any bit of a track within reach of a point?
+priv fn beside_track(t: Track, p: P, r: f32) -> bool {
+    if p.x < t.a.x - r || p.y < t.a.y - r || p.x > t.b.x + r || p.y > t.b.y + r { return false }
+    for k in 0..t.lo.len() {
+        if p.x < t.lo[k].x - r || p.y < t.lo[k].y - r || p.x > t.hi[k].x + r || p.y > t.hi[k].y + r { continue }
+        for i in k * RUN + 1..(if k * RUN + RUN < t.v.len() { k * RUN + RUN + 1 } else { t.v.len() }) { if seg_dist(p, t.v[i - 1].1, t.v[i].1) < r { return true } }
+    }
+    false
+}
+/// Half the width a stroke shows at a place.
+struct Girth { q: Path = Path {}, r: Ruler = Ruler {}, b: Brush = Brush {}, gone: P = P {} }
+priv fn girth(s: Shape, q: Path) -> Girth {
+    let o = Girth { q: q.clone(), r: ruler(q), b: s.brush, gone: pt(q.missing().0, q.missing().1) }
+    if !s.stroke { o.b = Brush { size: 0.0 } }
+    o
+}
+priv fn Girth.at(o: Girth, g: f64) -> f32 {
+    let m = o.q.segs()
+    if m == 0 || o.b.size <= 0.0 { return 0.0 }
+    let k = clampf(std.f64.floor(g).to_f32(), 0.0, (m - 1).to_f32()).to_u64()
+    let t = clampf((g - k.to_f64()).to_f32(), 0.0, 1.0)
+    let w = (if o.q.marked() { path_in(o.q, o.r, k, t).w } else { path_in(o.q, Ruler {}, k, t).w }) * o.b.size * 0.5
+    if o.q.closed { w } else { w * taper_at(o.b, o.gone.x + o.r.at(k, t) * o.r.len, o.gone.x + o.r.len + o.gone.y) }
+}
+/// Something that can end a piece: its place, how far the line must stop short of it so that a wide round end does not stick out behind a
+/// thin line, and how wide what it meets is. `soft` ones are borders of fills, which lie under the lines.
+@derive(Copy)
+pub struct Stop { at: f64 = 0.0, short: f32 = 0.0, half: f32 = 0.0, soft: bool = false }
+/// What stays of a path when the pieces around `hits` go, each up to the nearest of `marks`. `.None` when nothing goes.
+pub fn trimmed(q: Path, hits: Vec<f64>, marks: Vec<f64>) -> Option<Vec<Path>> {
+    let v: Vec<Stop> = []
+    for k in marks { v.push(Stop { at: k }) }
+    left_of(q, hits, v, 0.0)
+}
+/// `least`: a scrap no longer than this at a loose end is not worth keeping.
+pub fn left_of(q: Path, hits: Vec<f64>, marks: Vec<Stop>, least: f32) -> Option<Vec<Path>> {
+    let m = q.segs().to_f64()
+    let r = ruler(q)
+    let gone: Vec<(f64, f64)> = []
+    for g in hits {
+        let lo: f64 = -1.0e9
+        let hi: f64 = 1.0e9
+        let lo_at = Stop {}
+        let hi_at = Stop {}
+        for k in marks { for turn in [-1.0f64, 0.0, 1.0] {
+            if turn != 0.0 && !q.closed { continue }
+            let at = k.at + turn * m
+            if at < g && at > lo {
+                lo = at
+                lo_at = k
+            }
+            if at > g && at < hi {
+                hi = at
+                hi_at = k
+            }
+        } }
+        // A line nothing crosses has no piece to take.
+        if lo < -1.0e8 && hi > 1.0e8 { continue }
+        if lo < -1.0e8 { lo = 0.0 } else { if lo_at.short > 0.0 { lo = went(q, r, lo, 0.0 - lo_at.short) } }
+        if hi > 1.0e8 { hi = m } else { if hi_at.short > 0.0 { hi = went(q, r, hi, hi_at.short) } }
+        if hi - lo >= m && q.closed { return .Some([]) }
+        gone.push((lo, hi))
+    }
+    if gone.len() == 0 { return .None }
+    let from: f64 = 0.0
+    let end = m
+    if q.closed {
+        // Go round from the end of one gap.
+        from = gone[0].1
+        end = from + m
+        for e in mut gone { while e.0 < from - 1.0e-9 { e = (e.0 + m, e.1 + m) } }
+    }
+    gone.sort_by { x, y => if x.0 < y.0 { Ordering.Less } else { if x.0 > y.0 { Ordering.Greater } else { Ordering.Equal } } }
+    let out: Vec<Path> = []
+    let at = from
+    for e in gone {
+        if e.0 > at + 0.000001 { keep(mut out, q, r, at, e.0, least) }
+        if e.1 > at { at = e.1 }
+    }
+    if end > at + 1.0e-6 { keep(mut out, q, r, at, end, least) }
+    .Some(move out)
+}
+priv fn keep(mut out: Vec<Path>, q: Path, r: Ruler, from: f64, to: f64, least: f32) {
+    if (to - from) * r.len.to_f64() < 0.02 { return }
+    if !q.closed && least > 0.0 && (from <= 0.0 || to >= q.segs().to_f64()) {
+        let m = q.segs()
+        if (share_at(r, m, to) - share_at(r, m, from)) * r.len < least { return }
+    }
+    out.push(sub_path(q, from, to))
+}
+/// The place `d` further along a path.
+priv fn went(q: Path, r: Ruler, at: f64, d: f32) -> f64 {
+    let m = q.segs()
+    let turn: f64 = 0.0
+    let g = at
+    while g < 0.0 {
+        g = g + m.to_f64()
+        turn = turn - m.to_f64()
+    }
+    let u = share_at(r, m, g) + d / r.len
+    if q.closed {
+        while u < 0.0 {
+            u += 1.0
+            turn = turn - m.to_f64()
+        }
+        while u >= 1.0 {
+            u -= 1.0
+            turn = turn + m.to_f64()
+        }
+    }
+    let e = r.find(u)
+    e.0.to_f64() + e.1.to_f64() + turn
+}
+/// The lines of the drawing as tracks, made when they are asked for.
+struct Tracks { of: Vec<u64> = [], all: Vec<Vec<Track>> = [] }
+fn Tracks.want(mut t: Tracks, a: App, id: u64) -> u64 {
+    if t.of.len() == 0 { t.of = Vec.filled(a.pool.len(), 0) }
+    if t.of[id] == 0 {
+        let v: Vec<Track> = []
+        for q in a.pool[id].sh.paths { v.push(track(q)) }
+        t.all.push(move v)
+        t.of[id] = t.all.len()
+    }
+    t.of[id] - 1
+}
+/// Everything that can end a piece of path `j` of shape `id`: other lines, borders of shapes, line ends that rest on it, and the path itself.
+priv fn App.marks_on(a: App, mut ts: Tracks, id: u64, j: u64) -> Vec<Stop> {
+    let out: Vec<Stop> = []
+    let own = a.pool[id].sh.paths[j].clone()
+    let w = girth(a.pool[id].sh, own)
+    let me = ts.want(a, id)
+    let u = ts.all[me][j].clone()
+    let end = own.segs().to_f64()
+    let ends: [(f64, P, f32); 2] = [(0.0, own.a[0].p, w.at(0.0)), (end, own.a[own.a.len() - 1].p, w.at(end))]
+    let room = a.pool[id].sh.brush.size
+    let own_most = if a.pool[id].sh.stroke { room * 0.5 * widest_of(own) } else { 0.0 }
+    for l in a.doc.layers {
+        if !l.visible || l.ghost { continue }
+        for k in l.items {
+            if a.pool[k].lo.x > u.b.x + room || a.pool[k].hi.x < u.a.x - room || a.pool[k].lo.y > u.b.y + room || a.pool[k].hi.y < u.a.y - room { continue }
+            let s: view Shape = a.pool[k].sh
+            if erases(s) || smears(s) || s.wipe || !s.tex.is_empty() { continue }
+            let at = ts.want(a, k)
+            for z in 0..s.paths.len() {
+                if k == id && z == j { continue }
+                let soft = !s.stroke
+                let n = s.paths[z].a.len()
+                if n == 0 { continue }
+                let far = s.brush.size * 0.55 + room
+                let cs = crossings(u, ts.all[at][z], false, false)
+                let mine_near = !own.closed && (beside_track(ts.all[at][z], ends[0].1, far) || beside_track(ts.all[at][z], ends[1].1, far))
+                let its_near = !s.paths[z].closed && !soft && (beside_track(u, s.paths[z].a[0].p, far) || beside_track(u, s.paths[z].a[n - 1].p, far))
+                if cs.len() == 0 && !mine_near && !its_near { continue }
+                let o = girth(s, s.paths[z])
+                // Further apart than both are wide, two lines don't touch.
+                let most = own_most + (if s.stroke { s.brush.size * 0.5 * widest_of(s.paths[z]) } else { 0.0 }) + 0.05
+                for c in cs {
+                    let mine = w.at(c.0)
+                    let half = o.at(c.1)
+                    // A border that runs along with the line does not end it.
+                    if soft && c.2 < 0.35 { continue }
+                    let short = if soft || mine < half * 1.05 { 0.0 } else { fmin((mine - half) / fmax(c.2, 0.35), mine * 1.5) }
+                    out.push(Stop { at: c.0, short: short, half: half, soft: soft })
+                }
+                // Its own end resting on the other line, as after an earlier trim.
+                if mine_near { for e in ends {
+                    let c = nearest_in(s.paths[z], e.1, most)
+                    if c.1 >= most { continue }
+                    let half = o.at(c.0)
+                    if c.1 < e.2 + half + 0.01 { out.push(Stop { at: e.0, half: half, soft: soft }) }
+                } }
+                if !its_near { continue }
+                let last = s.paths[z].segs().to_f64()
+                for e in [(0.0f64, s.paths[z].a[0].p), (last, s.paths[z].a[n - 1].p)] {
+                    if !beside_track(u, e.1, far) { continue }
+                    let c = nearest_in(own, e.1, most)
+                    if c.1 >= most { continue }
+                    let half = o.at(e.0)
+                    let mine = w.at(c.0)
+                    if c.1 < mine + half + 0.01 { out.push(Stop { at: c.0, half: half, short: if mine < half * 1.05 { 0.0 } else { mine - half } }) }
+                }
+            }
+        }
+    }
+    // Where it crosses itself, both passes count.
+    for c in crossings(u, u, true, own.closed) {
+        let x = w.at(c.0)
+        let y = w.at(c.1)
+        out.push(Stop { at: c.0, half: y, short: fmin(fmax(x - y, 0.0) / fmax(c.2, 0.35), x * 1.5) })
+        out.push(Stop { at: c.1, half: x, short: fmin(fmax(y - x, 0.0) / fmax(c.2, 0.35), y * 1.5) })
+    }
+    // Colour ends somewhere under the lines around it, so lines are what counts; borders of shapes only where no line crosses at all.
+    let hard = false
+    for e in out { if !e.soft { hard = true } }
+    if hard { out.retain { e => !e.soft } }
+    out
+}
+/// Lines the Cut tool can take pieces of.
+priv fn App.is_line(a: App, id: u64) -> bool { a.pool[id].sh.stroke && !erases(a.pool[id].sh) && !smears(a.pool[id].sh) && !a.pool[id].sh.wipe && a.pool[id].sh.tex.is_empty() }
+/// Takes the pieces of lines that `t` crosses in one layer. 0: it met no line, 1: only lines without crossings, 2: done.
+priv fn App.trim_lines(mut a: App, t: Vec<P>, l: u64, dot: bool) -> u64 needs { Host } {
+    if !a.doc.layers[l].visible || a.doc.layers[l].ghost || a.doc.layers[l].locked { return 0 }
+    let px = a.px() * a.dpi
+    let slack = (if dot { 7.0 } else { 4.0 }) * px
+    let knife = track_of(t)
+    let bb = bounds([t.clone()])
+    let ts = Tracks {}
+    let todo: Vec<(u64, Vec<u64>)> = []
+    let met = false
+    let list = a.free_items(l)
+    for n in 0..list.len() {
+        // A tap takes one piece only: the topmost.
+        let id = list[if dot { list.len() - 1 - n } else { n }]
+        if dot && todo.len() > 0 { break }
+        if !a.is_line(id) { continue }
+        if a.pool[id].lo.x > bb.1.x + slack || a.pool[id].hi.x < bb.0.x - slack || a.pool[id].lo.y > bb.1.y + slack || a.pool[id].hi.y < bb.0.y - slack { continue }
+        let at = ts.want(a, id)
+        let by: Vec<u64> = []
+        let any = false
+        let count = a.pool[id].sh.paths.len()
+        let left: Vec<Option<Vec<Path>>> = []
+        for j in 0..count {
+            let q = a.pool[id].sh.paths[j].clone()
+            if q.segs() == 0 {
+                left.push(.None)
+                continue
+            }
+            let hits: Vec<f64> = []
+            if dot {
+                let e = nearest_on([q.clone()], t[0])
+                if e.2 < slack + girth(a.pool[id].sh, q).at(e.1) { hits.push(e.1) }
+            } else {
+                for c in crossings(ts.all[at][j], knife, false, false) { hits.push(c.0) }
+            }
+            let sure = hits.len() > 0
+            if !dot && !q.closed {
+                // A swipe just past the tip of a short overshoot means that one too.
+                let end = q.segs().to_f64()
+                for e in [(0.0f64, q.a[0].p), (end, q.a[q.a.len() - 1].p)] {
+                    let far: f32 = 1.0e9
+                    for k in 1..t.len() { far = fmin(far, seg_dist(e.1, t[k - 1], t[k])) }
+                    if far < slack { hits.push(if e.0 == 0.0 { 0.00001 } else { end - 0.00001 }) }
+                }
+            }
+            if hits.len() == 0 {
+                left.push(.None)
+                continue
+            }
+            let marks = a.marks_on(mut ts, id, j)
+            if !sure {
+                // Only when that end really is a short tail.
+                let r = ruler(q)
+                hits.retain { g => tail_len(q, r, marks, g < 1.0) < 30.0 * px }
+                if hits.len() == 0 {
+                    left.push(.None)
+                    continue
+                }
+            }
+            met = true
+            let w = girth(a.pool[id].sh, q)
+            let v = left_of(q, hits, marks, fmax(w.at(0.0), w.at(q.segs().to_f64())) + a.pool[id].sh.brush.size * 0.1)
+            if v.is_some() { any = true }
+            left.push(move v)
+        }
+        if !any { continue }
+        // Colour that belongs to the outline stays, as a shape of its own.
+        if a.pool[id].sh.fill { by.push(a.alloc(Shape { stroke: false, ..a.pool[id].sh.clone() })) }
+        for j in 0..count {
+            let q = a.pool[id].sh.paths[j].clone()
+            match left[j].clone() {
+                .Some(v) => for z in v { by.push(a.alloc(Shape { fill: false, ..piece_of(a.pool[id].sh, q, z) })) }
+                .None => by.push(a.alloc(Shape { paths: [q.clone()], fill: false, ..a.pool[id].sh.clone() }))
+            }
+        }
+        todo.push((id, move by))
+    }
+    if todo.len() == 0 { return if met { 1 } else { 0 } }
+    // Lines that cross each other are measured before any of them changes.
+    a.mark()
+    for e in todo { a.swap_in(e.0, e.1.clone()) }
+    a.sel.clear()
+    2
+}
+/// How long the loose end of a line is, from the tip to the first thing it crosses.
+priv fn tail_len(q: Path, r: Ruler, marks: Vec<Stop>, first: bool) -> f32 {
+    let m = q.segs()
+    let best: f32 = 1.0e9
+    for k in marks {
+        if k.soft { continue }
+        let s = share_at(r, m, k.at) * r.len
+        best = fmin(best, if first { s } else { r.len - s })
+    }
+    best
+}
+/// Takes away the fills that `t` runs through in one layer, whichever lies on top; a line around one stays.
+priv fn App.take_fills(mut a: App, t: Vec<P>, l: u64) -> bool needs { Host } {
+    if !a.doc.layers[l].visible || a.doc.layers[l].ghost || a.doc.layers[l].locked { return false }
+    let step = 4.0 * a.px() * a.dpi
+    let run: Vec<(u64, u64)> = []
+    for k in 1..t.len() {
+        let n = clampf(std.f32.ceil(t[k].dist(t[k - 1]) / step), 1.0, 2000.0).to_u64()
+        for i in 0..n {
+            let p = t[k - 1].mix(t[k], i.to_f32() / n.to_f32())
+            let .Some(id) = a.fill_at(p, l) else { continue }
+            let has = false
+            for z in 0..run.len() { if run[z].0 == id {
+                run[z] = (id, run[z].1 + 1)
+                has = true
+            } }
+            if !has { run.push((id, 1)) }
+        }
+    }
+    run.retain { e => e.1 >= 5 }
+    if run.len() == 0 { return false }
+    a.mark()
+    for e in run { a.unfill(e.0) }
+    a.sel.clear()
+    a.nav_new = true
+    a.say(if run.len() == 1 { "Fill taken away" } else { "${run.len()} fills taken away" })
+    true
+}
+/// The topmost fill of a layer at a point.
+pub fn App.fill_at(a: App, p: P, l: u64) -> Option<u64> {
+    let list = a.free_items(l)
+    let n = list.len()
+    for k in 0..n {
+        let id = list[n - 1 - k]
+        if !a.pool[id].sh.fill || a.pool[id].sh.wipe || !a.pool[id].sh.tex.is_empty() || a.pool[id].sh.burn.len() > 0 { continue }
+        if p.x < a.pool[id].lo.x || p.y < a.pool[id].lo.y || p.x > a.pool[id].hi.x || p.y > a.pool[id].hi.y { continue }
+        if a.pool[id].sh.area.len() > 0 && !inside_all(a.pool[id].sh.area, p) { continue }
+        if inside_all(rings(a.pool[id].sh, 0.1), p) { return .Some(id) }
+    }
+    .None
+}
+/// Takes the colour out of a shape. What had no line either goes altogether.
+pub fn App.unfill(mut a: App, id: u64) needs { Host } {
+    if !a.pool[id].sh.stroke { return a.swap_in(id, []) }
+    let n = a.alloc(Shape { fill: false, ..a.pool[id].sh.clone() })
+    a.swap_in(id, [n])
+}
+/// A tap with the Fill tool set to Remove fill: the colour there goes, from the layer in use first.
+pub fn App.remove_fill(mut a: App, p: P) needs { Host } {
+    let n = a.doc.layers.len()
+    for k in 0..=n {
+        let l = if k == 0 { a.cur } else { n - k }
+        if k > 0 && (l == a.cur || a.inp.here) { continue }
+        if !a.doc.layers[l].visible || a.doc.layers[l].ghost || a.doc.layers[l].locked { continue }
+        if a.fill_at(p, l) is .Some(id) {
+            a.mark()
+            a.unfill(id)
+            a.sel.clear()
+            a.nav_new = true
+            return
+        }
+    }
+    a.say("No fill here")
+}
+/// Slices along the trail. A tap (`dot`) takes the piece under the pen. False when there was nothing to take.
+pub fn App.slice(mut a: App, t: Vec<P>, dot: bool) -> bool needs { Host } {
+    // First the layer in use, lines before fills; then the other layers, from the top.
+    let order: Vec<u64> = [a.cur]
+    for k in 0..a.doc.layers.len() { if a.doc.layers.len() - 1 - k != a.cur { order.push(a.doc.layers.len() - 1 - k) } }
+    let met = false
+    let mine = a.trim_lines(t, order[0], dot)
+    if mine == 2 { return true }
+    if mine == 1 { met = true } else { if !dot && a.take_fills(t, order[0]) { return true } }
+    for k in 1..order.len() {
+        let r = a.trim_lines(t, order[k], dot)
+        if r == 2 { return true }
+        if r == 1 { met = true }
+    }
+    if !met && !dot { for k in 1..order.len() { if a.take_fills(t, order[k]) { return true } } }
+    a.say(if met { "Nothing crosses that line, so there is no piece to take" } else { "Swipe across a piece of line between two crossings, or over a fill" })
+    false
+}
+pub fn App.trim_swipe(mut a: App) -> bool needs { Host } { a.slice(a.trail.clone(), false) }
+/// Is the brush slicing for now? A double tap on the corner circle turns that on, and one tap off.
+pub fn App.trimming(a: App) -> bool { a.circ_trim && a.tool == .Brush && !a.circle && !a.zen }
+/// Turns slicing on or off from the keyboard.
+pub fn App.trim_key(mut a: App) {
+    let on = !(a.circ_trim && a.tool == .Brush)
+    a.tool = .Brush
+    a.circ_tool = .Brush
+    a.circ_lock = false
+    a.circ_trim = on
+    a.zen = false
+    a.say(if on { "Trim: slice off what sticks out. T or a tap on the circle stops" } else { "Trim off" })
+}

@@ -1,0 +1,141 @@
+/// Whether the eraser or a tap meets a line, for many places at once: a line is only worked out where one of those places can reach it,
+/// and only once however many there are. Under an eraser each place used to work out every line again from end to end.
+namespace drawslop
+
+/// The box around some places.
+priv fn box_around(ps: [P]) -> (P, P) {
+    let lo = ps[0]
+    let hi = ps[0]
+    for p in ps {
+        lo = pt(fmin(lo.x, p.x), fmin(lo.y, p.y))
+        hi = pt(fmax(hi.x, p.x), fmax(hi.y, p.y))
+    }
+    (lo, hi)
+}
+/// Whether segment `k` can come within `far` of a box: its handles hold the curve in.
+@inline fn seg_near(q: Path, k: u64, lo: P, hi: P, far: f32) -> bool {
+    let a: view Anchor = q.a[k]
+    let b: view Anchor = q.a[if k + 1 < q.a.len() { k + 1 } else { 0 }]
+    !(fmin(fmin(a.p.x, a.o.x), fmin(b.i.x, b.p.x)) - far > hi.x || fmax(fmax(a.p.x, a.o.x), fmax(b.i.x, b.p.x)) + far < lo.x || fmin(fmin(a.p.y, a.o.y), fmin(b.i.y, b.p.y)) - far > hi.y || fmax(fmax(a.p.y, a.o.y), fmax(b.i.y, b.p.y)) + far < lo.y)
+}
+/// No place on a path is wider than this. A little more than its widest point, for what rounding does.
+fn widest_of(q: Path) -> f32 {
+    let w: f32 = 0.0
+    if q.ws.len() > 0 { for e in q.ws { w = fmax(w, e.w) } } else { for e in q.a { w = fmax(w, e.w) } }
+    w * 1.05 + 0.001
+}
+priv fn bit_met(b: Brush, line: bool, u: S, v: S, ps: [P], slack: f32) -> bool {
+    let r = if line { b.size * 0.5 * fmax(v.w, u.w) } else { 0.0 }
+    for p in ps {
+        if seg_dist(p, u.p, v.p) <= r + slack { return true }
+        if b.lead > 0.0 && line && under_lead(b, u, v, p, slack) { return true }
+    }
+    false
+}
+/// Is one of the places on the painted line, or on the edge of a shape without one?
+pub fn on_line_any(a: App, id: u64, ps: [P], slack: f32) -> bool {
+    if ps.len() == 0 { return false }
+    let s: view Shape = a.pool[id].sh
+    let bb = box_around(ps)
+    let one: Vec<S> = []
+    for q in s.paths {
+        let half = if s.stroke { s.brush.size * 0.5 * widest_of(q) } else { 0.0 }
+        let far = half * (1.0 + (if s.brush.lead > 0.0 { 20.0 * s.brush.lead } else { 0.0 })) + slack + 0.01
+        let all: Vec<S> = []
+        for k in 0..q.segs() {
+            if !seg_near(q, k, bb.0, bb.1, far) { continue }
+            if q.marked() {
+                // Its points can lie anywhere: the whole line, once.
+                all = flatten(q, 0.2, 4)
+                break
+            }
+            one.clear()
+            flatten_seg(q, k, 0.2, 4, mut one)
+            let was = seg_start(q, k)
+            for e in one {
+                if bit_met(s.brush, s.stroke, was, e, ps, slack) { return true }
+                was = e
+            }
+        }
+        for k in 1..all.len() { if bit_met(s.brush, s.stroke, all[k - 1], all[k], ps, slack) { return true } }
+    }
+    false
+}
+/// Is one of the places on the shape as drawn? The same as asking `hits` for each.
+pub fn hits_any(a: App, id: u64, all: [P], slack: f32) -> bool {
+    let ps: Vec<P> = []
+    let lo = a.pool[id].lo
+    let hi = a.pool[id].hi
+    let s: view Shape = a.pool[id].sh
+    for p in all { if lo.x - slack < p.x && hi.x + slack > p.x && lo.y - slack < p.y && hi.y + slack > p.y && (s.area.len() == 0 || inside_all(s.area, p)) { ps.push(p) } }
+    if ps.len() == 0 { return false }
+    if !s.tex.is_empty() {
+        if a.tool != .Select { return false }
+        for p in ps { if stamp_hit(s, p) { return true } }
+        return false
+    }
+    if s.fill {
+        let r = rings(s, 0.1)
+        for p in ps { if inside_all(r, p) { return true } }
+    }
+    on_line_any(a, id, ps, slack)
+}
+
+// ---- One step to undo, and only when there is something to undo
+/// Before the first thing the eraser takes away. Nothing found means no step, and what could be redone still can.
+pub fn App.mark_rub(mut a: App) {
+    if a.rub_marked { return }
+    a.rub_marked = true
+    a.mark()
+}
+/// Whether an eraser stroke passes over any paint on the layer in use.
+pub fn App.rubs_any(a: App, made: Shape) -> bool {
+    let r = made.brush.size * 0.5
+    let ways: Vec<Vec<P>> = []
+    for m in a.mirrors() { for q in made.paths {
+        let c = q.clone()
+        c.map(m)
+        let t: Vec<P> = []
+        let w: f32 = 1.0
+        for s in flatten(c, 0.5, 2) {
+            t.push(s.p)
+            w = fmax(w, s.w)
+        }
+        // Tips can be thrown beside the line, laid over with the pen or drawn out: better a step too many than paint that stays.
+        ways.push(along_way(t, r * w * reach_of(made.brush)))
+    } }
+    let far = r * reach_of(made.brush)
+    for id in a.doc.layers[a.cur].items {
+        if erases(a.pool[id].sh) { continue }
+        // Grain burnt into the layer is paint as well.
+        if a.pool[id].sh.burn.len() > 0 { return true }
+        for t in ways { if a.touched(id, t, far) { return true } }
+    }
+    false
+}
+/// How far a brush may paint beside its line, in half widths.
+priv fn reach_of(b: Brush) -> f32 {
+    let k: f32 = 1.2 + b.scatter * 4.0 + b.lead * 20.0
+    if b.mode == MODE_ART || b.mode == MODE_PATTERN || b.mode == MODE_STAMP { k += 2.0 }
+    if b.mode == MODE_DAB {
+        k = k * fmax(b.dab.main.size, 1.0) * (1.0 + b.dab.t_size * 3.0) * (1.0 + b.dab.v_size) + (b.dab.main.side + b.dab.main.run) * 4.0
+        if b.dab.ps is .Some(p) { k += p.a.scat * 4.0 + 1.0 }
+    }
+    k
+}
+/// Points along a trail, close enough together that a round eraser misses nothing between them.
+fn along_way(trail: [P], r: f32) -> Vec<P> {
+    let v: Vec<P> = []
+    for k in 0..trail.len() {
+        let from = trail[if k > 0 { k - 1 } else { 0 }]
+        let m = std.f32.ceil(from.dist(trail[k]) / fmax(r * 0.7, 0.5)).to_u64() + 1
+        for z in 1..=m { v.push(from.mix(trail[k], z.to_f32() / m.to_f32())) }
+    }
+    v
+}
+/// Whether paint of a shape lies within `r` of one of the places.
+fn App.touched(a: App, id: u64, way: [P], r: f32) -> bool {
+    if a.pool[id].sh.tex.is_empty() { return hits_any(a, id, way, r) }
+    for p in way { if p.x > a.pool[id].lo.x - r && p.x < a.pool[id].hi.x + r && p.y > a.pool[id].lo.y - r && p.y < a.pool[id].hi.y + r { return true } }
+    false
+}

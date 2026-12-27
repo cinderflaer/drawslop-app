@@ -1,0 +1,52 @@
+/// Texture shapes: every kind can be drawn, comes back the same, differs with another number, and stays small enough to keep in a file.
+namespace drawslop
+
+/// Every kind of one group. The groups are tests of their own, so they can run side by side.
+fn sound_group(g: u64) {
+    for k in STAMP_SPLIT[g]..STAMP_SPLIT[g + 1] {
+        let a = stamp_ink(k, 1)
+        assert a.len() > 1000
+        assert a.len() < 400000
+        assert a == stamp_ink(k, 1)
+        let s = Shape { fill: true, stroke: false, tex: a.clone(), t1: pt(100.0, 0.0), t2: pt(0.0, 100.0) }
+        assert stamp_rings(s).len() > 2
+    }
+    // Another number is another texture.
+    assert stamp_ink(STAMP_SPLIT[g], 1) != stamp_ink(STAMP_SPLIT[g], 2)
+}
+test "textures are small and repeatable: dust" { sound_group(0) }
+test "textures are small and repeatable: scratches" { sound_group(1) }
+test "textures are small and repeatable: rollers" { sound_group(2) }
+test "textures are small and repeatable: sprays" { sound_group(3) }
+test "textures are small and repeatable: cloth" { sound_group(4) }
+test "textures are small and repeatable: folds" { sound_group(5) }
+test "textures are small and repeatable: faults" { sound_group(6) }
+test "textures are small and repeatable: halftones" { sound_group(7) }
+test "shelf tiles are made in steps and end up with ink in them" {
+    for k in 0..STAMP_NAMES.len() {
+        let m = Batch {}
+        let done: Vec<u8> = []
+        let steps: u64 = 0
+        while done.len() == 0 {
+            steps += 1
+            if stamp_tile(mut m, k, 5) is .Some(px) { done = px.clone() }
+        }
+        assert steps < 20
+        let sum: u64 = 0
+        for i in 0..done.len() / 2 { sum += done[i * 2].to_u64() }
+        assert sum / (done.len() / 2) > 1
+        assert sum / (done.len() / 2) < 225
+    }
+}
+test "a texture moves as a whole and old shapes stay plain" {
+    let s = Shape { fill: true, stroke: false, tex: stamp_ink(21, 3), t1: pt(100.0, 0.0), t2: pt(0.0, 100.0) }
+    let was = stamp_rings(s)
+    s.map(Mat.shift(50.0, 7.0))
+    let now = stamp_rings(s)
+    assert was.len() == now.len()
+    assert std.f32.abs(now[0][0].x - was[0][0].x - 50.0) < 0.01
+    assert stamp_hit(s, pt(60.0, 20.0))
+    assert !stamp_hit(s, pt(20.0, 20.0))
+    assert way_of(Shape { wipe: true, ..s.clone() }) == .Wipe
+    assert !Shape {}.wipe
+}

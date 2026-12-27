@@ -1,0 +1,183 @@
+/// Brushes made of separate marks in the Illustrator file: see ai_marks.blood.
+namespace drawslop
+
+priv fn blank_marks() -> App needs { Host } {
+    let a = App {}
+    a.presets = presets()
+    a.sync_dirty()
+    a.reset()
+    a
+}
+priv fn bar_at(x: f32) -> Path { poly_path([pt(x, -2.0), pt(x + 5.0, -2.0), pt(x + 5.0, 2.0), pt(x, 2.0)]) }
+priv fn marks_row(b: Brush, y: f32, c: Col) -> Shape { Shape { paths: [Path { a: [corner_at(pt(100.0, y)), corner_at(pt(900.0, y))] }], brush: b, sc: c, sc2: Col { r: 0.9, g: 0.8, b: 0.1 } } }
+const LEAF: Brush = Brush { size: 34.0, min_size: 0.5, mode: 1, tip: 2, spacing: 0.6, scatter: 0.7, turn: 0.35, size_jit: 0.5, col_jit: 0.6 }
+
+test "marks are told from bands of paint" {
+    assert shows_marks(LEAF, 0.0)
+    assert !shows_marks(Brush {}, 0.0)
+    assert !shows_marks(Brush { mode: MODE_STAMP, tip: 0, spacing: 0.1 }, 0.0)
+    // A soft round brush is a band, however its size jumps; a sampled tip far apart is not.
+    let soft = Brush { mode: MODE_DAB, dab: Dab { main: Tip { spacing: 0.05 }, ps: .Some(Ps { size: Ctl { jit: 0.5 }, a: PsTip { hard: 0.0 } }) } }
+    assert !shows_marks(soft, 0.0)
+    assert shows_marks(Brush { mode: MODE_DAB, dab: Dab { main: Tip { spacing: 0.6 }, ps: .Some(Ps {}) } }, 0.0)
+    // One that smudges or rubs out has no marks of its own.
+    // Two prints at every ninth of their width: a band. Four, thrown far to either side: separate blades.
+    assert !shows_marks(Brush { mode: MODE_DAB, dab: Dab { main: Tip { spacing: 0.11, count: 2.0 }, ps: .Some(Ps { a: PsTip { hard: -1.0, scat: 0.19 } }) } }, 0.0)
+    assert shows_marks(Brush { mode: MODE_DAB, dab: Dab { main: Tip { spacing: 0.25, count: 4.0 }, ps: .Some(Ps { a: PsTip { hard: -1.0, scat: 0.56 } }) } }, 0.0)
+    // Grass: close together by number, but each print is a few thin blades. Charcoal just as close is full enough to be a band.
+    let grass = Brush { mode: MODE_DAB, dab: Dab { main: Tip { spacing: 0.25, count: 4.0 }, ps: .Some(Ps { a: PsTip { hard: -1.0, scat: 0.56, wide: 0.59 } }) } }
+    assert shows_marks_of(grass, 0.0, 0.04) && !shows_marks_of(grass, 0.0, 0.25) && !shows_marks(grass, 0.0)
+    assert !shows_marks(Brush { mode: MODE_DAB, dab: Dab { tool: 1, main: Tip { spacing: 0.6 }, ps: .Some(Ps {}) } }, 0.0)
+}
+test "the prints of a stamp brush lie as far apart as it says" {
+    let v = marks_of(marks_row(Brush { size: 20.0, min_size: 1.0, mode: 1, tip: 3, spacing: 2.0 }, 100.0, Col {}), [])
+    assert v.len() == 21
+    assert std.f32.abs(v[1].p.x - v[0].p.x - 40.0) < 0.1 && std.f32.abs(v[5].p.y - 100.0) < 0.1 && std.f32.abs(v[5].w - 10.0) < 0.1
+}
+test "a bunch is taken where the prints are as they mostly are" {
+    let v: Vec<Mark> = []
+    for i in 0..60u64 { v.push(Mark { p: pt(i.to_f32(), 0.0), w: if i < 30 { 1.0 } else { if i % 2 == 0 { 4.0 } else { 6.0 } } }) }
+    let at = typical(v, 8, pt(1.0, 0.0))
+    let has = spread_of(v, at, at + 8, pt(1.0, 0.0))
+    assert std.f32.abs(has[0] - 3.0) < 1.0
+}
+test "a row of bars paints as much as they cover" {
+    // Bars a quarter as long as they lie apart, 4 high, half strong; one of them sticks out over the end and comes back in at the start.
+    for x in [0.0f32, 17.0] {
+        let got = row_paint([AiBit { q: [bar_at(x)], op: 0.5 }], pt(1.0, 0.0), 20.0, 4.0)
+        assert std.f32.abs(got - 0.5) < 0.06
+    }
+}
+test "the middle of coloured artwork becomes the middle grey" {
+    let v: Vec<AiBit> = [AiBit { c: Col { r: 0.2, g: 0.2, b: 0.2 } }, AiBit { c: Col { r: 0.6, g: 0.6, b: 0.6 } }, AiBit { c: Col { r: 1.0, g: 1.0, b: 1.0 } }]
+    greyed(mut v)
+    assert std.f32.abs(v[1].c.r - 0.5) < 0.01 && std.f32.abs(v[2].c.g - 1.0) < 0.01 && v[0].c.b < 0.2
+}
+test "marks in several colours bring them along" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = blank_marks()
+        let green = Col { r: 0.2, g: 0.6, b: 0.2 }
+        let _ = a.add(marks_row(LEAF, 100.0, green))
+        let _ = a.add(marks_row(LEAF, 200.0, green))
+        let _ = a.add(marks_row(LEAF, 300.0, Col { r: 0.1, g: 0.2, b: 0.8 }))
+        let _ = a.add(marks_row(Brush { col_jit: 0.0, ..LEAF }, 400.0, green))
+        let own = Brush { mode: MODE_STAMP, tip: 6, own: true, spacing: 1.0 }
+        let _ = a.add(marks_row(own, 500.0, green))
+        let _ = a.add(marks_row(Brush { mine: true, ..own }, 600.0, green))
+        let j = a.pens_begin(ExportSet { kind: OUT_AI, paper: false })
+        // Another colour is another brush, the same colour is not; without colours of its own it is painted in that of the stroke.
+        assert j.kinds.len() == 5 && j.kinds[0].many && j.kinds[1].many && !j.kinds[2].many
+        assert j.kinds[0].colouring() == "3" && j.kinds[2].colouring() == "1" && j.kinds[0].how == LIVE_SCATTER
+        assert j.of.len() == 6
+    }
+}
+test "no two brushes have one name" {
+    let j = StrokeJob { kinds: [AiKind { name: "Brush" }, AiKind { name: "Brush 3" }, AiKind { name: "Brush 3" }, AiKind { name: "Brush 3" }, AiKind { name: "Brush 3 (2)" }] }
+    j.name_apart()
+    for i in 0..5u64 { for k in 0..i { assert j.kinds[i].name != j.kinds[k].name } }
+    assert j.kinds[0].name == "Brush"
+}
+test "marks that lie the way the pen leans are turned with it" {
+    // A quarter turn to the right on our canvas, whose heights go down, is one the other way round for Illustrator.
+    let r: Vec<R> = [R { t: pt(0.0, 0.5) }, R { t: pt(0.0, 0.5) }]
+    assert std.f32.abs(lean_apart(r, pt(0.5, 0.0)) + 90.0) < 0.1
+    assert lean_apart([R {}], pt(0.5, 0.0)) == 0.0
+}
+test "chance makes prints of a light touch larger, never past full size" {
+    let b = Brush { mode: MODE_DAB, dab: Dab { ps: .Some(Ps { size: Ctl { c: 2, jit: 1.0 } }) } }
+    assert std.f32.abs(pen_part(b, 0.3) - 0.6) < 0.001 && pen_part(b, 0.8) == 1.0
+    assert pen_part(Brush {}, 0.3) == 0.3f32
+}
+
+priv fn hair_brush() -> Brush { Brush { size: 40.0, min_size: 1.0, mode: MODE_DAB, dab: Dab { main: Tip { tip: 32, spacing: 1.0, size: 1.0 }, ps: .Some(Ps { ang: Ctl { c: 0 }, a: PsTip { hard: -1.0, wide: 0.1 } }) } } }
+test "a mark is as large along the line as across it" {
+    let far = pt(200.0, 0.0)
+    let a = mark_run(Path { a: [corner_at(P {}), corner_at(far)] }, hair_brush())
+    let b = mark_run(Path { a: [corner_at(P {}), corner_at(pt(0.0, 200.0))] }, hair_brush())
+    assert std.f32.abs(a[0].h - 20.0) < 0.1 && std.f32.abs(b[0].h - 20.0) < 0.1
+    // The paint of a stroke does reach less far where its hairs lie along it.
+    let c = paint_run(Path { a: [corner_at(P {}), corner_at(far)] }, hair_brush())
+    let d = paint_run(Path { a: [corner_at(P {}), corner_at(pt(0.0, 200.0))] }, hair_brush())
+    assert fmin(c[0].h, d[0].h) < 5.0
+}
+test "a bunch is taken where the prints are evenly spread" {
+    let v: Vec<Mark> = []
+    for i in 0..17u64 { v.push(Mark { p: pt(i.to_f32() * 2.0, 0.0), w: 3.0 }) }
+    assert clumps(v, 0, 16, pt(1.0, 0.0)) < 0.01
+    for i in 0..8u64 { v[i].w = 9.0 }
+    assert clumps(v, 0, 16, pt(1.0, 0.0)) > 0.5
+}
+test "a few prints have the colours of all, the first few of them too" {
+    let v: Vec<Mark> = []
+    for i in 0..400u64 { v.push(Mark { c: Col { r: 1.0, g: (i * 37 % 400).to_f32() / 400.0, b: 0.2 } }) }
+    let c = fair_colours(v, 14)
+    let few: f32 = 0.0
+    let all: f32 = 0.0
+    let low: f32 = 1.0
+    let high: f32 = 0.0
+    for i in 0..14u64 {
+        all += c[i].g / 14.0
+        if i < 5 { few += c[i].g / 5.0 }
+        low = fmin(low, c[i].g)
+        high = fmax(high, c[i].g)
+    }
+    assert c.len() == 14 && std.f32.abs(all - 0.5) < 0.02 && std.f32.abs(few - 0.5) < 0.12 && low < 0.06 && high > 0.94
+}
+
+test "how wide marks are on the whole" {
+    assert std.f32.abs(slimness([bar_bit(20.0, 0.3)]) - 0.3) < 0.02
+    assert std.f32.abs(slimness([bar_bit(400.0, 12.0)]) - 12.0) < 0.6
+}
+priv fn bar_bit(long: f32, wide: f32) -> AiBit { AiBit { op: 1.0, q: [poly_path([pt(0.0, 0.0), pt(long, 0.0), pt(long, wide), pt(0.0, wide)])] } }
+test "marks in the file are as large and as many as those of the app" {
+    let k = AiKind { marks: true, pen: true, b: Brush { mode: MODE_DAB }, half: 10.0, tall: 25.0, long: 50.0, gap: 0.4, many_in: 10.0, area_in: 100.0, near: 0.5 }
+    // At half the pressure prints are 5 half wide, area 25, and a bunch of ten comes every 0.4 * 50 * 0.75 = 15.
+    let press: Vec<(f32, f32)> = [(0.0, 0.5), (1.0, 0.5)]
+    let same = k.mark_fit(1.0, press, (10.0 / 15.0, 25.0))
+    assert std.f32.abs(same.0 - 1.0) < 0.01 && std.f32.abs(same.1 - 1.0) < 0.01
+    // Those of the app are half as large: so are these, and as many as before for the length.
+    let half = k.mark_fit(1.0, press, (10.0 / 15.0, 6.25))
+    assert std.f32.abs(half.0 - 0.5) < 0.01 && std.f32.abs(half.0 * half.1 - 1.0) < 0.01
+    // Twice as many come twice as close.
+    assert std.f32.abs(k.mark_fit(1.0, press, (20.0 / 15.0, 25.0)).1 - 0.5) < 0.01
+    // Nothing known, nothing changed.
+    assert k.mark_fit(1.0, press, (0.0, 0.0)).0 == 1.0
+}
+test "a brush that widens when the pen leans does not get prints as large as that" {
+    let q = Path {}
+    for i in 0..9u64 { q.a.push(Anchor { t: pt(0.0, 0.62), ..corner_at(pt(i.to_f32() * 20.0, 0.0)) }) }
+    let b = Brush { lead: 0.9, ..hair_brush() }
+    let wide = paint_run(q, Brush { dab: Dab { ps: .Some(Ps { a: PsTip { hard: -1.0, wide: 1.0 } }), ..b.dab }, ..b })[4].h
+    let h = mark_run(q, b)[4].h
+    let has = real_marks(Shape { paths: [q.clone()], brush: b, seed: 0.3 }, marks_of(Shape { paths: [q.clone()], brush: b, seed: 0.3 }, []))
+    assert wide > h * 1.2 && has.1 > h * h * 0.8 && has.1 < h * h * 1.25
+}
+test "what sticks out of a bunch has no striking colour" {
+    let v: Vec<Mark> = []
+    let c: Vec<Col> = []
+    for i in 0..30u64 {
+        v.push(Mark { p: pt(i.to_f32(), if i == 7 { 30.0 } else { (i % 3).to_f32() }), w: 1.0 })
+        c.push(if i == 7 { Col { r: 0.0, g: 0.0, b: 0.0 } } else { Col { r: 0.8, g: 0.3 + (i % 5).to_f32() * 0.05, b: 0.2 } })
+    }
+    calm_rim(mut c, v, pt(1.0, 0.0))
+    let black: u64 = 0
+    for e in c { if e.r < 0.1 { black += 1 } }
+    assert c[7].r > 0.7 && black == 1
+    // A few leaves keep the colours they have.
+    let d: Vec<Col> = [Col { r: 0.0, g: 0.0, b: 0.0 }, Col {}, Col { r: 1.0 }]
+    let was = d[0].r
+    calm_rim(mut d, v[0..3].to_vec(), pt(1.0, 0.0))
+    assert d[0].r == was
+}
+test "a hair looks the same mirrored, a leaf does not" {
+    assert same_mirrored(hair_brush())
+    assert !same_mirrored(Brush { dab: Dab { ps: .Some(Ps { a: PsTip { hard: -1.0, wide: 0.92 } }) } })
+    assert !same_mirrored(Brush {})
+}
+test "a row of blades is long before it comes back, within the points of a brush" {
+    // Blades of grass, 27 in one width of the brush: 32 of them came back at every step.
+    assert bunch_of(32, 27.0, 28.0) == 54 && bunch_of(32, 27.0, 100.0) == 37
+    // Large prints far apart are no more than two widths long, and none gets fewer than it had.
+    assert bunch_of(3, 2.0, 28.0) == 4 && bunch_of(48, 100.0, 500.0) == 48
+    for e in [8.0f32, 28.0, 44.0, 115.0] { assert bunch_of(4, 50.0, e).to_f32() * e <= 3700.0 }
+}

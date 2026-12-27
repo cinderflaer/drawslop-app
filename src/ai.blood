@@ -1,0 +1,557 @@
+/// Reads Adobe Illustrator brush libraries (.ai). The file is a PDF that carries Illustrator's own data in
+/// numbered blocks, usually squeezed; inside sit the brush settings and their artwork as PostScript.
+namespace drawslop
+
+const AI_MAX: u64 = 140000000
+/// How many outline points one brush may keep. More looks no better and slows every stroke down.
+const AI_POINTS: u64 = 9000
+
+fn at_of(d: [u8], from: u64, what: str) -> Option<u64> {
+    if from >= d.len() { return .None }
+    let k = std.bytes.find(d, from, d.len(), what)
+    if k + what.len() > d.len() { .None } else { .Some(k) }
+}
+fn digits(d: [u8], mut k: u64) -> u64 {
+    let n: u64 = 0
+    while k < d.len() && d[k] == ' ' { k += 1 }
+    while k < d.len() && d[k] >= '0' && d[k] <= '9' && n < 100000000000 {
+        n = n * 10 + (d[k] - '0').to_u64()
+        k += 1
+    }
+    n
+}
+/// Illustrator's private data, unpacked. None when the file has none; empty when it is too big to use.
+pub fn ai_text(d: [u8]) -> Option<Vec<u8>> {
+    let refs: Vec<(u64, u64)> = []
+    let k: u64 = 0
+    while at_of(d, k, "/AIPrivateData") is .Some(p) {
+        k = p + 14
+        if k >= d.len() || d[k] < '0' || d[k] > '9' { continue }
+        let i = digits(d, mut k)
+        let o = digits(d, mut k)
+        let seen = false
+        for r in refs { if r.0 == i { seen = true } }
+        if !seen && o > 0 { refs.push((i, o)) }
+    }
+    if refs.len() == 0 { return if at_of(d, 0, "%AI8_BeginPluginObject") is .Some(_) { .Some(d.to_vec()) } else { .None } }
+    refs.sort_by { a, b => if a.0 < b.0 { Ordering.Less } else { if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal } } }
+    // Where each object starts; the first mention wins.
+    let spot: Vec<u64> = Vec.filled(refs.len(), 0)
+    k = 0
+    while at_of(d, k, " 0 obj") is .Some(p) {
+        k = p + 6
+        let s = p
+        while s > 0 && p - s < 9 && d[s - 1] >= '0' && d[s - 1] <= '9' { s -= 1 }
+        let q = s
+        let id = digits(d, mut q)
+        for i in 0..refs.len() { if refs[i].1 == id && spot[i] == 0 { spot[i] = k } }
+    }
+    let raw: Vec<u8> = []
+    for i in 0..refs.len() {
+        if spot[i] == 0 { continue }
+        let .Some(s) = at_of(d, spot[i], "stream") else { continue }
+        let head = d[spot[i]..s]
+        let from = s + 6
+        if from < d.len() && d[from] == 13 { from += 1 }
+        if from < d.len() && d[from] == 10 { from += 1 }
+        let .Some(l) = at_of(head, 0, "/Length ") else { continue }
+        let lk = l + 8
+        let n = digits(head, mut lk)
+        if from + n > d.len() { continue }
+        let part = d[from..from + n]
+        if at_of(head, 0, "FlateDecode") is .Some(_) {
+            if (try std.compress.deflate.inflate_zlib(part, std.compress.deflate.Options { max_out: AI_MAX })).ok() is .Some(v) { raw.append_copy(v) }
+        } else { raw.append_copy(part.to_vec()) }
+        if raw.len() > AI_MAX { return .Some([]) }
+    }
+    if at_of(raw, 0, "%AI12_CompressedData") is .Some(p) {
+        let out: Vec<u8> = []
+        let _ = try std.compress.deflate.inflate_zlib_prefix_into(raw[p + 20..], std.compress.deflate.Options { max_out: AI_MAX }, mut out)
+        return .Some(out)
+    }
+    if at_of(raw, 0, "%AI24_ZStandard_Data") is .Some(p) {
+        let out: Vec<u8> = []
+        let z = std.compress.zstd.Decoder.new()
+        // Bytes after the last frame are not ours to judge; keep what came out.
+        let _ = try z.push(raw[p + 20..], mut out)
+        return .Some(out)
+    }
+    .Some(raw)
+}
+
+/// One brush as written: which tool made it, its name, and its settings as words.
+pub struct AiBrush { tool: str = "", name: str = "", set: str = "" }
+/// A PostScript string at `k` (on its opening bracket), escapes undone.
+fn ps_str(d: [u8], mut k: u64) -> Vec<u8> {
+    let o: Vec<u8> = []
+    let deep: u64 = 0
+    while k < d.len() {
+        let c = d[k]
+        k += 1
+        if c == '\\' && k < d.len() {
+            let e = d[k]
+            k += 1
+            if e >= '0' && e <= '7' {
+                let v = (e - '0').to_u64()
+                for _ in 0..2u64 { if k < d.len() && d[k] >= '0' && d[k] <= '7' {
+                    v = v * 8 + (d[k] - '0').to_u64()
+                    k += 1
+                } }
+                o.push((v & 255).to_u8())
+            } else { o.push(e) }
+            continue
+        }
+        if c == '(' {
+            deep += 1
+            if deep == 1 { continue }
+        }
+        if c == ')' {
+            deep -= 1
+            if deep == 0 { break }
+        }
+        o.push(c)
+    }
+    o
+}
+fn latin(b: Vec<u8>) -> str {
+    let o: Vec<u8> = []
+    for c in b { if c >= 32 && c < 127 { o.push(c) } }
+    let s = std.text.from_utf8(o) ?? ""
+    s.trim().clone()
+}
+pub fn ai_brushes(d: [u8]) -> Vec<AiBrush> {
+    let out: Vec<AiBrush> = []
+    let k: u64 = 0
+    while at_of(d, k, "%AI8_BeginPluginObject") is .Some(p) {
+        k = p + 22
+        let .Some(end) = at_of(d, k, "%AI8_EndPluginObject") else { break }
+        let v: Vec<str> = []
+        let cur: Vec<u8> = []
+        let open = false
+        let i = k
+        while i < end {
+            if d[i] == '(' {
+                let s = ps_str(d[..end], mut i)
+                // A dash between two strings glues them together.
+                if open { cur.append_copy(s) } else {
+                    if v.len() > 0 || cur.len() > 0 { v.push(latin(cur)) }
+                    cur = move s
+                }
+                open = false
+                continue
+            }
+            if d[i] == '-' { open = true }
+            i += 1
+        }
+        v.push(latin(cur))
+        k = end
+        if v.len() >= 3 && v[0].ends_with("Brush Tool") {
+            out.push(AiBrush { tool: v[0].replace("Adobe ", "").replace(" Brush Tool", ""), name: v[1].clone(), set: v[2].clone() })
+        }
+    }
+    out
+}
+pub struct AiArt { name: str = "", from: u64 = 0, to: u64 = 0 }
+pub fn ai_arts(d: [u8]) -> Vec<AiArt> {
+    let out: Vec<AiArt> = []
+    let k: u64 = 0
+    while at_of(d, k, "%AI8_BeginBrushPattern") is .Some(p) {
+        k = p + 22
+        let .Some(end) = at_of(d, k, "%AI8_EndBrushPattern") else { break }
+        let .Some(o) = at_of(d, k, "(") else { break }
+        let at = o
+        let n = latin(ps_str(d, mut at))
+        out.push(AiArt { name: n, from: at, to: end })
+        k = end
+    }
+    out
+}
+
+/// One painted object: rings as start point then two handles and an end per curve.
+struct Blot { rings: Vec<Vec<P>> = [], tone: f32 = 1.0, odd: bool = false }
+pub struct AiDraw { blots: Vec<Blot> = [], lo: P = P {}, hi: P = P {}, boxed: bool = false, pictures: u64 = 0 }
+
+fn word_num(w: [u8]) -> Option<f32> {
+    if w.len() == 0 || !((w[0] >= '0' && w[0] <= '9') || w[0] == '-' || w[0] == '.') { return .None }
+    let neg = w[0] == '-'
+    let k: u64 = if neg { 1 } else { 0 }
+    let v: f64 = 0.0
+    let f: f64 = 0.0
+    while k < w.len() {
+        let c = w[k]
+        if c == '.' { f = 1.0 } else {
+            if c < '0' || c > '9' { return .None }
+            if f > 0.0 {
+                f = f * 0.1
+                v = v + (c - '0').to_f64() * f
+            } else { v = v * 10.0 + (c - '0').to_f64() }
+        }
+        k += 1
+    }
+    .Some((if neg { 0.0 - v } else { v }).to_f32())
+}
+fn ink_of(r: f32, g: f32, b: f32) -> f32 { clampf(1.0 - (0.30 * r + 0.59 * g + 0.11 * b), 0.0, 1.0) }
+fn ink_cmyk(c: f32, m: f32, y: f32, k: f32) -> f32 { clampf(1.0 - (1.0 - k) * (1.0 - (0.30 * c + 0.59 * m + 0.11 * y)), 0.0, 1.0) }
+
+pub fn ai_draw(d: [u8]) -> AiDraw {
+    let out = AiDraw {}
+    let st: Vec<f32> = []
+    let rings: Vec<Vec<P>> = []
+    let cur: Vec<P> = []
+    let fill: f32 = 1.0
+    let line: f32 = 1.0
+    let width: f32 = 1.0
+    let odd = false
+    let see: f32 = 1.0
+    let held: Vec<f32> = []
+    let all: f32 = 1.0
+    let comp: u64 = 0
+    let mask = false
+    let k: u64 = 0
+    // Coordinates sit thousands of points from zero; take the first point off to keep the small digits.
+    let org = P {}
+    let have = false
+    let fresh = true
+    while k < d.len() {
+        let c = d[k]
+        if c == 13 || c == 10 {
+            fresh = true
+            k += 1
+            continue
+        }
+        if c == ' ' || c == 9 {
+            k += 1
+            continue
+        }
+        if c == '%' && fresh {
+            while k < d.len() && d[k] != 13 && d[k] != 10 { k += 1 }
+            continue
+        }
+        fresh = false
+        if c == '(' {
+            let _ = ps_str(d, mut k)
+            continue
+        }
+        if c == '[' || c == ']' {
+            k += 1
+            continue
+        }
+        let s = k
+        k += 1
+        while k < d.len() && d[k] > 32 && d[k] != '(' && d[k] != ')' && d[k] != '[' && d[k] != ']' && d[k] != '/' { k += 1 }
+        let w = d[s..k]
+        if word_num(w) is .Some(v) {
+            st.push(v)
+            continue
+        }
+        let n = st.len()
+        let big = w.len()
+        let o = w[0]
+        let o2: u8 = if big > 1 { w[1] } else { 0 }
+        let lone = big == 1
+        if lone && (o == 'm' || o == 'l' || o == 'L' || o == 'c' || o == 'C' || o == 'v' || o == 'V' || o == 'y' || o == 'Y') {
+            let need: u64 = if o == 'c' || o == 'C' { 6 } else { if o == 'v' || o == 'V' || o == 'y' || o == 'Y' { 4 } else { 2 } }
+            if n >= need {
+                if !have {
+                    org = pt(st[n - 2], st[n - 1])
+                    have = true
+                }
+                let e = pt(st[n - 2], st[n - 1]).sub(org)
+                if o == 'm' {
+                    if cur.len() > 1 { rings.push(cur.clone()) }
+                    cur = [e]
+                } else { if cur.len() > 0 {
+                    let a = cur[cur.len() - 1]
+                    if need == 2 { cur.append_copy([a, e, e]) } else {
+                        let q = pt(st[n - 4], st[n - 3]).sub(org)
+                        if need == 6 {
+                            cur.push(pt(st[n - 6], st[n - 5]).sub(org))
+                            cur.append_copy([q, e])
+                        } else { if o == 'v' || o == 'V' { cur.append_copy([a, q, e]) } else { cur.append_copy([q, e, e]) } }
+                    }
+                } }
+            }
+            st.clear()
+            continue
+        }
+        if lone && (o == 'f' || o == 'F' || o == 's' || o == 'S' || o == 'b' || o == 'B' || o == 'n' || o == 'N') {
+            if cur.len() > 1 { rings.push(cur.clone()) }
+            cur = []
+            let shut = o >= 'a'
+            let f = o == 'f' || o == 'F' || o == 'b' || o == 'B'
+            let l = o == 's' || o == 'S' || o == 'b' || o == 'B'
+            if !f && !l {
+                if !out.boxed && !mask && rings.len() > 0 {
+                    let bb = bounds(rings)
+                    out.lo = bb.0
+                    out.hi = bb.1
+                    out.boxed = true
+                }
+                if comp == 0 { rings = [] }
+                mask = false
+            } else {
+                if l && width > 0.0 {
+                    // Lines become outlines; the brush only knows filled shapes.
+                    let v: Vec<Vec<P>> = []
+                    for r in rings {
+                        let q = Path { closed: shut }
+                        q.a.push(corner_at(r[0]))
+                        for j in 0..(r.len() - 1) / 3 {
+                            let z = q.a.len() - 1
+                            let e = q.a[z]
+                            q.a[z] = Anchor { o: r[j * 3 + 1], ..e }
+                            q.a.push(Anchor { i: r[j * 3 + 2], ..corner_at(r[j * 3 + 3]) })
+                        }
+                        for g in outline(Shape { paths: [move q], brush: Brush { size: width, min_size: 1.0 } }) {
+                            let h: Vec<P> = [g[0]]
+                            for j in 1..g.len() { h.append_copy([g[j - 1], g[j], g[j]]) }
+                            v.push(move h)
+                        }
+                    }
+                    if v.len() > 0 && line * see * all > 0.03 { out.blots.push(Blot { rings: move v, tone: line * see * all }) }
+                }
+                if f && comp == 0 && rings.len() > 0 && fill * see * all > 0.03 { out.blots.push(Blot { rings: rings.clone(), tone: fill * see * all, odd: odd }) }
+                if comp == 0 || !f { rings = [] }
+            }
+            st.clear()
+            continue
+        }
+        if lone {
+            match o {
+                'g' => if n >= 1 { fill = clampf(1.0 - st[n - 1], 0.0, 1.0) }
+                'G' => if n >= 1 { line = clampf(1.0 - st[n - 1], 0.0, 1.0) }
+                'k' => if n >= 4 { fill = ink_cmyk(st[n - 4], st[n - 3], st[n - 2], st[n - 1]) }
+                'K' => if n >= 4 { line = ink_cmyk(st[n - 4], st[n - 3], st[n - 2], st[n - 1]) }
+                'x' => if n >= 4 { fill = ink_cmyk(st[0], st[1], st[2], st[3]) }
+                'X' => if n >= 4 { line = ink_cmyk(st[0], st[1], st[2], st[3]) }
+                'w' => if n >= 1 { width = st[n - 1] }
+                'D' => if n >= 1 { odd = st[n - 1] > 0.5 }
+                'W' => mask = true
+                'u' | 'q' => {
+                    held.push(all)
+                    all = all * see
+                    see = 1.0
+                }
+                'U' | 'Q' => {
+                    all = held.pop() ?? 1.0
+                    see = 1.0
+                }
+                _ => {}
+            }
+        } else {
+            if big == 2 && o == 'X' {
+                if o2 == 'a' && n >= 3 { fill = ink_of(st[n - 3], st[n - 2], st[n - 1]) }
+                if o2 == 'A' && n >= 3 { line = ink_of(st[n - 3], st[n - 2], st[n - 1]) }
+                if o2 == 'R' && n >= 1 { odd = st[n - 1] > 0.5 }
+                if o2 == 'y' && n >= 2 { see = clampf(st[1], 0.0, 1.0) }
+                if o2 == 'I' || o2 == 'h' || o2 == 'F' { out.pictures += 1 }
+            }
+            if big == 2 && o == '*' && o2 == 'u' {
+                comp += 1
+                rings = []
+            }
+            if big == 2 && o == '*' && o2 == 'U' {
+                if comp > 0 { comp -= 1 }
+                if comp == 0 {
+                    if !mask && rings.len() > 0 && fill * see * all > 0.03 { out.blots.push(Blot { rings: rings.clone(), tone: fill * see * all, odd: odd }) }
+                    mask = false
+                    rings = []
+                }
+            }
+        }
+        st.clear()
+    }
+    out
+}
+fn ring_of(r: Vec<P>, tol: f32, near: f32) -> Vec<P> {
+    let o: Vec<P> = [r[0]]
+    for j in 0..(r.len() - 1) / 3 {
+        let a = r[j * 3]
+        let n = flat_steps(a, r[j * 3 + 1], r[j * 3 + 2], r[j * 3 + 3], tol)
+        for i in 1..=n {
+            let p = cubic(a, r[j * 3 + 1], r[j * 3 + 2], r[j * 3 + 3], i.to_f32() / n.to_f32())
+            if p.dist(o[o.len() - 1]) > near { o.push(p) }
+        }
+    }
+    if o.len() > 3 && o[0].dist(o[o.len() - 1]) <= near { let _ = o.pop() ?? P {} }
+    o
+}
+/// Rings at even depth turn one way, holes the other.
+pub fn orient_odd(mut rs: Vec<Vec<P>>) {
+    let turn: Vec<bool> = []
+    for i in 0..rs.len() {
+        let deep: u64 = 0
+        if rs[i].len() > 0 { for j in 0..rs.len() { if i != j && inside(rs[j], rs[i][0]) { deep += 1 } } }
+        turn.push((area(rs[i]) > 0.0) != (deep % 2 == 0))
+    }
+    for i in 0..rs.len() { if turn[i] { rs[i].reverse() } }
+}
+/// Turns painted objects into parts: outlines grouped by strength, in painting order, within a point budget.
+/// `c` and `k` place the artwork in its box; `tall` is its height in points.
+fn ai_parts(d: AiDraw, c: P, k: f32, tall: f32, budget: u64) -> Vec<Part> {
+    let best: f32 = 0.0
+    for b in d.blots { best = fmax(best, b.tone) }
+    let tol = tall * 0.0007
+    let speck = tall * tall * 0.0000004
+    let done: Vec<(Vec<Vec<P>>, f32)> = []
+    for turn in 0..14u64 {
+        done = []
+        let total: u64 = 0
+        for b in d.blots {
+            let rs: Vec<Vec<P>> = []
+            let main: f32 = 0.0
+            for r in b.rings {
+                let q = ring_of(r, tol, tol * 0.9)
+                let e = area(q)
+                if q.len() < 3 || std.f32.abs(e) < speck { continue }
+                if std.f32.abs(e) > std.f32.abs(main) { main = e }
+                total += q.len() + 2
+                rs.push(move q)
+            }
+            if rs.len() == 0 { continue }
+            // Solid parts turn one way and holes the other, whatever the file did, so overlaps never cancel out.
+            if b.odd && rs.len() < 500 { orient_odd(mut rs) } else { if main < 0.0 { for i in 0..rs.len() { rs[i].reverse() } } }
+            done.push((move rs, b.tone / best))
+        }
+        if total <= budget { break }
+        tol *= 1.35
+        speck *= 2.2
+        let _ = turn
+    }
+    // Few strengths, so a stroke takes few passes.
+    let out: Vec<Part> = []
+    let steps: [f32; 5] = [16.0, 8.0, 5.0, 3.0, 1.0]
+    for levels in steps {
+        out = []
+        let last: f32 = -1.0
+        for e in done {
+            let tone = if levels == 1.0 { 1.0 } else { fmax(std.f32.round(e.1 * levels) / levels, 0.04) }
+            let p = to_part(e.0, c, k, tone)
+            if tone == last {
+                let z = out.len() - 1
+                out[z].q.append_copy(p.q)
+                out[z].n.append_copy(p.n)
+            } else {
+                out.push(move p)
+                last = tone
+            }
+        }
+        if out.len() <= 14 { break }
+    }
+    out
+}
+
+fn words(s: str) -> Vec<f32> {
+    let v: Vec<f32> = []
+    for w in s.split(" ") { if word_num(w) is .Some(x) { v.push(x) } }
+    v
+}
+fn arg(v: Vec<f32>, k: u64, d: f32) -> f32 { if k < v.len() { v[k] } else { d } }
+
+pub struct AiKit { presets: Vec<Preset> = [], art: Vec<Art> = [], tips: Vec<Pic> = [], pictures: u64 = 0, skipped: u64 = 0 }
+fn art_named(d: [u8], arts: Vec<AiArt>, n: str) -> Option<AiDraw> {
+    let q = n.trim()
+    for a in arts { if a.name == q { return .Some(ai_draw(d[a.from..a.to])) } }
+    .None
+}
+/// Every brush in the file, as our own. Tips are numbered from USER_TIP and artwork from 6, as if they were the first.
+pub fn ai_import(d: [u8]) -> AiKit {
+    let kit = AiKit {}
+    let arts = ai_arts(d)
+    let house = textured()
+    for b in ai_brushes(d) {
+        if b.tool == "Calligraphic" {
+            let v = words(b.set)
+            let big = clampf(arg(v, 2, 10.0), 0.5, 300.0)
+            let press = arg(v, 7, 0.0) == 2.0
+            kit.presets.push(Preset { name: b.name.clone(), group: 5, b: Brush {
+                size: big, min_size: if press { clampf(arg(v, 1, 0.0) / big, 0.04, 1.0) } else { 1.0 }
+                round: clampf(arg(v, 4, 100.0) / 100.0, 0.05, 1.0), smooth: 0.45
+                angle: { let g = 0.0 - (if arg(v, 9, 0.0) >= 3.0 { 45.0 } else { arg(v, 5, 0.0) }) / 180.0
+                (g - std.f32.floor(g)) * 3.1415927 }
+            } })
+            continue
+        }
+        if b.tool == "dBrush" {
+            // Their bristles are simulated hairs; ours come from a bristle grain that travels with the brush.
+            let v = words(b.set)
+            let flat = b.set.contains("Flat") || b.set.contains("Fan")
+            let k: u64 = 0
+            for i in 0..house.len() { if house[i].name == (if flat { "Flat Brush" } else { "Bristle Brush" }) { k = i } }
+            let q = house[k].b
+            q.size = clampf(arg(v, 1, 4.0) * 14.0, 20.0, 140.0)
+            q.dab.main.depth = clampf(1.0 - arg(v, 3, 0.5) * 0.45, 0.4, 0.95)
+            q.dab.main.gscale = clampf(0.6 + arg(v, 4, 0.3) * 1.4, 0.5, 2.0)
+            q.dab.main.flow = clampf(arg(v, 5, 0.75) * 0.75, 0.2, 1.0)
+            if b.set.contains("Fan") { q.dab.main.round = 0.12 }
+            kit.presets.push(Preset { name: b.name.clone(), group: 5, b: q })
+            continue
+        }
+        // The rest name their artwork between slashes, then the key colour, then numbers.
+        let f = b.set.split("/")
+        if f.len() < 4 { continue }
+        let v = words(f[f.len() - 1])
+        let name = ""
+        for i in 1..f.len() - 2 { if name == "" && f[i].trim() != "" { name = f[i].trim().clone() } }
+        let .Some(dr) = art_named(d, arts, name) else {
+            kit.skipped += 1
+            continue
+        }
+        if dr.blots.len() == 0 {
+            if dr.pictures > 0 { kit.pictures += 1 } else { kit.skipped += 1 }
+            continue
+        }
+        if !dr.boxed {
+            let first = true
+            for q in dr.blots {
+                let bb = bounds(q.rings)
+                dr.lo = if first { bb.0 } else { pt(fmin(dr.lo.x, bb.0.x), fmin(dr.lo.y, bb.0.y)) }
+                dr.hi = if first { bb.1 } else { pt(fmax(dr.hi.x, bb.1.x), fmax(dr.hi.y, bb.1.y)) }
+                first = false
+            }
+        }
+        let w = dr.hi.x - dr.lo.x
+        let h = dr.hi.y - dr.lo.y
+        if w < 0.01 || h < 0.01 {
+            kit.skipped += 1
+            continue
+        }
+        let c = dr.lo.mix(dr.hi, 0.5)
+        if b.tool == "Scatter" {
+            let side = fmax(w, h)
+            // Tips live in a box from 0 to 16000, with a little air around the artwork.
+            let k = 15360.0 / side
+            let parts = ai_parts(dr, pt(c.x - 8000.0 / k, c.y - 8000.0 / k), k, side, AI_POINTS)
+            let lo = fmin(arg(v, 1, 1.0), arg(v, 2, 1.0))
+            let hi = fmax(arg(v, 1, 1.0), arg(v, 2, 1.0))
+            let press = arg(v, 3, 0.0) == 2.0
+            let gap = (arg(v, 4, 1.0) + arg(v, 5, 1.0)) * 0.5
+            let off = fmax(std.f32.abs(arg(v, 7, 0.0)), std.f32.abs(arg(v, 8, 0.0)))
+            let r0 = arg(v, 10, 0.0)
+            let r1 = arg(v, 11, 0.0)
+            kit.tips.push(Pic { name: b.name.clone(), parts: move parts })
+            kit.presets.push(Preset { name: b.name.clone(), group: 5, b: Brush {
+                size: clampf(side / 0.96 * hi, 4.0, 300.0), min_size: if press { clampf(lo / fmax(hi, 0.01), 0.1, 1.0) } else { 0.6 }, smooth: 0.3, mode: MODE_DAB
+                dab: Dab { p_grain: 0.0, main: Tip {
+                    tip: USER_TIP + kit.tips.len() - 1, spacing: clampf(gap * w / side / fmax(hi, 0.05), 0.02, 4.0), side: clampf(off * w / side / fmax(hi, 0.05), 0.0, 3.0)
+                    size_jit: if press { 0.1 } else { clampf(1.0 - lo / fmax(hi, 0.01), 0.0, 0.95) }, turn: clampf(std.f32.abs(r1 - r0) / 360.0, 0.0, 1.0)
+                    angle: 0.0 - (r0 + r1) * 0.5 / 57.29578, follow: if arg(v, 13, 0.0) > 0.5 { 1.0 } else { 0.0 }
+                } }
+            } })
+            continue
+        }
+        if b.tool != "ArtOnPath" && b.tool != "PatternOnPath" {
+            kit.skipped += 1
+            continue
+        }
+        let rep = b.tool == "PatternOnPath"
+        let parts = ai_parts(dr, c, ART_Q * 2.0 / h, h, if rep { AI_POINTS / 4 } else { AI_POINTS })
+        kit.art.push(Art { name: b.name.clone(), aspect: w / h, parts: move parts })
+        let scale = arg(v, 2, 1.0)
+        kit.presets.push(Preset { name: b.name.clone(), group: 5, b: Brush {
+            size: clampf(h * (if scale > 0.0 { scale } else { 1.0 }), 3.0, 200.0), min_size: if rep { 0.8 } else { 0.45 }, smooth: 0.45
+            mode: if rep { MODE_PATTERN } else { MODE_ART }, tip: 5 + kit.art.len(), spacing: 0.0, turn: if rep { 0.0 } else { 1.0 }
+        } })
+    }
+    kit
+}

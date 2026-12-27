@@ -1,0 +1,515 @@
+/// Gradients in filled shapes: straight, round, or turning around a point, with as many colours as you like, each as see-through as you like.
+/// `a` is where the first colour lies and `b` where the last one does; for a round one `c` is how far it reaches the other way, which makes ovals.
+/// On the screen the cover of a fill is cut along the lines where a colour lies, and every corner carries its own colour, so it is as exact as
+/// the outline and sharp at any zoom.
+namespace drawslop
+
+@derive(Copy, std.Json)
+pub struct Shade { at: f32 = 0.0, c: Col = Col {} }
+/// kind: 0 none, 1 straight, 2 round, 3 turning
+@derive(std.Json)
+pub struct Grad { kind: u64 = 0, a: P = P {}, b: P = P {}, c: P = P {}, stops: Vec<Shade> = [] }
+pub const G_LINE: u64 = 1
+pub const G_ROUND: u64 = 2
+pub const G_TURN: u64 = 3
+const WEDGES: u64 = 128
+
+pub fn Grad.map(mut g: Grad, m: Mat) {
+    if g.kind == 0 { return }
+    // Straight lines of one colour stay square to the way the gradient runs in the shape itself.
+    let side = g.a.add(g.b.sub(g.a).perp())
+    g.a = m.apply(g.a)
+    g.b = m.apply(g.b)
+    g.c = m.apply(g.c)
+    if g.kind == G_LINE {
+        let u = m.apply(side).sub(g.a)
+        let n = u.perp().unit()
+        let d = g.b.sub(g.a).dot(n)
+        if std.f32.abs(d) > 0.0001 { g.b = g.a.add(n.mul(d)) }
+    }
+}
+/// The colour at a place along it.
+pub fn Grad.at(g: Grad, t: f32) -> Col {
+    let n = g.stops.len()
+    if n == 0 { return Col {} }
+    if t <= g.stops[0].at { return g.stops[0].c }
+    for k in 1..n { if t <= g.stops[k].at {
+        let u = g.stops[k - 1]
+        let v = g.stops[k]
+        return blend(u.c, v.c, (t - u.at) / fmax(v.at - u.at, 0.00001))
+    } }
+    g.stops[n - 1].c
+}
+fn blend(u: Col, v: Col, k: f32) -> Col { Col { r: mixf(u.r, v.r, k), g: mixf(u.g, v.g, k), b: mixf(u.b, v.b, k), a: mixf(u.a, v.a, k) } }
+/// A polygon without what lies on the far side of a line: what stays has p.n >= d.
+fn cut_side(v: [P], n: P, d: f32) -> Vec<P> {
+    let out: Vec<P> = []
+    let m = v.len()
+    for i in 0..m {
+        let p = v[i]
+        let q = v[(i + 1) % m]
+        let e = p.dot(n) - d
+        let f = q.dot(n) - d
+        if e >= 0.0 { out.push(p) }
+        if (e > 0.0 && f < 0.0) || (e < 0.0 && f > 0.0) { out.push(p.mix(q, e / (e - f))) }
+    }
+    out
+}
+fn own_vtx(p: P, c: Col, id: u32) -> Vtx { Vtx { x: p.x, y: p.y, u: c.r, v: c.g, t: c.b, a: c.a, w: -3.0, s: id } }
+/// Colours a polygon where the place along the gradient is p.n - d.
+fn banded(mut m: Mesh, v: [P], n: P, d: f32, g: Grad, id: u32) {
+    let k = g.stops.len()
+    for i in 0..=k {
+        let r = v.to_vec()
+        if i > 0 { r = cut_side(r, n, d + g.stops[i - 1].at) }
+        if i < k && r.len() > 2 { r = cut_side(r, n.mul(-1.0), 0.0 - d - g.stops[i].at) }
+        if r.len() < 3 { continue }
+        if i > 0 && i < k && g.stops[i].at - g.stops[i - 1].at < 0.00001 { continue }
+        let w: Vec<Vtx> = []
+        for p in r {
+            let c = if i == 0 { g.stops[0].c } else { if i == k { g.stops[k - 1].c } else { blend(g.stops[i - 1].c, g.stops[i].c, clampf((p.dot(n) - d - g.stops[i - 1].at) / (g.stops[i].at - g.stops[i - 1].at), 0.0, 1.0)) } }
+            w.push(own_vtx(p, c, id))
+        }
+        for j in 1..w.len() - 1 { m.tri(w[0], w[j], w[j + 1]) }
+    }
+}
+/// The cover of a fill with a gradient, over the box of its outline.
+pub fn grad_cover(mut m: Mesh, g: Grad, lo: P, hi: P, id: u32) {
+    let box: Vec<P> = [lo, pt(hi.x, lo.y), hi, pt(lo.x, hi.y)]
+    let e = g.b.sub(g.a)
+    let l = e.dot(e)
+    if g.kind == G_LINE {
+        if l < 0.000001 { return banded(mut m, box, pt(0.0, 0.0), -2.0, g, id) }
+        let n = e.mul(1.0 / l)
+        return banded(mut m, box, n, g.a.dot(n), g, id)
+    }
+    if l < 0.000001 { return banded(mut m, box, pt(0.0, 0.0), -2.0, g, id) }
+    if g.kind == G_ROUND {
+        // Wedges, each straight in itself; two that meet agree on the line between them.
+        let f = g.c.sub(g.a)
+        if std.f32.abs(e.cross(f)) < 0.000001 * l { f = e.perp() }
+        let step = 6.2831853 / WEDGES.to_f32()
+        let one = 1.0 / std.f32.cos(step * 0.5)
+        let det = e.cross(f)
+        // Back to a round one of radius one: x = p.ix, y = p.iy
+        let ix = pt(f.y, 0.0 - f.x).mul(1.0 / det)
+        let iy = pt(0.0 - e.y, e.x).mul(1.0 / det)
+        for k in 0..WEDGES {
+            let u = k.to_f32() * step
+            let n0 = ix.mul(0.0 - std.f32.sin(u)).add(iy.mul(std.f32.cos(u)))
+            let n1 = ix.mul(std.f32.sin(u + step)).add(iy.mul(0.0 - std.f32.cos(u + step)))
+            let v = cut_side(cut_side(box, n0, g.a.dot(n0)), n1, g.a.dot(n1))
+            if v.len() < 3 { continue }
+            let mid = ix.mul(std.f32.cos(u + step * 0.5) * one).add(iy.mul(std.f32.sin(u + step * 0.5) * one))
+            banded(mut m, v, mid, g.a.dot(mid), g, id)
+        }
+        return
+    }
+    // Turning: narrow wedges between which the colour goes on, with an edge wherever a colour lies.
+    let from = std.f32.atan2(e.y, e.x)
+    let cuts: Vec<f32> = []
+    for k in 0..=360u64 { cuts.push(k.to_f32() / 360.0) }
+    for s in g.stops { if s.at > 0.0001 && s.at < 0.9999 { cuts.push(s.at) } }
+    cuts.sort_by { p, q => if p < q { Ordering.Less } else { if p > q { Ordering.Greater } else { Ordering.Equal } } }
+    for k in 1..cuts.len() {
+        let t0 = cuts[k - 1]
+        let t1 = cuts[k]
+        if t1 - t0 < 0.00001 { continue }
+        let u = from + t0 * 6.2831853
+        let v = from + t1 * 6.2831853
+        let n0 = pt(0.0 - std.f32.sin(u), std.f32.cos(u))
+        let n1 = pt(std.f32.sin(v), 0.0 - std.f32.cos(v))
+        let q = cut_side(cut_side(box, n0, g.a.dot(n0)), n1, g.a.dot(n1))
+        if q.len() < 3 { continue }
+        let c0 = g.at(t0 + 0.00002)
+        let c1 = g.at(t1 - 0.00002)
+        let w: Vec<Vtx> = []
+        for p in q {
+            let r = p.sub(g.a)
+            let z = r.len()
+            let s = if z < 0.0001 { 0.5 } else { clampf(r.dot(n0) / fmax(r.dot(n0) + r.dot(n1), 0.0000001), 0.0, 1.0) }
+            w.push(own_vtx(p, blend(c0, c1, s), id))
+        }
+        for j in 1..w.len() - 1 { m.tri(w[0], w[j], w[j + 1]) }
+    }
+}
+/// A gradient of this kind laid over a box.
+pub fn fitted_grad(kind: u64, stops: Vec<Shade>, lo: P, hi: P) -> Grad {
+    let c = lo.mix(hi, 0.5)
+    let w = fmax(hi.x - lo.x, 0.01)
+    let h = fmax(hi.y - lo.y, 0.01)
+    if kind == G_LINE { return Grad { kind: kind, a: pt(c.x, lo.y), b: pt(c.x, hi.y), c: pt(lo.x, lo.y), stops: stops.clone() } }
+    let r = fmax(w, h) * 0.5
+    Grad { kind: kind, a: c, b: c.add(pt(r, 0.0)), c: c.add(pt(0.0, r)), stops: stops.clone() }
+}
+fn two_shades(c: Col, d: Col) -> Vec<Shade> { [Shade { at: 0.0, c: c }, Shade { at: 1.0, c: d }] }
+fn hexes(v: [u32]) -> Vec<Shade> {
+    let out: Vec<Shade> = []
+    for i in 0..v.len() { out.push(Shade { at: i.to_f32() / (v.len() - 1).to_f32(), c: rgb(v[i]) }) }
+    out
+}
+/// Ready ones: the colour in hand to nothing, to the second one, and six to start from.
+fn App.ready_grads(a: App) -> Vec<Vec<Shade>> {
+    let c = Col { a: 1.0, ..a.grad.base }
+    [
+        two_shades(c, Col { a: 0.0, ..c })
+        two_shades(c, Col { a: 1.0, ..a.col2 })
+        hexes([0x2b1055, 0xd53369, 0xfeb47b])
+        hexes([0x0f2027, 0x2c7da0, 0xa9d6e5])
+        hexes([0x6b3e0a, 0xf6d365, 0x9a5b13, 0xfff1b8])
+        hexes([0x14532d, 0x65a30d, 0xfef08a])
+        hexes([0x111111, 0xffffff])
+        hexes([0xe5484d, 0xf5a623, 0xf7e03c, 0x46a758, 0x3e63dd, 0x8e4ec6])
+    ]
+}
+
+// ---- Changing one
+/// on: the handles are out. at: the colour that is being changed, seen: the colour in hand as it was then. hold: what the pen has, 0 the start, 1 the end,
+/// 2 the other radius, from 10 on a colour. base: the colour in hand before any of this.
+pub struct GradEdit { on: bool = false, at: u64 = 0, seen: Col = Col {}, hold: u64 = 99, base: Col = Col {}, off: P = P {} }
+
+fn App.grad_ids(a: App) -> Vec<u64> {
+    let v: Vec<u64> = []
+    for i in a.sel { if a.pool[i].sh.fill && a.pool[i].sh.tex.is_empty() { v.push(i) } }
+    v
+}
+/// The gradient of the selection: that of the first shape that has one.
+pub fn App.grad_now(a: App) -> Grad {
+    for i in a.grad_ids() { if a.pool[i].sh.grad.kind > 0 { return a.pool[i].sh.grad.clone() } }
+    Grad {}
+}
+pub fn App.grad_open(mut a: App) needs { Host, std.tasks.Tasks } {
+    if a.grad.on { return a.grad_close() }
+    if a.grad_ids().len() == 0 { return a.say("Gradients go in filled shapes. For a line: tap Outline in the bar first, or use Gradient along in the Brush Studio") }
+    a.grad = GradEdit { on: true, base: a.col, seen: a.col }
+    a.bend = Bend {}
+    a.pop = .None
+    if a.grad_now().kind == 0 {
+        let c = a.pool[a.grad_ids()[0]].sh.fc
+        a.grad.base = Col { a: 1.0, ..c }
+        a.grad_kind(G_LINE)
+    }
+    a.grad_take(0)
+}
+pub fn App.grad_close(mut a: App) {
+    if !a.grad.on { return }
+    let c = a.grad.base
+    a.grad = GradEdit {}
+    a.set_col(c)
+}
+/// Takes a colour of the gradient in hand, to change it.
+fn App.grad_take(mut a: App, k: u64) {
+    let g = a.grad_now()
+    if g.stops.len() == 0 { return }
+    a.grad.at = if k < g.stops.len() { k } else { g.stops.len() - 1 }
+    a.second = false
+    let c = g.stops[a.grad.at].c
+    a.set_col(c)
+    a.grad.seen = a.col
+}
+/// Puts it in everything selected, as one step however long the hand is at it.
+fn App.grad_put(mut a: App, g: Grad) needs { Host, std.tasks.Tasks } {
+    if a.grad_ids().len() == 0 { return }
+    if !a.styling {
+        a.edit_sel_soon()
+        a.styling = true
+    }
+    for i in a.grad_ids() {
+        a.pool[i].sh.grad = g.clone()
+        if g.kind > 0 {
+            a.pool[i].sh.flook = Look {}
+            a.pool[i].sh.fc = Col { a: a.pool[i].sh.fc.a, ..g.stops[0].c }
+        }
+    }
+    a.refresh_sel()
+}
+fn App.grad_box(a: App) -> (P, P) {
+    let v: Vec<Vec<P>> = []
+    for i in a.grad_ids() { for r in rings(a.pool[i].sh, 0.2) { v.push(r.clone()) } }
+    bounds(v)
+}
+fn App.grad_kind(mut a: App, kind: u64) needs { Host, std.tasks.Tasks } {
+    let g = a.grad_now()
+    let b = a.grad_box()
+    let s = if g.stops.len() > 1 { g.stops.clone() } else { two_shades(a.grad.base, Col { a: 0.0, ..a.grad.base }) }
+    a.grad_put(fitted_grad(kind, s, b.0, b.1))
+    a.styling = false
+}
+/// Every frame: a colour chosen in the Colour panel goes to the one that is being changed.
+pub fn App.grad_step(mut a: App) needs { Host, std.tasks.Tasks } {
+    if !a.grad.on { return }
+    if a.tool != .Select || a.grad_ids().len() == 0 { return a.grad_close() }
+    let g = a.grad_now()
+    // Undo may have taken it away.
+    if g.kind == 0 { return a.grad_close() }
+    if a.grad.at >= g.stops.len() { a.grad.at = 0 }
+    if a.col.pack() != a.grad.seen.pack() {
+        g.stops[a.grad.at].c = a.col
+        a.grad.seen = a.col
+        a.grad_put(g)
+    }
+}
+/// Where the handles are on the canvas.
+fn grad_grips(g: Grad) -> Vec<(u64, P)> {
+    let v: Vec<(u64, P)> = [(0, g.a), (1, g.b)]
+    if g.kind == G_ROUND { v.push((2, g.c)) }
+    if g.kind != G_TURN { for k in 0..g.stops.len() { if g.stops[k].at > 0.02 && g.stops[k].at < 0.98 { v.push((10 + k, g.a.mix(g.b, g.stops[k].at))) } } }
+    v
+}
+/// The pen comes down while the handles are out. True when it took one.
+pub fn App.grad_press(mut a: App, p: P) -> bool {
+    let g = a.grad_now()
+    let near = 22.0 * a.px() * a.dpi
+    let best = 99u64
+    for q in grad_grips(g) { if q.1.dist(p) < near {
+        near = q.1.dist(p)
+        best = q.0
+        a.grad.off = q.1.sub(p)
+    } }
+    if best == 99 { return false }
+    a.grad.hold = best
+    if best >= 10 { a.grad_take(best - 10) } else { if best < 2 { a.grad_take(if best == 0 { 0 } else { g.stops.len() - 1 }) } }
+    a.drag = .Grad
+    true
+}
+pub fn App.grad_move(mut a: App, p0: P) needs { Host, std.tasks.Tasks } {
+    let g = a.grad_now()
+    if g.kind == 0 { return }
+    let p = p0.add(a.grad.off)
+    let e = g.b.sub(g.a)
+    match a.grad.hold {
+        0 => {
+            // The middle of a round one takes all of it along.
+            if g.kind != G_LINE {
+                g.b = g.b.add(p.sub(g.a))
+                g.c = g.c.add(p.sub(g.a))
+            }
+            g.a = p
+        }
+        1 => {
+            let f = p.sub(g.a)
+            if a.shift || a.circle {
+                let k = std.f32.round(std.f32.atan2(f.y, f.x) / 0.7853982) * 0.7853982
+                f = pt(std.f32.cos(k), std.f32.sin(k)).mul(f.len())
+            }
+            if f.len() < 0.01 { return }
+            // The other radius turns and grows along.
+            let k = if e.len() > 0.0001 { g.c.sub(g.a).len() / e.len() } else { 1.0 }
+            g.b = g.a.add(f)
+            g.c = g.a.add(f.perp().mul(k))
+        }
+        2 => {
+            let u = e.perp().unit()
+            let r = std.f32.abs(p.sub(g.a).dot(u))
+            g.c = g.a.add(u.mul(fmax(r, 0.01)))
+        }
+        k => if k >= 10 { return a.grad_slide(k - 10, p.sub(g.a).dot(e) / fmax(e.dot(e), 0.0001)) }
+    }
+    a.grad_put(g)
+}
+/// Moves a colour along, past its neighbours when it comes to that.
+fn App.grad_slide(mut a: App, k: u64, to: f32) needs { Host, std.tasks.Tasks } {
+    let g = a.grad_now()
+    if k >= g.stops.len() { return }
+    let s = g.stops[k]
+    s.at = clampf(to, 0.0, 1.0)
+    let _ = g.stops.remove(k) ?? s
+    let at: u64 = 0
+    while at < g.stops.len() && (g.stops[at].at < s.at || g.stops[at].at == s.at && at < k) { at += 1 }
+    g.stops.insert(at, s) ?? ()
+    a.grad.at = at
+    a.grad.hold = 10 + at
+    a.grad_put(g)
+}
+/// Takes the picked colour out.
+fn App.grad_drop(mut a: App) needs { Host, std.tasks.Tasks } {
+    let g = a.grad_now()
+    if g.stops.len() < 3 || a.grad.at >= g.stops.len() { return }
+    let _ = g.stops.remove(a.grad.at) ?? Shade {}
+    a.grad_put(g)
+    a.styling = false
+    let k = if a.grad.at > 0 { a.grad.at - 1 } else { 0 }
+    a.grad_take(k)
+}
+fn App.grad_add(mut a: App, at: f32) needs { Host, std.tasks.Tasks } {
+    let g = a.grad_now()
+    if g.stops.len() >= 12 { return a.say("Twelve colours is the most") }
+    let c = g.at(at)
+    let k: u64 = 0
+    while k < g.stops.len() && g.stops[k].at < at { k += 1 }
+    g.stops.insert(k, Shade { at: at, c: c }) ?? ()
+    a.grad_put(g)
+    a.grad_take(k)
+}
+
+// ---- On the screen
+pub fn App.grad_overlay(mut a: App) {
+    let g = a.grad_now()
+    if g.kind == 0 { return }
+    let d = a.dpi
+    let m = a.view()
+    let t = a.theme()
+    let white = rgb(0xffffff)
+    let o = m.apply(g.a)
+    if g.kind == G_ROUND {
+        let was = m.apply(g.b)
+        for k in 1..=72u64 {
+            let u = k.to_f32() / 72.0 * 6.2831853
+            let q = m.apply(g.a.add(g.b.sub(g.a).mul(std.f32.cos(u))).add(g.c.sub(g.a).mul(std.f32.sin(u))))
+            a.line(was, q, 1.2 * d, t.on.fade(0.7))
+            was = q
+        }
+        a.line(o, m.apply(g.c), 1.2 * d, t.on.fade(0.7))
+    }
+    a.line(o, m.apply(g.b), 3.6 * d, Col { a: 0.35 })
+    a.line(o, m.apply(g.b), 2.0 * d, white)
+    for q in grad_grips(g) {
+        let p = m.apply(q.1)
+        let c = if q.0 >= 10 { g.stops[q.0 - 10].c } else { if q.0 == 0 { g.stops[0].c } else { if q.0 == 1 { g.stops[g.stops.len() - 1].c } else { white } } }
+        let on = q.0 >= 10 && q.0 - 10 == a.grad.at || q.0 == 0 && a.grad.at == 0 || q.0 == 1 && a.grad.at == g.stops.len() - 1
+        let r = if q.0 == 2 { 7.0 } else { if q.0 >= 10 { 10.0 } else { 13.0 } }
+        a.dot(p, (r + 1.5) * d, Col { a: 0.4 })
+        a.dot(p, r * d, if on { t.on } else { white })
+        a.dot(p, (r - 3.0) * d, if q.0 == 2 { white } else { Col { a: 1.0, ..c } })
+    }
+}
+/// A strip that shows it, with squares where it is see-through.
+fn App.grad_strip(mut a: App, v: Vec<Shade>, x: f32, y: f32, w: f32, h: f32) {
+    let g = Grad { kind: 1, stops: v.clone() }
+    let q = h * 0.5
+    let n = std.f32.ceil(w / q).to_u64()
+    a.box(x, y, w, h, 0.0, rgb(0xf0f0f2))
+    for i in 0..n { let bx = x + i.to_f32() * q
+        a.box(bx, y + (i % 2).to_f32() * q, fmin(q, x + w - bx), q, 0.0, rgb(0xb4b4ba)) }
+    let k = clampf(w / a.dpi * 0.5, 12.0, 150.0).to_u64()
+    for i in 0..k {
+        // On whole pixels, or pieces that are see-through would show where they meet.
+        let l = std.f32.round(x + w * i.to_f32() / k.to_f32())
+        let r = std.f32.round(x + w * (i + 1).to_f32() / k.to_f32())
+        a.box(l, y, r - l, h, 0.0, g.at((i.to_f32() + 0.5) / k.to_f32()))
+    }
+}
+/// What there is to choose, at the bottom in place of the bars of the selection.
+pub fn App.grad_bar(mut a: App) needs { Host, std.tasks.Tasks } {
+    if a.drag == .Grad { return }
+    let g = a.grad_now()
+    if g.kind == 0 { return }
+    let d = a.dpi
+    let t = a.theme()
+    let w = fmin(600.0 * d, a.bar_most())
+    let h = 212.0 * d
+    let x = a.bar_x(w)
+    // Out of the way of the Colour panel, where there is room for both.
+    if a.pop == .Color && a.w > 1000.0 * d {
+        x = 62.0 * d
+        w = 536.0 * d
+    }
+    let y = a.h - h - 14.0 * d
+    a.panel(x, y, w, h)
+    a.bar_top(y)
+    let ix = x + 16.0 * d
+    let iw = w - 32.0 * d
+    let names: [str; 3] = ["Linear", "Round", "Sweep"]
+    let bw = fmin((iw - 140.0 * d) / 3.0, 110.0 * d)
+    for i in 0..3u64 { if a.btn(3800 + i, ix + i.to_f32() * bw, y + 12.0 * d, bw - 6.0 * d, 36.0 * d, names[i], g.kind == i + 1) && g.kind != i + 1 { a.grad_kind(i + 1) } }
+    if a.btn(3803, ix + iw - 134.0 * d, y + 12.0 * d, 82.0 * d, 36.0 * d, "Remove", false) {
+        a.grad_put(Grad {})
+        a.styling = false
+        return a.grad_close()
+    }
+    if a.icon_btn(3804, I_CLOSE, ix + iw - 20.0 * d, y + 30.0 * d, 40.0 * d, false, true) { return a.grad_close() }
+    // The colours along the strip: tap it for a new one, drag one to move it.
+    let sy = y + 60.0 * d
+    let sh = 26.0 * d
+    let sx = ix + 10.0 * d
+    let sw = iw - 20.0 * d
+    a.grad_strip(g.stops, sx, sy, sw, sh)
+    for k in 0..g.stops.len() {
+        let cx = sx + sw * g.stops[k].at
+        let on = k == a.grad.at
+        a.dot(pt(cx, sy + sh + 9.0 * d), if on { 12.0 * d } else { 10.0 * d }, if on { t.on } else { t.ink })
+        a.dot(pt(cx, sy + sh + 9.0 * d), if on { 8.5 * d } else { 8.0 * d }, Col { a: 1.0, ..g.stops[k].c })
+    }
+    if a.press && a.hot == 0 && a.over(sx - 14.0 * d, sy - 4.0 * d, sw + 28.0 * d, sh + 28.0 * d) {
+        let best = g.stops.len()
+        let near = 18.0 * d
+        for k in 0..g.stops.len() {
+            let r = std.f32.abs(a.mouse.x - sx - sw * g.stops[k].at)
+            if r < near {
+                near = r
+                best = k
+            }
+        }
+        a.hot = 3805
+        if best < g.stops.len() { a.grad_take(best) } else { a.grad_add(clampf((a.mouse.x - sx) / sw, 0.0, 1.0)) }
+        a.grad.hold = 10 + a.grad.at
+        a.grab = a.mouse
+    }
+    if a.down && a.hot == 3805 && a.grad.hold >= 10 && std.f32.abs(a.mouse.x - a.grab.x) > 5.0 * d {
+        a.grab.x = -9999.0
+        a.grad_slide(a.grad.hold - 10, (a.mouse.x - sx) / sw)
+    }
+    // Pulled off the strip, it is gone when the pen lifts.
+    let away = a.hot == 3805 && a.grab.x < -9000.0 && g.stops.len() > 2 && (a.mouse.y < sy - 40.0 * d || a.mouse.y > sy + sh + 48.0 * d)
+    if away && a.down { a.say("Let go to delete this colour") }
+    if away && a.rel {
+        a.grad_drop()
+        return
+    }
+    a.zone(sx - 14.0 * d, sy - 4.0 * d, sw + 28.0 * d, sh + 28.0 * d)
+    let ry = y + 116.0 * d
+    let q = a.grad_now()
+    let c = q.stops[a.grad.at].c
+    if a.btn(3806, ix, ry, 92.0 * d, 36.0 * d, "Colour", a.pop == .Color) { a.pop = if a.pop == .Color { .None } else { .Color } }
+    let op = a.slider(3807, ix + 106.0 * d, ry - 6.0 * d, iw - 326.0 * d, "Opacity", c.a, 0.0, 1.0, 1.0, 0)
+    if op != c.a {
+        q.stops[a.grad.at].c.a = op
+        a.grad_put(q)
+        let k = a.grad.at
+        a.grad_take(k)
+    }
+    if a.btn(3808, ix + iw - 206.0 * d, ry, 96.0 * d, 36.0 * d, "Reverse", false) {
+        let v: Vec<Shade> = []
+        for k in 0..g.stops.len() {
+            let s = g.stops[g.stops.len() - 1 - k]
+            v.push(Shade { at: 1.0 - s.at, c: s.c })
+        }
+        g.stops = move v
+        a.grad_put(g)
+        a.styling = false
+        let k = g.stops.len() - 1 - a.grad.at
+        a.grad_take(k)
+    }
+    if a.btn(3809, ix + iw - 104.0 * d, ry, 104.0 * d, 36.0 * d, "Delete", false) {
+        if g.stops.len() < 3 { a.say("A gradient needs two colours") } else {
+            a.grad_drop()
+        }
+    }
+    let ready = a.ready_grads()
+    let pw = (iw + 8.0 * d) / ready.len().to_f32()
+    for i in 0..ready.len() {
+        let px = ix + pw * i.to_f32()
+        a.grad_strip(ready[i], px, y + 166.0 * d, pw - 8.0 * d, 30.0 * d)
+        if a.tap(3810 + i, px, y + 160.0 * d, pw - 8.0 * d, 42.0 * d) {
+            let z = a.grad_now()
+            z.stops = ready[i].clone()
+            a.grad_put(z)
+            a.styling = false
+            a.grad_take(0)
+        }
+        a.bare(3810 + i)
+    }
+}
+/// Plain or a gradient for what is filled from now on: from the colour in hand to the second one.
+pub fn App.grad_choice(mut a: App, x: f32, y: f32, w: f32) {
+    let d = a.dpi
+    let names: [str; 3] = ["Solid", "Linear", "Round"]
+    let bw = (w + 6.0 * d) / 3.0
+    for i in 0..3u64 { if a.btn(3831 + i, x + bw * i.to_f32(), y, bw - 6.0 * d, 36.0 * d, names[i], a.grad_new == i) { a.grad_new = i } }
+}
+fn App.grad_fresh(a: App, mut s: Shape) {
+    if a.grad_new == 0 || !s.fill { return }
+    let b = bounds(rings(s, 0.2))
+    s.grad = fitted_grad(a.grad_new, two_shades(s.fc, s.fc2), b.0, b.1)
+    s.flook = Look {}
+}

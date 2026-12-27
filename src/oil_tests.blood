@@ -1,0 +1,78 @@
+/// The oils: a stroke keeps its own colour on dry canvas, carries what it meets, runs out, and comes back the same from a file.
+namespace drawslop
+
+fn oil_line(x0: f32, y0: f32, x1: f32, y1: f32, b: Brush) -> Vec<R> {
+    let q: Vec<S> = []
+    for i in 0..=40u64 { q.push(S { p: pt(mixf(x0, x1, i.to_f32() / 40.0), mixf(y0, y1, i.to_f32() / 40.0)), w: 1.0, f: 0.6 }) }
+    spine(q, b, false)
+}
+/// The colour in the middle of the brush at a place along the stroke, 0..1.
+fn oil_mid(px: Vec<u8>, t: f32) -> Col {
+    let n = px.len() / (TRACKS * 4)
+    let k = std.f32.round(t * (n - 1).to_f32()).to_u64()
+    let o = Col { r: 0.0, g: 0.0, b: 0.0 }
+    for j in 8..16u64 {
+        let z = (k * TRACKS + j) * 4
+        o = Col { r: o.r + px[z].to_f32() / 2040.0, g: o.g + px[z + 1].to_f32() / 2040.0, b: o.b + px[z + 2].to_f32() / 2040.0 }
+    }
+    o
+}
+pub test "oil picks up wet paint, carries it as far as its mixing says, and mixes as pigment" {
+    let blue = Col { r: 0.14, g: 0.33, b: 0.70 }
+    let gold = Col { r: 0.91, g: 0.69, b: 0.11 }
+    let after: Vec<f32> = []
+    for wet in [0.2f32, 1.0f32] {
+        let b = Brush { size: 40.0, min_size: 1.0, mode: MODE_OIL, wet: wet }
+        let q = Bed.sized(600.0, 400.0)
+        let one = Carry.start(b, blue, 0.2)
+        one.run(mut q, oil_line(300.0, 50.0, 300.0, 350.0, b), b, true)
+        // On dry canvas there is nothing to keep.
+        assert one.keep(300.0).is_empty()
+        let two = Carry.start(b, gold, 0.4)
+        let l = oil_line(50.0, 200.0, 550.0, 200.0, b)
+        two.run(mut q, l, b, true)
+        let px = oil_px(two.keep(500.0))
+        assert px.len() >= TRACKS * 4 * 2
+        let before = oil_mid(px, 0.3)
+        assert std.f32.abs(before.r - gold.r) < 0.02 && std.f32.abs(before.b - gold.b) < 0.02
+        after.push(before.r - oil_mid(px, 0.7).r)
+        // In the crossing it turns towards green, never lighter or redder.
+        let mid = oil_mid(px, 0.5)
+        assert mid.r < before.r - 0.004 && mid.g > mid.b
+    }
+    assert after[0] < 0.02
+    assert after[1] > 0.12
+}
+pub test "oil runs out, and a cut piece keeps the colours of its own part" {
+    let b = Brush { size: 20.0, load: 0.3, mode: MODE_OIL }
+    assert oil_left(b, 0.0) == 1.0
+    assert oil_left(b, 5000.0) == 0.0
+    let px: Vec<u8> = []
+    for k in 0..11u64 { for _ in 0..TRACKS * 4 { px.push((k * 20).to_u8()) } }
+    let old = Path { a: [corner_at(pt(0.0, 0.0)), corner_at(pt(100.0, 0.0))] }
+    let bit = Path { a: [corner_at(pt(50.0, 0.0)), corner_at(pt(100.0, 0.0))] }
+    let c = oil_px(oil_cut(old, bit, pack_px(px)))
+    assert c.len() == 6 * TRACKS * 4
+    assert c[0] == 100
+    assert c[c.len() - 1] == 200
+}
+pub test "every turn of an oil stroke is covered, and its band runs past both ends" {
+    let b = Brush { size: 20.0, min_size: 1.0, mode: MODE_OIL }
+    let m = Mesh {}
+    oil_mesh(mut m, [S { p: pt(0.0, 0.0), f: 0.6 }, S { p: pt(100.0, 0.0), f: 0.6 }, S { p: pt(100.0, 100.0), f: 0.6 }], b, false, 3, 0.0)
+    let e = seg_box(m.v, m.segs[0])
+    assert e.0.x < -9.0 && e.1.y > 109.0
+    // The outer corner at (107, -7) lies inside some triangle.
+    let hit = false
+    let p = pt(106.0, -6.0)
+    for k in 0..m.v.len() / 3 {
+        let a = pt(m.v[k * 3].x, m.v[k * 3].y).sub(p)
+        let c = pt(m.v[k * 3 + 1].x, m.v[k * 3 + 1].y).sub(p)
+        let d = pt(m.v[k * 3 + 2].x, m.v[k * 3 + 2].y).sub(p)
+        let x = a.x * c.y - a.y * c.x
+        let y = c.x * d.y - c.y * d.x
+        let z = d.x * a.y - d.y * a.x
+        if (x >= 0.0 && y >= 0.0 && z >= 0.0) || (x <= 0.0 && y <= 0.0 && z <= 0.0) { hit = true }
+    }
+    assert hit
+}

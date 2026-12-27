@@ -1,0 +1,62 @@
+/// Reading a drawing on every core at once. The strokes are nearly all of a file, and each stands on its own: the text is cut between two of them.
+namespace drawslop
+
+const STROKES: str = "\"shapes\":["
+const STROKE: str = ",{\"paths\":"
+/// Where the strokes begin and end in the text, when it was written by this app: the first one, and just past the last one.
+fn strokes_in(b: [u8]) -> Option<(u64, u64)> {
+    let n = b.len()
+    let h = std.bytes.find(b, 0, n, STROKES)
+    if h >= n { return .None }
+    let from = h + STROKES.len()
+    if from + 1 >= n || b[from] != '{' { return .None }
+    for end in ["}],\"areas\":[", "}],\"art\":["] {
+        let e = std.bytes.find(b, from, n, end)
+        if e < n { return .Some((from, e + 1)) }
+    }
+    .None
+}
+/// Cuts between strokes, about `size` bytes apart. A cut in a wrong place does no harm: that part can't be read then, and the file is read in one go.
+fn cuts_in(b: [u8], from: u64, to: u64, size: u64) -> Vec<(u64, u64)> {
+    let v: Vec<(u64, u64)> = []
+    let at = from
+    while at < to {
+        let e = if at + size < to { std.bytes.find(b, at + size, to, STROKE) } else { to }
+        v.push((at, e))
+        at = e + 1
+    }
+    v
+}
+fn some_strokes(b: [u8]) -> Vec<Shape> fails { std.json.Bad } {
+    let v: Vec<Shape> = []
+    let at: u64 = 0
+    while true {
+        v.push(Shape.from_json(b, mut at)?)
+        if at >= b.len() { break }
+        if b[at] != ',' { fail std.json.Bad { at: at, expected: "a comma", found: .Other } }
+        at += 1
+    }
+    v
+}
+/// A drawing from its text; none when it can't be read.
+pub fn read_doc(t: str) -> Option<FileDoc> needs { std.tasks.Tasks } {
+    let b: [u8] = t
+    if strokes_in(b) is .Some(z) {
+        let cuts = cuts_in(b, z.0, z.1, 100000)
+        let got = std.tasks.par_map_dynamic(cuts, 1, { c => (try some_strokes(b[c.0..c.1])).ok() })
+        let whole = true
+        for q in got { if q.is_none() { whole = false } }
+        if whole {
+            // All the rest, without them.
+            let o = std.bytes.Bytes.new()
+            o.push_bytes(b[0..z.0])
+            o.push_bytes(b[z.1..b.len()])
+            if (try std.json.decode_bytes<FileDoc>(o)).ok() is .Some(f) {
+                let d = move f
+                for i in 0..got.len() { if std.mem.replace(mut got[i], .None) is .Some(v) { for s in move v { d.shapes.push(move s) } } }
+                return .Some(move d)
+            }
+        }
+    }
+    (try std.json.decode<FileDoc>(t)).ok()
+}

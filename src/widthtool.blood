@@ -1,0 +1,624 @@
+/// The width tool and the Simplify window: dragging how wide a stroke is, and sliders for how many points it needs.
+namespace drawslop
+
+/// The settings for Simplify. `fresh`: new strokes go through it as soon as the pen lifts. `told`: the hint about nodes was shown.
+@derive(Copy, std.Json)
+pub struct Simp { nodes: f32 = 0.35, widths: f32 = 0.35, fresh: bool = false, told: bool = false }
+/// The width points of a stroke that is on show, kept until the stroke changes.
+pub struct WView { ver: u32 = 0, ws: Vec<Vec<Wp>> = [] }
+/// A place on a stroke: share `u` of path `path`, on width point `on` if there is one. `c` is the middle of the stroke there, `n` points
+/// across it, `k` is half the drawn width at factor 1 and `half` what is drawn now.
+@derive(Copy)
+pub struct Spot { id: u64 = 0, path: u64 = 0, u: f32 = 0.0, on: Option<u64> = .None, c: P = P {}, n: P = P {}, k: f32 = 1.0, half: f32 = 0.0, len: f32 = 1.0, knob: bool = false }
+/// What a width drag began with.
+pub struct Grip { s: Spot = Spot {}, d0: f32 = 0.0, side: f32 = 0.0, w0: Vec<Wp> = [], ids: Vec<u64> = [], whole: bool = false, again: bool = false, off: bool = false, now: f32 = 0.0 }
+/// One go at simplifying: everything it needs to follow the sliders, and to go back.
+pub struct Tune { on: bool = false, made: bool = false, sel: Vec<u64> = [], old: Vec<u64> = [], redo: Vec<Doc> = [], parts: Vec<Vec<Peeled>> = [], nodes: f32 = 0.0, widths: f32 = 0.0, n0: u64 = 0, n1: u64 = 0, w0: u64 = 0, w1: u64 = 0 }
+
+/// How much of its width a stroke really shows at a place: flat tips and tapers make it thinner there.
+fn edge_part(b: Brush, d: P, s: f32, len: f32, closed: bool) -> f32 {
+    let k: f32 = 1.0
+    if b.round < 0.995 && (b.mode == MODE_RIBBON || b.mode == MODE_WATER) {
+        let cs = std.f32.cos(b.angle)
+        let sn = std.f32.sin(b.angle)
+        let along = d.x * cs + d.y * sn
+        let across = d.y * cs - d.x * sn
+        k = std.f32.sqrt(across * across + along * along * b.round * b.round)
+    }
+    if !closed { k *= taper_at(b, s, len) }
+    // Where next to nothing shows, a drag would otherwise blow the width up.
+    fmax(k, 0.25)
+}
+/// The width points of a stroke, one list per path.
+pub fn App.width_view(mut a: App, id: u64) -> Vec<Vec<Wp>> {
+    if a.wview.lookup(id) is .Some(v) { if v.ver == a.pool[id].ver { return v.ws.clone() } }
+    let ws: Vec<Vec<Wp>> = []
+    for q in a.pool[id].sh.paths { ws.push(width_points(q, a.pool[id].sh.brush)) }
+    // Room for all that is selected and shows its handles; older ones go all at once.
+    if a.wview.len() > 200 + a.sel.len() { a.wview = Map.new() }
+    a.wview.insert(id, WView { ver: a.pool[id].ver, ws: ws.clone() })
+    ws
+}
+priv fn spot_at(a: App, id: u64, j: u64, r: Ruler, ws: [Wp], u: f32) -> Spot {
+    let q: view Path = a.pool[id].sh.paths[j]
+    let e = r.find(u)
+    let n = q.a.len()
+    let x = q.a[e.0]
+    let y = q.a[(e.0 + 1) % n]
+    let d = slope(x.p, x.o, y.i, y.p, clampf(e.1, 0.001, 0.999)).unit()
+    if d.len() < 0.5 { d = cubic(x.p, x.o, y.i, y.p, fmin(e.1 + 0.02, 1.0)).sub(cubic(x.p, x.o, y.i, y.p, fmax(e.1 - 0.02, 0.0))).unit() }
+    if d.len() < 0.5 { d = pt(1.0, 0.0) }
+    let b = a.pool[id].sh.brush
+    let gone = q.missing()
+    let k = b.size * 0.5 * edge_part(drawn_brush(b, q), d, gone.0 + u * r.len, gone.0 + r.len + gone.1, q.closed)
+    Spot { id: id, path: j, u: u, c: cubic(x.p, x.o, y.i, y.p, e.1), n: d.perp(), k: k, half: k * width_in(ws, q.closed, u), len: r.len }
+}
+/// How far from the middle a handle is drawn: at the edge, but never so close that two sit on each other.
+pub fn App.knob_off(a: App, half: f32) -> f32 { fmax(half, 13.0 * a.dpi * a.px()) }
+/// What the width tool would take hold of at a place: a handle on show, else the nearest stroke within reach.
+pub fn App.width_spot(mut a: App, p: P, reach: f32) -> Option<Spot> {
+    let best = reach * 0.9
+    let out: Option<Spot> = .None
+    let on = a.homes()
+    for id in a.sel.clone() {
+        if on[id] == 0 || !a.pool[id].sh.stroke { continue }
+        let room = reach + 13.0 * a.dpi * a.px()
+        if p.x < a.pool[id].lo.x - room || p.y < a.pool[id].lo.y - room || p.x > a.pool[id].hi.x + room || p.y > a.pool[id].hi.y + room { continue }
+        let ws = a.width_view(id)
+        for j in 0..ws.len() {
+            if a.pool[id].sh.paths[j].segs() == 0 { continue }
+            let r = ruler(a.pool[id].sh.paths[j])
+            for i in 0..ws[j].len() {
+                let s = spot_at(a, id, j, r, ws[j], ws[j][i].at)
+                let off = s.n.mul(a.knob_off(s.half))
+                let d = fmin(p.dist(s.c.add(off)), p.dist(s.c.sub(off)))
+                if d < best {
+                    best = d
+                    out = .Some(Spot { on: .Some(i), knob: true, ..s })
+                }
+            }
+        }
+    }
+    if out.is_some() { return out }
+    best = reach
+    let n = a.doc.layers.len()
+    for pass in 0..2u64 { for z in 0..n {
+        let l = n - 1 - z
+        if (pass == 0) != (l == a.cur) || !a.doc.layers[l].visible || a.doc.layers[l].ghost || a.doc.layers[l].locked { continue }
+        let m = a.doc.layers[l].items.len()
+        let no = a.ticked_some(a.fixed(l))
+        let picked = a.ticked(a.sel)
+        for y in 0..m {
+            let id = a.doc.layers[l].items[m - 1 - y]
+            if no.len() > 0 && no[id] { continue }
+            let e: view Ent = a.pool[id]
+            if !e.sh.stroke || p.x < e.lo.x - reach || p.y < e.lo.y - reach || p.x > e.hi.x + reach || p.y > e.hi.y + reach { continue }
+            let at = nearest_on(e.sh.paths, p)
+            // Nothing of this stroke can be close enough: its points need no work.
+            let wide: f32 = 0.0
+            for q in e.sh.paths {
+                for x in q.a { wide = fmax(wide, fmax(x.w, 1.0)) }
+                for x in q.ws { wide = fmax(wide, x.w) }
+            }
+            if at.2 - wide * e.sh.brush.size * 0.5 > best || e.sh.paths[at.0].segs() == 0 { continue }
+            let j = at.0
+            let ws = a.width_view(id)
+            let r = ruler(a.pool[id].sh.paths[j])
+            let k = std.f64.floor(at.1)
+            let s = if k >= a.pool[id].sh.paths[j].segs().to_f64() { spot_at(a, id, j, r, ws[j], 1.0) } else { spot_at(a, id, j, r, ws[j], r.at(k.to_u64(), (at.1 - k).to_f32())) }
+            // A selected stroke wins from one that is a little closer.
+            let d = fmax(at.2 - s.half, 0.0) - (if picked[id] { reach * 0.5 } else { 0.0 })
+            if d >= best { continue }
+            best = d
+            let near = 20.0 * a.dpi * a.px() / r.len
+            for i in 0..ws[j].len() {
+                let g = std.f32.abs(ws[j][i].at - s.u)
+                if a.pool[id].sh.paths[j].closed { g = fmin(g, 1.0 - g) }
+                if g < near {
+                    near = g
+                    s.on = .Some(i)
+                }
+            }
+            out = .Some(s)
+        }
+    } }
+    out
+}
+pub fn App.width_reach(a: App, dev: u32) -> f32 { (if dev == 0 { 15.0 } else { 24.0 }) * a.dpi * a.px() }
+/// The reflections of a stroke that was drawn with symmetry, while symmetry is still on.
+priv fn twins(a: App, id: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(l) = a.layer_of(id) else { return out }
+    let ms = a.mirrors()
+    let eps = fmax(a.doc.w, a.doc.h) * 0.00005
+    for i in 1..ms.len() {
+        for o in a.free_items(l) {
+            if o == id || out.contains(o) || a.pool[o].sh.paths.len() != a.pool[id].sh.paths.len() { continue }
+            let same = true
+            for j in 0..a.pool[id].sh.paths.len() {
+                if a.pool[o].sh.paths[j].a.len() != a.pool[id].sh.paths[j].a.len() {
+                    same = false
+                    break
+                }
+                for k in 0..a.pool[id].sh.paths[j].a.len() { if ms[i].apply(a.pool[id].sh.paths[j].a[k].p).dist(a.pool[o].sh.paths[j].a[k].p) > eps {
+                    same = false
+                    break
+                } }
+            }
+            if same {
+                out.push(o)
+                break
+            }
+        }
+    }
+    out
+}
+pub fn App.press_width(mut a: App, p: P, dev: u32) needs { Host } {
+    let reach = a.width_reach(dev)
+    let .Some(s) = a.width_spot(p, reach) else {
+        a.sel.clear()
+        a.spot = .None
+        return
+    }
+    let g = Grip { s: s, d0: p.sub(s.c).dot(s.n), whole: a.shift || a.circle, now: s.half }
+    if a.spot is .Some(o) { g.again = s.knob && o.id == s.id && o.path == s.path && o.on == s.on }
+    let t = twins(a, s.id)
+    if !a.sel.contains(s.id) { a.sel = [s.id] }
+    for o in t { if !a.sel.contains(o) { a.sel.push(o) } }
+    g.ids = [s.id]
+    for o in t { g.ids.push(o) }
+    g.w0 = a.width_view(s.id)[s.path].clone()
+    a.spot = .Some(s)
+    a.grip = move g
+    a.moved = false
+    a.drag = .Width
+}
+/// Fresh pool entries for the selection with width points of their own; `ids` and the chosen place move along.
+priv fn own_widths(mut a: App, mut ids: Vec<u64>) needs { Host, std.tasks.Tasks } {
+    let was = a.sel.clone()
+    let ws: Vec<Vec<Vec<Wp>>> = []
+    for id in ids { ws.push(a.width_view(id)) }
+    a.edit_sel()
+    for i in 0..ids.len() {
+        for k in 0..was.len() { if was[k] == ids[i] {
+            ids[i] = a.sel[k]
+            break
+        } }
+        for j in 0..ws[i].len() { a.pool[ids[i]].sh.paths[j].ws = ws[i][j].clone() }
+    }
+    if a.spot is .Some(s) { for k in 0..was.len() { if was[k] == s.id {
+        a.spot = .Some(Spot { id: a.sel[k], ..s })
+        break
+    } } }
+}
+priv fn put_widths(mut a: App, ids: Vec<u64>, path: u64, ws: Vec<Wp>) needs { Host } {
+    for id in ids {
+        if path >= a.pool[id].sh.paths.len() { continue }
+        a.pool[id].sh.paths[path].ws = ws.clone()
+        bake(mut a.pool[id].sh.paths[path])
+        a.rebuild(id)
+        if a.layer_of(id) is .Some(l) { a.soil(l) }
+    }
+}
+pub fn App.drag_width(mut a: App, p: P) needs { Host, std.tasks.Tasks } {
+    let s = a.grip.s
+    let d = p.sub(s.c).dot(s.n)
+    let pts = a.dpi * a.px()
+    if !a.moved && p.dist(a.from) < 2.0 * pts { return }
+    if a.grip.side == 0.0 {
+        // Away from the middle makes it wider. From the middle itself, the first way it goes does.
+        let way = d - a.grip.d0
+        if std.f32.abs(a.grip.d0) > 3.0 * pts { a.grip.side = if a.grip.d0 > 0.0 { 1.0 } else { -1.0 } } else {
+            if std.f32.abs(way) < 0.5 * pts { return }
+            a.grip.side = if way > 0.0 { 1.0 } else { -1.0 }
+        }
+    }
+    if !a.moved {
+        a.moved = true
+        if a.grip.whole {
+            start_width_base(mut a)
+        } else {
+            let ids = a.grip.ids.clone()
+            own_widths(mut a, mut ids)
+            a.grip.ids = move ids
+        }
+    }
+    let h = fmax(s.half + a.grip.side * (d - a.grip.d0), 0.0)
+    a.grip.now = h
+    if a.grip.whole { return size_all(mut a, fmax(h, 0.02 * s.k) / fmax(s.half, 0.02 * s.k)) }
+    let along = std.f32.abs(p.sub(a.from).cross(s.n))
+    let ids = a.grip.ids.clone()
+    let v = a.grip.w0.clone()
+    a.grip.off = false
+    if a.grip.again && v.len() > 1 && along > 60.0 * pts && along > std.f32.abs(d - a.grip.d0) * 2.5 { if s.on is .Some(i) {
+        // Pulled off sideways: gone when the pen lifts.
+        a.grip.off = true
+        let _ = v.remove(i) ?? Wp {}
+        return put_widths(mut a, ids, s.path, v)
+    } }
+    let closed = a.pool[ids[0]].sh.paths[s.path].closed
+    let most = fmax(8.0, SIZE_MAX * 2.0 / fmax(a.pool[ids[0]].sh.brush.size, 0.01))
+    put_widths(mut a, ids, s.path, pull_width(v, closed, s.u, s.on, h / s.k, most, 20.0 * pts / s.len))
+}
+priv fn start_width_base(mut a: App) needs { Host, std.tasks.Tasks } {
+    let was = a.sel.clone()
+    a.edit_sel_soon()
+    let v: Vec<Shape> = []
+    for i in a.sel { v.push(a.pool[i].sh.clone()) }
+    a.base = move v
+    if a.spot is .Some(s) { for k in 0..was.len() { if was[k] == s.id {
+        a.spot = .Some(Spot { id: a.sel[k], ..s })
+        break
+    } } }
+}
+/// Every selected stroke this much wider than it was, with everything that belongs to its brush.
+priv fn size_all(mut a: App, k: f32) needs { Host, std.tasks.Tasks } {
+    for i in 0..a.sel.len() {
+        let id = a.sel[i]
+        if a.base[i].stroke { a.pool[id].sh.brush.size = clampf(a.base[i].brush.size * k, 0.05, SIZE_MAX * 4.0) }
+    }
+    a.refresh_soon()
+}
+pub fn App.lift_width(mut a: App) needs { Host, std.tasks.Tasks } {
+    if a.moved {
+        a.tap_t = -9999.0
+        if a.grip.off {
+            a.spot = .None
+            a.say("Width point removed")
+        }
+        return
+    }
+    // A second tap on the same place adds a point there.
+    let sp = a.screen(a.from)
+    let twice = a.now - a.tap_t < 420.0 && sp.dist(a.tap_p) < 18.0 * a.dpi
+    a.tap_t = if twice { -9999.0 } else { a.now }
+    a.tap_p = sp
+    if twice { a.add_width_point() }
+}
+/// Takes a drag back that turned out to be something else.
+pub fn App.drop_width_drag(mut a: App) {
+    a.drag = .None
+    if a.moved { if (try a.undo.pop()).ok() is .Some(d) {
+        a.doc = move d
+        a.wake()
+        a.sel.clear()
+        a.spot = .None
+        a.sync_dirty()
+        a.touch()
+    } }
+}
+/// The chosen place, as long as its stroke is still there and selected.
+pub fn App.spot_now(a: App) -> Option<Spot> {
+    if a.spot is .Some(s) { if a.sel.contains(s.id) && s.path < a.pool[s.id].sh.paths.len() { return .Some(s) } }
+    .None
+}
+pub fn App.add_width_point(mut a: App) needs { Host, std.tasks.Tasks } {
+    let .Some(s) = a.spot_now() else { return a.say("Tap a place on a stroke first") }
+    if s.on.is_some() { return a.say("There is a width point here already") }
+    let ids: Vec<u64> = [s.id]
+    for o in twins(a, s.id) { if a.sel.contains(o) { ids.push(o) } }
+    own_widths(mut a, mut ids)
+    let v = a.pool[ids[0]].sh.paths[s.path].ws.clone()
+    let i = add_width(mut v, a.pool[ids[0]].sh.paths[s.path].closed, s.u)
+    put_widths(mut a, ids, s.path, v)
+    a.spot = .Some(Spot { id: ids[0], on: .Some(i), ..s })
+    a.say("Width point added")
+}
+pub fn App.drop_width_point(mut a: App) needs { Host, std.tasks.Tasks } {
+    let .Some(s) = a.spot_now() else { return a.say("Tap a width point first") }
+    let .Some(i) = s.on else { return a.say("Tap a width point first") }
+    let ids: Vec<u64> = [s.id]
+    for o in twins(a, s.id) { if a.sel.contains(o) { ids.push(o) } }
+    if a.width_view(s.id)[s.path].len() < 2 { return a.say("The last width point stays") }
+    own_widths(mut a, mut ids)
+    let v = a.pool[ids[0]].sh.paths[s.path].ws.clone()
+    let _ = v.remove(i) ?? Wp {}
+    put_widths(mut a, ids, s.path, v)
+    a.spot = .None
+    a.say("Width point removed")
+}
+
+// ---- Simplify
+pub fn App.open_tune(mut a: App) needs { std.tasks.Tasks } {
+    let t = Tune { on: true, sel: a.sel.clone(), old: a.sel.clone() }
+    let all: Vec<(Vec<Path>, Brush)> = []
+    for id in a.sel { all.push((a.pool[id].sh.paths.clone(), a.pool[id].sh.brush)) }
+    // Every core takes the next one.
+    t.parts = std.tasks.par_map_dynamic(all, 1, { s => peeled(s.0, s.1) })
+    for i in 0..a.sel.len() {
+        let id = a.sel[i]
+        for q in a.pool[id].sh.paths { t.n0 += q.a.len() }
+        if a.pool[id].sh.stroke { for z in t.parts[i] { t.w0 += z.ws.len() } }
+    }
+    t.n1 = t.n0
+    t.w1 = t.w0
+    a.tune = move t
+}
+fn peeled(ps: Vec<Path>, b: Brush) -> Vec<Peeled> {
+    let v: Vec<Peeled> = []
+    for q in ps { v.push(peel_path(q, b, true)) }
+    v
+}
+/// The paths of one shape made simpler, with how many nodes and width points they have left.
+struct Tuned { ps: Vec<Path> = [], n: u64 = 0, w: u64 = 0 }
+fn tuned(v: Vec<Peeled>, line: bool, n: f32, w: f32) -> Tuned {
+    let o = Tuned {}
+    for z in v {
+        let q = z.at(n, if line { w } else { 0.0 })
+        if line { o.w += if q.ws.len() > 0 { q.ws.len() } else { z.ws.len() } } else { q.ws = z.q.ws.clone() }
+        o.n += q.a.len()
+        o.ps.push(move q)
+    }
+    o
+}
+/// Makes the selection as simple as the sliders say, starting from how it was.
+pub fn App.run_tune(mut a: App) needs { Host, std.tasks.Tasks } {
+    let n = a.simp.nodes
+    let w = a.simp.widths
+    if n == a.tune.nodes && w == a.tune.widths { return }
+    if !a.tune.made {
+        let redo = a.redo.clone()
+        a.edit_sel_soon()
+        a.tune.redo = move redo
+        a.tune.sel = a.sel.clone()
+        a.tune.made = true
+        a.spot = .None
+    }
+    a.tune.nodes = n
+    a.tune.widths = w
+    a.tune.n1 = 0
+    a.tune.w1 = 0
+    let parts = std.mem.replace(mut a.tune.parts, [])
+    let each: Vec<(u64, bool)> = []
+    for i in 0..a.sel.len() { each.push((i, a.pool[a.sel[i]].sh.stroke)) }
+    let done = std.tasks.par_map_dynamic(each, 1, { e => tuned(parts[e.0], e.1, n, w) })
+    a.tune.parts = move parts
+    for i in 0..a.sel.len() {
+        a.tune.w1 += done[i].w
+        a.tune.n1 += done[i].n
+        a.pool[a.sel[i]].sh.paths = done[i].ps.clone()
+    }
+    a.refresh_sel()
+}
+/// Ends it. The change is one step to undo; without `keep`, or without any change, there is none.
+pub fn App.end_tune(mut a: App, keep: bool) needs { std.sys.Fs } {
+    if !a.tune.on { return }
+    let t = std.mem.replace(mut a.tune, Tune {})
+    // Anything else that changed the drawing meanwhile, an undo for one, has the last word.
+    let mine = t.made && same_ids(a.sel, t.sel)
+    if mine && (!keep || (t.nodes <= 0.0 && t.widths <= 0.0)) { if (try a.undo.pop()).ok() is .Some(d) {
+        a.doc = move d
+        a.wake()
+        a.redo = t.redo.clone()
+        a.sel = t.old.clone()
+        a.nodes.clear()
+        a.sync_dirty()
+        a.touch()
+    } }
+    a.keep_prefs()
+}
+pub fn same_ids(a: [u64], b: [u64]) -> bool {
+    if a.len() != b.len() { return false }
+    for k in 0..a.len() { if a[k] != b[k] { return false } }
+    true
+}
+pub fn App.keep_prefs(a: App) needs { std.sys.Fs } {
+    if a.data.is_empty() { return }
+    let _ = try std.sys.Fs.write_atomic("${a.data}/simplify.json", std.json.encode(a.simp))
+}
+pub fn App.load_prefs(mut a: App) needs { std.sys.Fs } {
+    if (try std.sys.Fs.read_text("${a.data}/simplify.json")).ok() is .Some(t) { if (try std.json.decode<Simp>(t)).ok() is .Some(s) { a.simp = s } }
+}
+
+// ---- What is shown
+priv fn width_label(v: f32) -> str {
+    if v >= 10.0 { return "${std.f32.round(v).to_i64()} px" }
+    let q = std.f32.round(v * 10.0).to_i64()
+    "${q / 10}.${q % 10} px"
+}
+pub fn App.width_overlay(mut a: App) needs { Host, std.tasks.Tasks } {
+    let d = a.dpi
+    let c = a.theme().on
+    let m = a.view()
+    let shown = a.sel.clone()
+    let lit: Option<Spot> = .None
+    if a.drag == .Width { lit = .Some(a.grip.s) } else { if a.drag == .None && a.hover && !a.over_zone(a.mouse) {
+        let p = a.world(a.mouse)
+        lit = a.width_spot(p, a.width_reach(if a.now - a.pen_t < 1000.0 { 1 } else { 0 }))
+        if lit is .Some(s) { if !shown.contains(s.id) { shown.push(s.id) } }
+    } }
+    let held = a.spot_now()
+    if a.drag == .Width { if held is .Some(h) { lit = .Some(Spot { id: h.id, ..a.grip.s }) } }
+    let at = a.homes()
+    let picked = a.ticked(a.sel)
+    for id in shown {
+        if at[id] == 0 || !a.pool[id].sh.stroke || a.out_of_sight(id, a.knob_off(0.0) + 12.0 * d * a.px()) { continue }
+        let ws = a.width_view(id)
+        for j in 0..ws.len() {
+            if a.pool[id].sh.paths[j].segs() == 0 { continue }
+            a.width_line(id, j, c.fade(if picked[id] { 1.0 } else { 0.6 }))
+            let r = ruler(a.pool[id].sh.paths[j])
+            let was = pt(-1.0e9, -1.0e9)
+            for i in 0..ws[j].len() {
+                let s = spot_at(a, id, j, r, ws[j], ws[j][i].at)
+                let on = false
+                if held is .Some(h) { if h.id == id && h.path == j && h.on == .Some(i) && !a.grip.off { on = true } }
+                let near = false
+                if lit is .Some(h) { if h.id == id && h.path == j { near = if h.on is .Some(x) { x == i } else { beside(ws[j], a.pool[id].sh.paths[j].closed, h.u, i) } } }
+                let mid = m.apply(s.c)
+                // Crowded ones wait for a closer look; they still follow the hand.
+                if !on && !near && mid.dist(was) < 17.0 * d { continue }
+                was = mid
+                let off = s.n.mul(a.knob_off(s.half))
+                let p = m.apply(s.c.add(off))
+                let q = m.apply(s.c.sub(off))
+                a.line(p, q, (if near || on { 2.4 } else { 1.5 }) * d, c)
+                let size = (if near { 9.0 } else { if on { 8.0 } else { 6.5 } }) * d
+                for z in [p, q] {
+                    a.dot(z, size + 1.0 * d, rgb(0xffffff))
+                    a.dot(z, size, c)
+                    if !on && !near { a.dot(z, size - 1.8 * d, rgb(0xffffff)) }
+                }
+            }
+        }
+    }
+    if a.drag == .Width && a.moved {
+        let p = a.mouse
+        let s = if a.grip.off { "Let go to remove" } else { width_label(a.grip.now * 2.0) }
+        let t = a.theme()
+        let w = a.text_w(1, s) + 24.0 * d
+        let x = clampf(p.x - w * 0.5, 4.0 * d, a.w - w - 4.0 * d)
+        let y = if p.y > 120.0 * d { p.y - 62.0 * d } else { p.y + 40.0 * d }
+        a.box(x, y, w, 32.0 * d, 9.0 * d, t.panel.mix(t.ink, 0.1))
+        a.ring(x, y, w, 32.0 * d, 9.0 * d, t.line)
+        a.text_mid(1, x + w * 0.5, y + 16.0 * d, s, t.ink)
+        return
+    }
+    if a.drag != .None && a.drag != .Ui { return }
+    if held is .Some(h) {
+        // The chosen place, with the one thing to do there next to it: add a point, or take it away.
+        let ws = a.width_view(h.id)
+        let r = ruler(a.pool[h.id].sh.paths[h.path])
+        let s = spot_at(a, h.id, h.path, r, ws[h.path], if h.on is .Some(i) { if i < ws[h.path].len() { ws[h.path][i].at } else { h.u } } else { h.u })
+        let mid = m.apply(s.c)
+        let n = m.apply(s.c.add(s.n)).sub(mid).unit()
+        if n.y > 0.0 { n = n.mul(-1.0) }
+        let far = a.knob_off(s.half) * a.zoom + 38.0 * d
+        let e = mid.add(n.mul(far))
+        if e.x < 70.0 * d || e.y < a.top() + 28.0 * d || e.x > a.w - 80.0 * d { e = mid.sub(n.mul(far)) }
+        e = pt(clampf(e.x, 74.0 * d, a.w - 84.0 * d), clampf(e.y, a.top() + 28.0 * d, a.h - 100.0 * d))
+        if h.on.is_none() { a.dot(mid, 4.0 * d, c) }
+        let t = a.theme()
+        a.zone(e.x - 22.0 * d, e.y - 22.0 * d, 44.0 * d, 44.0 * d)
+        a.dot(e, 19.0 * d, t.line)
+        a.dot(e, 18.0 * d, t.panel)
+        if a.icon_btn(960, if h.on.is_some() { I_TRASH } else { I_PLUS }, e.x, e.y, 36.0 * d, false, true) { if h.on.is_some() { a.drop_width_point() } else { a.add_width_point() } }
+    }
+}
+/// Is point i one of the two around a place?
+priv fn beside(v: [Wp], closed: bool, u: f32, i: u64) -> bool {
+    let n = v.len()
+    let k = first_at(v, u)
+    if !closed && k == 0 { return i == 0 }
+    if !closed && k == n { return i + 1 == n }
+    i == k % n || i == (k + n - 1) % n
+}
+priv fn App.over_zone(a: App, p: P) -> bool {
+    for z in a.zones { if p.x >= z.x && p.y >= z.y && p.x < z.x + z.w && p.y < z.y + z.h { return true } }
+    p.y < a.top() || p.x > a.w - 52.0 * a.dpi
+}
+/// The bar of the width tool: the whole stroke, one point, and Simplify.
+pub fn App.width_bar(mut a: App) needs { Host, std.tasks.Tasks } {
+    let d = a.dpi
+    let t = a.theme()
+    let h = 58.0 * d
+    let lines: u64 = 0
+    let first: u64 = 0
+    for id in a.sel { if a.pool[id].sh.stroke {
+        if lines == 0 { first = id }
+        lines += 1
+    } }
+    if a.drag == .Width { return }
+    let w = (if lines > 0 { 652.0 } else { 410.0 }) * d
+    // Slider and buttons go in two rows when they don't fit next to each other.
+    let fold = lines > 0 && w > a.bar_most()
+    if fold {
+        w = 410.0 * d
+        h += 48.0 * d
+    }
+    let x = a.bar_x(w)
+    let y = a.h - h - 18.0 * d
+    a.panel(x, y, w, h)
+    a.bar_top(y)
+    let bh = 38.0 * d
+    let by = y + (if fold { 56.0 } else { 10.0 }) * d
+    let on = a.pop == .Simplify
+    if lines == 0 {
+        a.text(0, x + 18.0 * d, y + h * 0.5, "Drag any stroke to change its width", t.dim)
+        if a.btn(973, x + w - 122.0 * d, by, 108.0 * d, bh, "Simplify", on) { a.pop = if on { .None } else { .Simplify } }
+        return
+    }
+    let size = a.pool[first].sh.brush.size
+    let v = a.slider(970, x + 18.0 * d, y + 6.0 * d, if fold { w - 36.0 * d } else { 220.0 * d }, if lines > 1 { "$lines strokes, brush size" } else { "Whole stroke, brush size" }, size, 0.5, SIZE_MAX, SIZE_CURVE, 1)
+    if v != size {
+        if !a.sizing {
+            start_width_base(mut a)
+            a.sizing = true
+        }
+        let from: f32 = 1.0
+        for s in a.base { if s.stroke {
+            from = s.brush.size
+            break
+        } }
+        size_all(mut a, v / fmax(from, 0.01))
+    }
+    if !a.down { a.sizing = false }
+    let s = a.spot_now()
+    let has = if s is .Some(q) { q.on.is_some() } else { false }
+    let bx = x + (if fold { 16.0 } else { 258.0 }) * d
+    if a.word_btn(971, bx, by, 124.0 * d, bh, I_PLUS, "Add point", s.is_some() && !has) { a.add_width_point() }
+    if a.word_btn(972, bx + 130.0 * d, by, 124.0 * d, bh, I_TRASH, "Delete point", has) { a.drop_width_point() }
+    if a.btn(973, bx + 260.0 * d, by, 118.0 * d, bh, "Simplify", on) { a.pop = if on { .None } else { .Simplify } }
+}
+/// A button with a picture and a word.
+pub fn App.word_btn(mut a: App, id: u64, x: f32, y: f32, w: f32, h: f32, d: str, s: str, enabled: bool) -> bool {
+    let t = a.theme()
+    let hit = a.tap(id, x, y, w, h)
+    a.reads(id, s)
+    let o = a.over(x, y, w, h) && enabled
+    a.box(x, y, w, h, 8.0 * a.dpi, if o { t.field.mix(t.ink, 0.12) } else { t.field.fade(if enabled { 1.0 } else { 0.5 }) })
+    let c = if enabled { t.ink } else { t.ink.fade(0.3) }
+    let k = 17.0 * a.dpi
+    let tw = a.text_w(0, s)
+    let from = x + (w - tw - k - 6.0 * a.dpi) * 0.5
+    a.icon(d, from + k * 0.5, y + h * 0.5, k, c)
+    a.text(0, from + k + 6.0 * a.dpi, y + h * 0.5, s, c)
+    hit && enabled
+}
+pub fn App.simplify_window(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    // Another selection, or an undo: this one is done, the next begins.
+    if a.tune.on && !same_ids(a.sel, a.tune.sel) { a.end_tune(true) }
+    if !a.tune.on && a.sel.len() > 0 && a.drag != .Move && a.drag != .Scale { a.open_tune() }
+    let d = a.dpi
+    let t = a.theme()
+    let w = 300.0 * d
+    let some = a.tune.on
+    let h = (if some { 262.0 } else { 236.0 }) * d
+    let x = a.right_x(w)
+    let y = a.top() + 10.0 * d
+    a.panel(x, y, w, h)
+    let ix = x + 18.0 * d
+    let iw = w - 36.0 * d
+    a.text(2, ix, y + 26.0 * d, "Simplify", t.ink)
+    let one = "Path points"
+    let two = "Width points"
+    if some {
+        one = if a.tune.n0 == a.tune.n1 { "Path points: ${a.tune.n0}" } else { "Path points: ${a.tune.n0} to ${a.tune.n1}" }
+        two = if a.tune.w0 == 0 { "Width points: none" } else { if a.tune.w0 == a.tune.w1 { "Width points: ${a.tune.w0}" } else { "Width points: ${a.tune.w0} to ${a.tune.w1}" } }
+    }
+    a.simp.nodes = near_zero(a.slider(980, ix, y + 46.0 * d, iw, one, a.simp.nodes, 0.0, 1.0, 1.0, 0))
+    a.simp.widths = near_zero(a.slider(981, ix, y + 98.0 * d, iw, two, a.simp.widths, 0.0, 1.0, 1.0, 0))
+    if a.switch(982, ix, y + 152.0 * d, iw, "Simplify new strokes", a.simp.fresh) {
+        a.simp.fresh = !a.simp.fresh
+        a.keep_prefs()
+    }
+    if !some {
+        a.text(3, ix, y + 200.0 * d, "Select strokes to simplify them,", t.dim)
+        a.text(3, ix, y + 216.0 * d, "or let new ones follow these amounts.", t.dim)
+        if !a.down && a.rel { a.keep_prefs() }
+        return
+    }
+    a.run_tune()
+    let bw = (iw - 8.0 * d) * 0.5
+    if a.btn(983, ix, y + 206.0 * d, bw, 38.0 * d, "Cancel", false) {
+        a.end_tune(false)
+        a.pop = .None
+        return
+    }
+    if a.btn(984, ix + bw + 8.0 * d, y + 206.0 * d, bw, 38.0 * d, "Done", true) {
+        a.end_tune(true)
+        a.pop = .None
+    }
+}
+/// The far left of a slider means exactly the original.
+priv fn near_zero(v: f32) -> f32 { if v < 0.015 { 0.0 } else { v } }

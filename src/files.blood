@@ -1,0 +1,252 @@
+/// Saving, opening, export, brush import and live shader reload.
+namespace drawslop
+
+/// Shows a file dialog and waits for it. A tablet may close the app meanwhile, so the drawing is kept first.
+pub fn App.ask(mut a: App, kind: u32) -> Option<str> needs { Host, std.sys.Fs } { a.ask_as(kind, "") }
+/// The same, with a name to propose for a file that will be written.
+pub fn App.ask_as(mut a: App, kind: u32, name: str) -> Option<str> needs { Host, std.sys.Fs } {
+    a.autosave()
+    let b: Vec<u8> = Vec.filled(1024, 0)
+    if name.len() < 200 { for i in 0..name.len() { b[i] = name.byte(i) } }
+    let n = Host.dialog(kind, mut b)
+    if n <= 0 { return .None }
+    b.truncate(n.to_u64())
+    (try std.text.from_utf8(b)).ok()
+}
+priv fn write(path: str, text: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.write_atomic(path, text)).is_ok() }
+priv fn read(path: str) -> Option<str> needs { std.sys.Fs } { (try std.sys.Fs.read_text(path)).ok() }
+
+pub fn App.load_text(mut a: App, text: str) -> bool needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    let .Some(f) = read_doc(text) else { return false }
+    if !f.fits_together() { return false }
+    let l = a.take_in(mut f)
+    let _ = a.alloc_all(strokes_of(mut f, l))
+    a.put_doc(f)
+    true
+}
+/// Whether every stroke its layers name is there.
+pub fn FileDoc.fits_together(f: FileDoc) -> bool {
+    if f.doc.layers.len() == 0 { return false }
+    for l in f.doc.layers { for i in l.items { if i >= f.shapes.len() { return false } } }
+    true
+}
+/// Clears the canvas and takes in what the brushes of a file need. Tells what their numbers are here.
+pub fn App.take_in(mut a: App, mut f: FileDoc) -> Lists needs { std.sys.Fs } {
+    a.reset()
+    // Pictures that came inside the file get files of their own, or every autosave would write them all again.
+    for i in 0..f.tips.len() { f.tips[i] = own_file(f.tips[i], a.data) }
+    for i in 0..f.grains.len() { f.grains[i] = own_file(f.grains[i], a.data) }
+    a.unstow(f.art, f.tips, f.grains)
+}
+/// Takes the strokes out of a file, with the numbers their brushes have here. Needs nothing of the app.
+pub fn strokes_of(mut f: FileDoc, l: Lists) -> Vec<Shape> {
+    let all = std.mem.replace(mut f.shapes, [])
+    for s in mut all {
+        s.brush = l.fix(s.brush)
+        if s.area_at > 0 && s.area_at <= f.areas.len() { s.area = f.areas[s.area_at - 1].clone() }
+        s.area_at = 0
+    }
+    all
+}
+/// Puts the layers of a file on the canvas; its strokes are there already.
+pub fn App.put_doc(mut a: App, f: FileDoc) needs { Host, std.sys.Fs } {
+    a.doc = f.doc.clone()
+    a.unfile_groups()
+    // A document from elsewhere brings its photo along.
+    if !a.unpack_photo(a.doc.photo.file, f.photo) { a.doc.photo = Photo {} }
+    if !a.unpack_photo(a.doc.skin, f.skin) { a.doc.skin = "" }
+    a.cur = a.doc.layers.len() - 1
+    a.sync_dirty()
+    a.touch()
+    a.fit_view()
+    a.back_here(f.here)
+    a.kept_mark = a.doc_mark()
+}
+/// Puts a picture that came with a document in the folder Photos. The name is only ever a name: false when it is a path.
+fn App.unpack_photo(a: App, name: str, packed: str) -> bool needs { std.sys.Fs } {
+    if name.contains("/") || name.contains("\\") || name.contains("..") || name.contains(":") { return false }
+    if name.is_empty() || packed.is_empty() { return true }
+    let to = "${a.data}/Photos/$name"
+    if (try std.sys.Fs.exists(to)).ok() ?? false { return true }
+    let raw = (try std.enc.base64_decode_vec(packed, .Standard)).ok() ?? []
+    let _ = try std.sys.Fs.create_dir("${a.data}/Photos")
+    let _ = try std.sys.Fs.write_atomic(to, raw)
+    true
+}
+/// Copies a picture into the folder Photos under a name made from what is in it.
+fn App.keep_photo(a: App, p: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(raw) = (try std.sys.Fs.read(p)).ok() else { return .None }
+    let bits = p.split(".")
+    let ext = bits[bits.len() - 1].clone()
+    let h: u64 = 1469598103
+    for i in 0..raw.len() { h = (h * 31 + raw[i].to_u64()) % 1000000007 }
+    let name = "photo-$h-${raw.len()}.${if ext.len() > 0 && ext.len() < 6 { ext.clone() } else { "img" }}"
+    let _ = try std.sys.Fs.create_dir("${a.data}/Photos")
+    if (try std.sys.Fs.write_atomic("${a.data}/Photos/$name", raw)).is_ok() { .Some(name) } else { .None }
+}
+pub fn App.autosave(mut a: App) needs { std.sys.Fs } {
+    // A drawing that is still on its way is safe where it comes from.
+    if a.data.is_empty() || a.arrive.on { return }
+    a.keep_shelf()
+    a.keep_kit()
+    // One that is still being written is older than this.
+    a.saving = Save {}
+    a.scribe.post = .None
+    a.scribe.n = 0
+    let _ = write("${a.data}/autosave.slop", a.encode(false))
+    a.saved_at = a.now
+}
+pub fn App.place_svg(mut a: App) needs { Host, std.sys.Fs } {
+    let .Some(p) = a.ask(4) else { return }
+    a.place_svg_file(p)
+}
+/// Puts the shapes of an SVG into the drawing, and picks them.
+pub fn App.place_svg_file(mut a: App, p: str) needs { Host, std.sys.Fs } {
+    let .Some(t) = read(p) else { return a.say("Could not read that file") }
+    let v = import_svg(t)
+    if v.len() == 0 { return a.say("No shapes found in that SVG") }
+    a.mark()
+    let out: Vec<u64> = []
+    for s in v { out.push(a.add(s.clone())) }
+    a.sel = move out
+    a.tool = .Select
+}
+pub fn App.load_brush(mut a: App, mode: u64) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    let .Some(p) = a.ask(7) else { return }
+    a.load_brush_file(p, mode)
+}
+/// Brings in a brush library, or makes a brush of an SVG.
+pub fn App.load_brush_file(mut a: App, p: str, mode: u64) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    if p.ends_with(".slopbrush") || p.ends_with(".abr") || p.ends_with(".ABR") || p.ends_with(".ai") || p.ends_with(".AI") {
+        if a.scribe.there {
+            // A library may take minutes. Drawing goes on meanwhile.
+            a.arrive.libs += 1
+            a.arrive.long.push(.Library { path: p.clone(), data: a.data.clone() })
+            a.say("Bringing in the brushes. You can go on drawing")
+            return
+        }
+        let msg = a.import_set(p)
+        a.scroll[0] = 0.0
+        a.say(msg)
+        // Long enough to read what did not carry over.
+        a.toast_t += 5000.0
+        return
+    }
+    let .Some(t) = read(p) else { return a.say("Could not read that file") }
+    let base = p.replace("\\", "/")
+    let parts = base.split("/")
+    let name = parts[parts.len() - 1].replace(".svg", "")
+    if a.brush_from(import_svg(t), mode, name) {
+        a.keep_brushes()
+        a.say("Brush added to Mine")
+    } else { a.say("No usable shapes in that SVG") }
+}
+pub fn App.share_brush(mut a: App) needs { Host, std.sys.Fs } {
+    let .Some(p) = a.ask(6) else { return }
+    let name = if a.preset < a.presets.len() { if a.presets[a.preset].label.is_empty() && a.presets[a.preset].group >= 5 { a.presets[a.preset].name.clone() } else { shown_name(a.presets[a.preset]) } } else { "Brush" }
+    let one: Vec<Preset> = [Preset { name: move name, group: 5, b: a.brush }]
+    a.say(if write(p, a.pack_file(one, true)) { "Brush exported" } else { "Export failed" })
+}
+pub fn App.keep_brushes(mut a: App) needs { std.sys.Fs } {
+    if a.data.is_empty() { return }
+    let v: Vec<Preset> = []
+    for q in a.presets { if q.group == 5 { v.push(q.clone()) } }
+    let _ = write("${a.data}/brushes.json", a.pack_file(v, false))
+}
+pub fn App.load_kept(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    if read("${a.data}/brushes.json") is .Some(t) {
+        if (try std.json.decode<BrushFile>(t)).ok() is .Some(f) { let _ = a.add_pack(f, 5) }
+    }
+    a.load_sets()
+    a.load_prefs()
+    a.load_export()
+    a.load_inside()
+}
+/// Asks for a reference photo and keeps a copy, so the drawing still has it when the original moves.
+pub fn App.add_photo(mut a: App) needs { Host, std.sys.Fs } {
+    let .Some(p) = a.ask(5) else { return }
+    a.add_photo_file(p)
+}
+/// The same for a photo that is known already.
+pub fn App.add_photo_file(mut a: App, p: str) needs { Host, std.sys.Fs } {
+    let size: Vec<f32> = [0.0, 0.0]
+    if Host.photo(p, mut size) == 0 || size[0] < 1.0 || size[1] < 1.0 {
+        a.photo_in = ""
+        return a.say("Could not read that photo")
+    }
+    let .Some(name) = a.keep_photo(p) else { return a.say("Could not keep a copy of that photo") }
+    let was = a.doc.photo.clone()
+    a.doc.photo = Photo { file: name.clone(), how: if was.how == 0 { 1 } else { was.how }, w: size[0], h: size[1], ..was }
+    a.photo_in = move name
+    a.photo_ok = true
+    a.fit_photo()
+}
+/// Lays the photo over the whole canvas, as large as fits.
+pub fn App.fit_photo(mut a: App) {
+    let m = a.doc.middle()
+    a.doc.photo.x = m.x
+    a.doc.photo.y = m.y
+    a.doc.photo.k = fmin(a.doc.w / a.doc.photo.w, a.doc.h / a.doc.photo.h)
+    a.changed = true
+    a.frames = 3
+}
+/// Hands the document's photo to the graphics card when it is not there yet.
+pub fn App.sync_photo(mut a: App) needs { Host } {
+    if a.photo_in == a.doc.photo.file { return }
+    a.photo_in = a.doc.photo.file.clone()
+    let size: Vec<f32> = [0.0, 0.0]
+    a.photo_ok = Host.photo(if a.photo_in.is_empty() { "" } else { "${a.data}/Photos/${a.photo_in}" }, mut size) != 0
+    if !a.photo_ok && !a.photo_in.is_empty() { a.say("The reference photo is missing") }
+}
+pub fn App.load_texture(mut a: App) needs { Host, std.sys.Fs } {
+    let .Some(p) = a.ask(5) else { return }
+    if Host.texture(p) != 0 {
+        a.brush.look.mat = 14
+        a.say("Texture loaded into the Image material")
+        a.touch()
+        // Kept with the drawing, so it looks the same tomorrow and elsewhere.
+        a.doc.skin = a.keep_photo(p) ?? ""
+        a.skin_in = a.doc.skin.clone()
+        a.changed = true
+    } else {
+        a.skin_in = "?"
+        a.say("Could not read that image")
+    }
+}
+/// Hands the document's Image material to the graphics card when another one is there. Without a name it is the plain weave.
+pub fn App.sync_skin(mut a: App) needs { Host } {
+    if a.skin_in == a.doc.skin { return }
+    a.skin_in = a.doc.skin.clone()
+    if Host.texture(if a.skin_in.is_empty() { "" } else { "${a.data}/Photos/${a.skin_in}" }) == 0 {
+        let _ = Host.texture("")
+        a.say("The picture of the Image material is missing")
+    }
+    a.touch()
+}
+const SHADER: str = "// Live brush shader (HLSL). Save this file and the canvas updates.\n// p: canvas position  uv: x along the stroke, y across it (-1..1)  t: 0..1 along  pressure: 0..1\n// Helpers: hash, noise, fbm, rot. s.c0 / s.c1 are the two colours, s.scale the texture scale.\nfloat4 custom(float2 p, float2 uv, float t, float pressure, Shape s) {\n    float n = fbm(p * .02 * s.scale + s.seed);\n    float b = .5 + .5 * sin(18 * n + uv.y * 2 + t * 6);\n    return float4(lerp(s.c0.rgb, s.c1.rgb, b), 1);\n}\n"
+pub fn App.edit_shader(mut a: App) needs { Host, std.sys.Fs } {
+    let p = "${a.data}/brush-shader.hlsl"
+    if !((try std.sys.Fs.exists(p)).ok() ?? false) { let _ = write(p, SHADER) }
+    Host.reveal(p)
+    a.brush.look.mat = 15
+}
+/// Recompiles the shader when its file changes. A broken one keeps the last good version.
+pub fn App.watch_shader(mut a: App) needs { Host, std.sys.Fs } {
+    if a.data.is_empty() || a.now - a.shader_ck < 400.0 { return }
+    a.shader_ck = a.now
+    let p = "${a.data}/brush-shader.hlsl"
+    let m = Host.mtime(p)
+    if m == 0 || m == a.shader_m { return }
+    let first = a.shader_m == 0
+    a.shader_m = m
+    if read(p) is .Some(t) {
+        let err: Vec<u8> = Vec.filled(600, 0)
+        let n = Host.shader(t, mut err)
+        if n == 0 { if !first { a.say("Shader updated") } } else {
+            err.truncate(n.to_u64())
+            let line = std.text.from_utf8_lossy(err)
+            a.say("Shader: ${line.lines()[0]}")
+        }
+        a.touch()
+    }
+}

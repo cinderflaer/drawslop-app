@@ -1,0 +1,1405 @@
+/// The safety net of the Illustrator file: artwork made from the stroke itself. The brushes that strokes share are made of one sample, and can not hold
+/// all a pen does: strength by pressure, bits thrown about, a colour per print, a nib that keeps its angle, grain that lies still, paint that builds up
+/// where a stroke crosses itself. So the stroke is looked at as it is painted, and that picture is unbent along its own line: every spot of paint
+/// belongs to the part of the line it is nearest to, and is written down as how far along and how far beside it lies. As an art brush on that same line
+/// Illustrator bends it back to where it was. It stays one live line with a brush that can be changed for another, and takes another colour.
+/// It is only used where it comes closer than the brush the strokes share. How close either comes is worked out here, not guessed.
+namespace drawslop
+
+/// How far off (see off_by) a shared brush may be before a stroke gets artwork of its own, and how much better that has to be.
+const OWN_FROM: f32 = 7.0
+const OWN_GAIN: f32 = 2.0
+/// How far off artwork of its own may be for a stroke of separate marks.
+const MARKS_OFF: f32 = 15.0
+/// Where it can not be told what the shared brush gives, its own artwork has to be this close.
+const OWN_BLIND: f32 = 10.0
+/// How much closer the line with roomier turns has to be than the one that was drawn.
+const OTHER_LINE: f32 = 1.0
+/// How much closer paint evened out along its line has to be than paint as it is without its paper.
+const EVENED_OUT: f32 = 1.0
+/// How many pixels long a stroke laid straight may be: how large it is on the whole has a limit of its own. One scribble can be twenty thousand units long,
+/// and in a short picture a pencil is a few pixels wide.
+const STRAIGHT_LONG: f32 = 30000.0
+/// Over how much of a line without its paper there is a point to spend, at least.
+const UNITS_A_POINT: f32 = 6.0
+/// How many pixels a unit of the canvas has at least in a picture that artwork is traced from.
+const CLOSE_ENOUGH: f32 = 0.9
+/// How much closer artwork with its grain in it has to be than artwork under a swatch.
+const BAKED_LESS: f32 = 7.0
+/// How many points all such artwork may have together, and that of one stroke.
+const OWN_POINTS: f32 = 240000.0
+// (Illustrator went down on brushes much heavier than 4000, and what is traced ends a few nodes over what was asked for.)
+const OWN_MOST: f32 = 3700.0
+/// What a stroke of so many points was reckoned to hold before one brush was kept under what Illustrator stands: whether its prints would melt, and how much
+/// of it artwork without grain takes, still goes by that. Neither is about how heavy the brush gets.
+fn holds(most: u64) -> u64 { (most.to_f32() * 1.9).to_u64() }
+
+/// A stroke as it is painted: its picture, and the line in it.
+struct OwnLook { id: u64 = 0, calm: bool = false, enough: bool = false, z: Shot = Shot {}, q: Path = Path {}, r: Vec<R> = [], wide: f32 = 1.0, op: f32 = 1.0, most: u64 = 0, from: f32 = OWN_FROM, raw: Path = Path {}, paper: Option<(PaperTile, Mat, Shot)> = .None, plain: Option<Shot> = .None, one: Option<Shot> = .None, n: u64 = 0, large: f32 = 0.0, ink: f32 = 0.0, ask: Asked = Asked {} }
+/// What is known of a stroke when its paint alone does not do: enough to go on with its grain in its artwork once that is painted large.
+struct OwnRest { l: OwnLook = OwnLook {}, b: Brush = Brush {}, c: Col = Col {}, real: Seen = Seen {}, soft: SeenSoft = SeenSoft {}, got: Seen = Seen {}, bare: bool = false, shared: Option<SharedLook> = .None }
+/// What came of it. off, was: how far its own artwork and the shared brush are from the stroke.
+struct OwnMade { nearest: f32 = 1.0e9, n: u64 = 0, most: u64 = 0, rest: Option<OwnRest> = .None, baked_less: f32 = 0.0, closed: bool = false, sheet: Option<(AiSheet, f32)> = .None, woven: bool = false, holes: f32 = 0.0, holes_were: f32 = 0.0, id: u64 = 0, k: AiKind = AiKind {}, q: Path = Path {}, r: Vec<R> = [], op: f32 = 1.0, off: f32 = 1.0e9, was: f32 = 1.0e9, lost: f32 = 0.0, was_lost: f32 = 0.0, soft: Soften = Soften {}, soft_off: f32 = 1.0e9, many: u64 = 0 }
+
+/// The line artwork is bent along: corners a very little rounded, for at a corner there is no way to go round it. A tap is a short line.
+fn own_line(q: Path, b: Brush, turns: bool) -> (Path, Vec<R>, f32) { own_line_for(q, b, turns, 0.0) }
+/// half: how far the paint reaches to one side at least. A pen that hardly touches says its line is next to nothing wide, while a large tip leaves a large
+/// faint print: on a line as short as that Illustrator hangs no brush, and draws a black disc.
+fn own_line_for(q: Path, b: Brush, turns: bool, half: f32) -> (Path, Vec<R>, f32) {
+    let r = paint_run(q, b)
+    let hi: f32 = 0.0
+    for e in r { hi = fmax(hi, e.h) }
+    hi = fmax(hi, half)
+    if r.len() == 0 { return (Path {}, [], 0.0) }
+    let len = r[r.len() - 1].s
+    if len < hi * 0.7 || r.len() < 2 {
+        let e = r[r.len() / 2]
+        let d = pt(fmax(hi * 0.5, 0.05), 0.0)
+        return (Path { a: [corner_at(e.p.sub(d)), corner_at(e.p.add(d))] }, [R { p: e.p.sub(d), d: pt(1.0, 0.0), h: 1.0 }, R { p: e.p.add(d), d: pt(1.0, 0.0), h: 1.0, s: d.x * 2.0 }], hi)
+    }
+    let o = eased_corners(if turns { wide_turns(q, r, []) } else { q.clone() }, hi * 0.25)
+    // The same line as Illustrator has it, without any width.
+    let v = drawn_line(Path { a: o.a.clone(), closed: q.closed }, Brush { size: 1.0, min_size: 1.0 })
+    let from = v[0].s
+    for i in 0..v.len() {
+        v[i].h = 1.0
+        v[i].s -= from
+        if v[i].d.len() < 0.5 { v[i].d = if i > 0 { v[i - 1].d } else { pt(1.0, 0.0) } }
+    }
+    (o, v, hi)
+}
+/// A stroke by itself where it lies, whatever it is cut by or lies on: all but the picture, and which picture that takes.
+fn App.own_ask(a: App, id: u64, most: u64) -> Option<(OwnLook, Asked)> {
+    let was = a.pool[id].sh.clone()
+    if was.paths.len() != 1 || was.paths[0].a.len() == 0 { return .None }
+    let far = fmin(a.pool[id].hi.x - a.pool[id].lo.x, a.pool[id].hi.y - a.pool[id].lo.y) * 0.5
+    let l = own_line(was.paths[0], was.brush, false)
+    if l.1.len() > 0 && l.1[l.1.len() - 1].s < far * 0.3 { l = own_line_for(was.paths[0], was.brush, false, far) }
+    if l.1.len() < 2 { return .None }
+    let calm = false
+    if blob_line(was.paths[0], was.brush) is .Some(e) {
+        l = (e.0.clone(), e.1.clone(), l.2)
+        calm = true
+    }
+    let lo = pt(a.pool[id].lo.x - 2.0, a.pool[id].lo.y - 2.0)
+    let hi = pt(a.pool[id].hi.x + 2.0, a.pool[id].hi.y + 2.0)
+    for e in l.1 {
+        lo = pt(fmin(lo.x, e.p.x - 2.0), fmin(lo.y, e.p.y - 2.0))
+        hi = pt(fmax(hi.x, e.p.x + 2.0), fmax(hi.y, e.p.y + 2.0))
+    }
+    // Close enough to see every speck at twice its size, and no closer than its points can tell or there is memory for.
+    let k = clampf(fmin(fmin(160.0 / fmax(l.2, 0.01), 2600.0 / fmax(hi.x - lo.x, hi.y - lo.y)), std.f32.sqrt(clampf(most.to_f32() * 400.0, 250000.0, 3000000.0) / fmax((hi.x - lo.x) * (hi.y - lo.y), 1.0))), 0.05, if a.heaped(id) { HEAPED_LARGE } else { 3.0 })
+    let s = Shape { fill: false, atop: false, area: [], own: [], bit: false, wipe: false, brush: Brush { dab: Dab { blend: 0, ..was.brush.dab }, ..was.brush }, ..was.clone() }
+    .Some((OwnLook { id: id, calm: calm, raw: was.paths[0].clone(), q: l.0.clone(), r: l.1.clone(), wide: l.2, op: clampf(was.sc.a * (if was.brush.mode == MODE_WATER { 1.0 } else { was.brush.opacity }), 0.01, 1.0), most: most }, Asked { s: move s, lo: lo, hi: hi, k: k }))
+}
+/// For every spot of a picture how far it is from the line: the nearest of many places on it, handed on from spot to spot.
+struct Near { v: Vec<P> = [], id: Vec<u32> = [], w: u64 = 0, h: u64 = 0 }
+fn Near.of(z: Shot, r: Vec<R>) -> Near {
+    let n = Near { w: z.w, h: z.h, id: Vec.filled(z.w * z.h, 4294967295) }
+    let len = r[r.len() - 1].s
+    let step = fmin(0.6 / z.k, 1.0)
+    let lo: u64 = 0
+    // How far every spot is from the place it has so far.
+    let far: Vec<f32> = Vec.filled(z.w * z.h, 1.0e9)
+    for i in 0..=(len / step).to_u64() {
+        let e = along(r, i.to_f32() * step, mut lo)
+        let p = pt((e.p.x - z.x) * z.k - 0.5, (e.p.y - z.y) * z.k - 0.5)
+        n.v.push(p)
+        let x = std.f32.round(p.x)
+        let y = std.f32.round(p.y)
+        if x < 0.0 || y < 0.0 || x >= z.w.to_f32() || y >= z.h.to_f32() { continue }
+        let at = y.to_u64() * z.w + x.to_u64()
+        let d = p.dist(pt(x, y))
+        if d < far[at] {
+            far[at] = d
+            n.id[at] = (n.v.len() - 1).to_u32()
+        }
+    }
+    let w = z.w
+    for y in 0..z.h {
+        let row = y * w
+        for x in 0..w {
+            if x > 0 { n.hand(mut far, row + x, row + x - 1, x, y) }
+            if y == 0 { continue }
+            if x > 0 { n.hand(mut far, row + x, row + x - w - 1, x, y) }
+            n.hand(mut far, row + x, row + x - w, x, y)
+            if x + 1 < w { n.hand(mut far, row + x, row + x - w + 1, x, y) }
+        }
+        for i in 1..w { n.hand(mut far, row + w - 1 - i, row + w - i, w - 1 - i, y) }
+    }
+    for j in 0..z.h {
+        let y = z.h - 1 - j
+        let row = y * w
+        for i in 0..w {
+            let x = w - 1 - i
+            if i > 0 { n.hand(mut far, row + x, row + x + 1, x, y) }
+            if j == 0 { continue }
+            if i > 0 { n.hand(mut far, row + x, row + x + w + 1, x, y) }
+            n.hand(mut far, row + x, row + x + w, x, y)
+            if x > 0 { n.hand(mut far, row + x, row + x + w - 1, x, y) }
+        }
+        for x in 1..w { n.hand(mut far, row + x, row + x - 1, x, y) }
+    }
+    n
+}
+fn Near.far(n: Near, i: u32, x: f32, y: f32) -> f32 { if i == 4294967295 { 1.0e9 } else { n.v[i.to_u64()].dist(pt(x, y)) } }
+/// Whether a spot is surely no further than this: its own place on the line is that near, whatever the ones around it say.
+fn Near.within(n: Near, x: f32, y: f32, far: f32) -> bool { n.far(n.id[clampf(y + 0.5, 0.0, (n.h - 1).to_f32()).to_u64() * n.w + clampf(x + 0.5, 0.0, (n.w - 1).to_f32()).to_u64()], x, y) < far * 0.99999 }
+/// How far a spot between those of the grid is from the line.
+fn Near.from(n: Near, x: f32, y: f32) -> f32 {
+    let u = clampf(x + 0.5, 0.0, (n.w - 1).to_f32()).to_u64()
+    let v = clampf(y + 0.5, 0.0, (n.h - 1).to_f32()).to_u64()
+    let at = v * n.w + u
+    let me = n.id[at]
+    let d = n.far(me, x, y)
+    // On the border between two parts the other one may be the nearer.
+    if u > 0 && n.id[at - 1] != me { d = fmin(d, n.far(n.id[at - 1], x, y)) }
+    if u + 1 < n.w && n.id[at + 1] != me { d = fmin(d, n.far(n.id[at + 1], x, y)) }
+    if v > 0 && n.id[at - n.w] != me { d = fmin(d, n.far(n.id[at - n.w], x, y)) }
+    if v + 1 < n.h && n.id[at + n.w] != me { d = fmin(d, n.far(n.id[at + n.w], x, y)) }
+    d
+}
+/// A spot takes over the place of the one next to it when that is nearer. Mostly they have the same one.
+@inline fn Near.hand(mut n: Near, mut far: Vec<f32>, at: u64, by: u64, x: u64, y: u64) {
+    let i = n.id[by]
+    if i == n.id[at] || i == 4294967295 { return }
+    let d = n.v[i.to_u64()].dist(pt(x.to_f32(), y.to_f32()))
+    if d < far[at] {
+        far[at] = d
+        n.id[at] = i
+    }
+}
+@inline fn four_of(px: Vec<u8>, i: u64) -> simd<f32, 4> { std.simd.f32x4.from_array([px[i].to_f32(), px[i + 1].to_f32(), px[i + 2].to_f32(), px[i + 3].to_f32()]) }
+/// A spot of the straight picture that stayed empty because another part of the line is nearer: where it lies on the canvas, and what it would get.
+@derive(Copy)
+struct Refused { p: P = P {}, to: u32 = 0, i: u32 = 0, fx: f32 = 0.0, fy: f32 = 0.0 }
+/// One spot of a straight picture: what there is between four pixels of `z`, all four parts of it at once.
+@inline fn Shot.lay(mut o: Shot, to: u64, z: Shot, i: u64, fx: f32, fy: f32) {
+    let a0 = four_of(z.px, i * 4)
+    let a1 = four_of(z.px, i * 4 + 4)
+    let b0 = four_of(z.px, (i + z.w) * 4)
+    let b1 = four_of(z.px, (i + z.w) * 4 + 4)
+    let kx = std.simd.f32x4.splat(fx)
+    let a = a0.add(a1.sub(a0).mul(kx))
+    let b = b0.add(b1.sub(b0).mul(kx))
+    let v = a.add(b.sub(a).mul(std.simd.f32x4.splat(fy))).add(std.simd.f32x4.splat(0.5)).clamp(0.0, 255.0).to_array()
+    o.px[to] = v[0].to_u8()
+    o.px[to + 1] = v[1].to_u8()
+    o.px[to + 2] = v[2].to_u8()
+    o.px[to + 3] = v[3].to_u8()
+}
+/// The straight picture with the spots that are asked for as well.
+fn asked_for(u: Shot, z: Shot, some: Vec<Refused>) -> Shot {
+    let o = u.clone()
+    for e in some { o.lay(e.to.to_u64(), z, e.i.to_u64(), e.fx, e.fy) }
+    o
+}
+/// Which part of a line is nearest everywhere in a picture, on a grid `g` times as coarse, and how far from it the paint goes. The same for every strip
+/// that is laid straight along that line.
+struct NearLine { n: Near = Near {}, g: f32 = 1.0, far: f32 = 0.0 }
+/// The nearest places of the lines of one stroke, each found once: all that is tried for it goes by the same line, or by one of two.
+struct NearBook { was: Vec<Shot> = [], r: Vec<Vec<R>> = [], n: Vec<Near> = [], laid: Vec<LaidOut> = [] }
+/// A picture that was laid straight along a line, and everything that went into it.
+struct LaidOut { z: Shot = Shot {}, r: Vec<R> = [], over: f32 = 0.0, most: u64 = 0, u: Shot = Shot {}, refused: Vec<Refused> = [] }
+/// Whether these are the same down to the last bit: only then is what was made of one also what comes of the other.
+fn same_shot(a: Shot, b: Shot) -> bool {
+    if a.w != b.w || a.h != b.h || a.x != b.x || a.y != b.y || a.k != b.k || a.px.len() != b.px.len() { return false }
+    for i in 0..a.px.len() { if a.px[i] != b.px[i] { return false } }
+    true
+}
+fn same_run(a: Vec<R>, b: Vec<R>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].p.x != b[i].p.x || a[i].p.y != b[i].p.y || a[i].d.x != b[i].d.x || a[i].d.y != b[i].d.y || a[i].s != b[i].s { return false } }
+    true
+}
+/// The picture of a stroke laid straight; see unbent_by(). keep: whether the same picture may be asked for along the same line once more. The streaks a
+/// paper brings out are looked for in the very picture that was tried without them.
+fn NearBook.straight(mut o: NearBook, l: OwnLook, r: Vec<R>, over: f32, keep: bool, mut refused: Vec<Refused>) -> Shot {
+    if keep { for i in 0..o.laid.len() { if o.laid[i].over == over && o.laid[i].most == l.most && same_run(o.laid[i].r, r) && same_shot(o.laid[i].z, l.z) {
+        refused = o.laid[i].refused.clone()
+        return o.laid[i].u.clone()
+    } } }
+    let by = near_line(mut o, l.z, r)
+    let u = unbent_by(l, r, by, over, mut refused)
+    if keep { o.laid.push(LaidOut { z: l.z.clone(), r: r.clone(), over: over, most: l.most, u: u.clone(), refused: refused.clone() }) }
+    u
+}
+fn NearBook.of(mut o: NearBook, z: Shot, r: Vec<R>) -> Near {
+    for i in 0..o.n.len() {
+        let e = o.was[i]
+        if e.w != z.w || e.h != z.h || e.x != z.x || e.y != z.y || e.k != z.k || o.r[i].len() != r.len() { continue }
+        let same = true
+        for k in 0..r.len() { if r[k].p.x != o.r[i][k].p.x || r[k].p.y != o.r[i][k].p.y || r[k].s != o.r[i][k].s {
+            same = false
+            break
+        } }
+        if same { return o.n[i].clone() }
+    }
+    let n = Near.of(z, r)
+    o.was.push(z.clone())
+    o.r.push(r.clone())
+    o.n.push(n.clone())
+    n
+}
+fn near_line(mut book: NearBook, z: Shot, r: Vec<R>) -> NearLine {
+    // Which part of the line is nearest is much the same for spots next to each other: that is found on a coarser grid, how far it is exactly.
+    let g = clampf(std.f32.sqrt((z.w * z.h).to_f32() / 90000.0), 1.0, 4.0)
+    let n = book.of(Shot { w: (z.w.to_f32() / g).to_u64() + 1, h: (z.h.to_f32() / g).to_u64() + 1, x: z.x, y: z.y, k: z.k / g }, r)
+    let far: f32 = 0.0
+    for y in 0..z.h { for x in 0..z.w { if z.px[(y * z.w + x) * 4 + 3] > 3 && !n.within(x.to_f32() / g, y.to_f32() / g, far / g) { far = fmax(far, n.from(x.to_f32() / g, y.to_f32() / g) * g) } } }
+    NearLine { n: move n, g: g, far: far }
+}
+/// The picture unbent: along the line from left to right, its two sides above and below.
+/// over: how far, in units, every pass of the line reaches into what is nearer to another one.
+/// refused: gets every spot that would be filled if it were asked for; that is all in which the picture with `force` differs from the one without.
+fn unbent_by(l: OwnLook, r: Vec<R>, by: NearLine, over: f32, mut refused: Vec<Refused>) -> Shot {
+    let z: view Shot = l.z
+    let n: view Near = by.n
+    let g = by.g
+    let far = by.far
+    let len = r[r.len() - 1].s
+    let reach = (far + 1.5) / z.k
+    // Long scribbles are looked at a little coarser along their way.
+    let k = fmin(z.k, fmin(STRAIGHT_LONG / (len + reach * 2.0), std.f32.sqrt(clampf(l.most.to_f32() * 500.0, 300000.0, 4000000.0) / fmax((len + reach * 2.0) * reach * 2.0, 1.0))))
+    let w = std.f32.ceil((len + reach * 2.0) * k).to_u64()
+    let h = std.f32.ceil(reach * 2.0 * k).to_u64()
+    let o = Shot { px: Vec.filled(w * h * 4, 0), w: w, h: h, x: 0.0 - reach, y: 0.0 - reach, k: k }
+    let lo: u64 = 0
+    let back: u64 = 0
+    let ahead: u64 = 0
+    for x in 0..w {
+        let s = (x.to_f32() + 0.5) / k - reach
+        let e = along(r, clampf(s, 0.0, len), mut lo)
+        let past = s - clampf(s, 0.0, len)
+        let at = e.p.add(e.d.mul(past))
+        let side = e.d.perp()
+        // Inside a sharp turn what is laid straight comes back inside out, and would cancel the pass it lies on instead of closing it.
+        let e0 = along(r, clampf(s - 1.0 / k, 0.0, len), mut back)
+        let e1 = along(r, clampf(s + 1.0 / k, 0.0, len), mut ahead)
+        for y in 0..h {
+            let v = (y.to_f32() + 0.5) / k - reach
+            let p = at.add(side.mul(v))
+            let turned = past == 0.0 && (p.sub(e0.p.add(e0.d.perp().mul(v))).dot(e.d) < 0.0 || e1.p.add(e1.d.perp().mul(v)).sub(p).dot(e.d) < 0.0)
+            let u = pt((p.x - z.x) * z.k - 0.5, (p.y - z.y) * z.k - 0.5)
+            if u.x < 0.0 || u.y < 0.0 || u.x >= (z.w - 1).to_f32() || u.y >= (z.h - 1).to_f32() { continue }
+            let i = u.y.to_u64() * z.w + u.x.to_u64()
+            // Nothing there.
+            if z.px[i * 4 + 3] == 0 && z.px[i * 4 + 7] == 0 && z.px[(i + z.w) * 4 + 3] == 0 && z.px[(i + z.w) * 4 + 7] == 0 { continue }
+            // Another part of the line is nearer: it is that part's paint. A hair over the border, so no line shows between the two.
+            let no = std.f32.sqrt(v * v + past * past) * z.k > n.from((u.x + 0.5) / g - 0.5, (u.y + 0.5) / g - 0.5) * g + 0.8 + (if turned { 0.0 } else { over * z.k })
+            if no && turned { continue }
+            let fx = u.x - std.f32.floor(u.x)
+            let fy = u.y - std.f32.floor(u.y)
+            let to = (y * w + x) * 4
+            if no {
+                if over > 0.0 { refused.push(Refused { p: p, to: to.to_u32(), i: i.to_u32(), fx: fx, fy: fy }) }
+                continue
+            }
+            o.lay(to, z, i, fx, fy)
+        }
+    }
+    o
+}
+/// A stroke in its colours, on a ground it stands out from, and how strong it is; no larger than it takes to tell two of them apart.
+struct Seen { w: u64 = 0, h: u64 = 0, lo: P = P {}, k: f32 = 1.0, ground: f32 = 1.0, a: Vec<u8> = [], c: Vec<Vec<u8>> = [] }
+/// A picture in four parts, each what shrink() makes of it, with one look at every pixel.
+fn shrunk4(px: Vec<u8>, w: u64, h: u64, tw: u64, th: u64) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = [Vec.filled(tw * th, 0), Vec.filled(tw * th, 0), Vec.filled(tw * th, 0), Vec.filled(tw * th, 0)]
+    if tw >= w && th >= h {
+        for c in 0..4u64 { out[c] = Vec.filled(w * h, 0) }
+        for i in 0..w * h { for c in 0..4u64 { out[c][i] = px[i * 4 + c] } }
+        return out
+    }
+    let xs = shares(w, tw)
+    let ys = shares(h, th)
+    let sum: Vec<u32> = Vec.filled(tw * 4, 0)
+    for y in 0..th {
+        for i in 0..sum.len() { sum[i] = 0 }
+        for v in ys[y]..ys[y + 1] {
+            let row = px[v * w * 4..(v + 1) * w * 4]
+            for x in 0..tw {
+                let all = std.simd.u32x4.load_slice(sum, x * 4)
+                for u in xs[x]..xs[x + 1] { all = all.wrapping_add(std.simd.u32x4.from_array([row[u * 4].to_u32(), row[u * 4 + 1].to_u32(), row[u * 4 + 2].to_u32(), row[u * 4 + 3].to_u32()])) }
+                all.store_slice(mut sum, x * 4)
+            }
+        }
+        for x in 0..tw {
+            let n = ((xs[x + 1] - xs[x]) * (ys[y + 1] - ys[y])).to_u32()
+            if n > 0 { for c in 0..4u64 { out[c][y * tw + x] = ((sum[x * 4 + c] + n / 2) / n).to_u8() } }
+        }
+    }
+    out
+}
+fn seen_shot(z: Shot) -> Seen {
+    let k = fmin(1.0, 1.0 / z.k)
+    let w = fmax(std.f32.round(z.w.to_f32() * k), 1.0).to_u64()
+    let h = fmax(std.f32.round(z.h.to_f32() * k), 1.0).to_u64()
+    let o = Seen { w: w, h: h, lo: pt(z.x, z.y), k: z.k * w.to_f32() / z.w.to_f32() }
+    let part = shrunk4(z.px, z.w, z.h, w, h)
+    let light: f32 = 0.0
+    let all: f32 = 0.0
+    for i in 0..w * h {
+        light += (part[0][i].to_f32() + part[1][i].to_f32() + part[2][i].to_f32()) / 3.0
+        all += part[3][i].to_f32()
+    }
+    if light > all * 0.55 { o.ground = 0.0 }
+    for c in 0..3u64 {
+        let v: Vec<u8> = Vec.filled(w * h, 0)
+        for i in 0..w * h { v[i] = clampf(part[c][i].to_f32() + (255.0 - part[3][i].to_f32()) * o.ground, 0.0, 255.0).to_u8() }
+        o.c.push(move v)
+    }
+    o.a = part[3].clone()
+    o
+}
+/// Artwork laid down on the same ground, piece by piece. `col`: the colour of the stroke, for pieces without one of their own.
+fn seen_art_as(z: Seen, v: Vec<AiBit>, own: bool, col: Col, op: f32) -> Seen {
+    let n = z.w * z.h
+    let c: Vec<Vec<f32>> = [Vec.filled(n, 0.0), Vec.filled(n, 0.0), Vec.filled(n, 0.0)]
+    let a: Vec<f32> = Vec.filled(n, 0.0)
+    let page = Press { w: z.w, h: z.h, lo: z.lo, k: z.k }
+    for e in v {
+        let q = if own { e.c } else { col }
+        let l = 1.0 - e.op
+        let r = q.r * e.op
+        let g = q.g * e.op
+        let b = q.b * e.op
+        let f = turns_of(page, e.q, Mat {})
+        for y in 0..f.h {
+            let t: i32 = 0
+            let at = (y + f.y) * z.w + f.x
+            for x in 0..f.w {
+                t += f.v[y * f.w + x]
+                if t == 0 { continue }
+                let i = at + x
+                c[0][i] = c[0][i] * l + r
+                c[1][i] = c[1][i] * l + g
+                c[2][i] = c[2][i] * l + b
+                a[i] = a[i] * l + e.op
+            }
+        }
+    }
+    let o = Seen { w: z.w, h: z.h, lo: z.lo, k: z.k, ground: z.ground }
+    for k in 0..3u64 {
+        let u: Vec<u8> = Vec.filled(n, 0)
+        for i in 0..n { u[i] = clampf((c[k][i] * op + (1.0 - a[i] * op) * z.ground) * 255.0 + 0.5, 0.0, 255.0).to_u8() }
+        o.c.push(move u)
+    }
+    o.a = Vec.filled(n, 0)
+    for i in 0..n { o.a[i] = clampf(a[i] * op * 255.0 + 0.5, 0.0, 255.0).to_u8() }
+    o
+}
+/// The same without its colours: only how strong the paint is.
+fn seen_strength(z: Seen, v: Vec<AiBit>, op: f32) -> Seen {
+    let n = z.w * z.h
+    let a: Vec<f32> = Vec.filled(n, 0.0)
+    let page = Press { w: z.w, h: z.h, lo: z.lo, k: z.k }
+    for e in v {
+        let l = 1.0 - e.op
+        let f = turns_of(page, e.q, Mat {})
+        for y in 0..f.h {
+            let t: i32 = 0
+            let at = (y + f.y) * z.w + f.x
+            for x in 0..f.w {
+                t += f.v[y * f.w + x]
+                if t != 0 { a[at + x] = a[at + x] * l + e.op }
+            }
+        }
+    }
+    let o = Seen { w: z.w, h: z.h, lo: z.lo, k: z.k, ground: z.ground, a: Vec.filled(n, 0) }
+    for i in 0..n { o.a[i] = clampf(a[i] * op * 255.0 + 0.5, 0.0, 255.0).to_u8() }
+    o
+}
+/// How far two pictures of a stroke are apart: close up, from some way off, in roughness, and in paint that is missing or too much. 0 is the same.
+/// Also which share is missing. grain: whether the second one has its grain in it; if not, that is left out of it and only paint and strength count.
+fn off_by(a: Seen, b: Seen, grain: bool) -> (f32, f32) {
+    let k = SeenSoft {}
+    off_by_soft(a, mut k, b, grain, 1.0e9)
+}
+/// The same, with colours compared over `about` units of the canvas. A weave that lies half a thread further is as good, so for paint on paper that is wider
+/// than its threads are apart; how much texture there is still counts.
+fn off_within(a: Seen, b: Seen, grain: bool, about: f32) -> (f32, f32) {
+    let k = SeenSoft {}
+    off_about(a, mut k, b, grain, about, 1.0e9)
+}
+/// The first picture made the least bit softer, per colour, and its paint from further away. It is held against several others, and its own is made once.
+struct SeenSoft { least: Vec<Vec<f32>> = [], paint: Vec<f32> = [], near: u64 = 0 }
+fn off_by_soft(a: Seen, mut soft: SeenSoft, b: Seen, grain: bool, best: f32) -> (f32, f32) { off_about(a, mut soft, b, grain, 4.0, best) }
+/// best: what it has to stay under to count. As soon as it is surely more, the rest is not worked out, and it says so with 1e9.
+fn off_about(a: Seen, mut soft: SeenSoft, b: Seen, grain: bool, about: f32, best: f32) -> (f32, f32) {
+    let w = a.w
+    let h = a.h
+    let near = fmax(std.f32.round(about * a.k), 1.0).to_u64()
+    let far = fmax(std.f32.round(20.0 * a.k), 2.0).to_u64()
+    let on: Vec<bool> = Vec.filled(w * h, false)
+    let n: f32 = 0.0
+    let lost: f32 = 0.0
+    let more: f32 = 0.0
+    let all: f32 = 0.0
+    // Holes of a weave are no missing paint, wherever they are.
+    let spots = grain && about <= 4.0
+    if !spots && (soft.paint.len() == 0 || soft.near != near) {
+        soft.paint = blurred(a.a, w, h, near)
+        soft.near = near
+    }
+    let q = if spots { [] } else { blurred(b.a, w, h, near) }
+    for i in 0..w * h {
+        let u = if spots { a.a[i].to_f32() } else { soft.paint[i] }
+        let v = if spots { b.a[i].to_f32() } else { q[i] }
+        on[i] = u > 10.0 || v > 10.0
+        if on[i] { n += 1.0 }
+        if u > 24.0 {
+            all += 1.0
+            if v <= 24.0 { lost += 1.0 }
+        } else { if v > 24.0 { more += 1.0 } }
+    }
+    if n < 1.0 { return (0.0, 0.0) }
+    let gone = fmin(lost / fmax(all, 20.0), 1.0)
+    let least = 50.0 * gone + 50.0 * fmin(more / fmax(all, 20.0), 1.0)
+    if least * 0.9999 > best { return (1.0e9, gone) }
+    if grain && soft.least.len() == 0 { for c in 0..3u64 { soft.least.push(blurred(a.c[c], w, h, 1)) } }
+    let sum: f64 = 0.0
+    let ea: f32 = 0.0
+    let eb: f32 = 0.0
+    let e: Vec<f32> = Vec.filled(if grain { w * h } else { 0 }, 0.0)
+    // Two softened pictures differ as much as their softened difference: so that is summed up once, and every mean around a spot is had from it.
+    let line = w + 1
+    let gaps: Vec<i32> = Vec.filled(line * (h + 1), 0)
+    let share = [1.0 / ((near * 2 + 1) * (near * 2 + 1)).to_f64() / 3.0, 1.0 / ((far * 2 + 1) * (far * 2 + 1)).to_f64() / 3.0]
+    for c in 0..3u64 {
+        for y in 0..h {
+            let run: i32 = 0
+            let to = (y + 1) * line + 1
+            for x in 0..w {
+                run += a.c[c][y * w + x].to_i32() - b.c[c][y * w + x].to_i32()
+                gaps[to + x] = gaps[to + x - line] + run
+            }
+        }
+        for t in 0..2u64 {
+            let r = if t == 0 { near } else { far }
+            let all: f64 = 0.0
+            for y in 0..h {
+                let up = (if y > r { y - r } else { 0 }) * line
+                let low = (if y + r + 1 < h { y + r + 1 } else { h }) * line
+                for x in 0..w {
+                    if !on[y * w + x] { continue }
+                    let x0 = if x > r { x - r } else { 0 }
+                    let x1 = if x + r + 1 < w { x + r + 1 } else { w }
+                    let d = gaps[low + x1] - gaps[low + x0] - gaps[up + x1] + gaps[up + x0]
+                    all += (if d < 0 { 0 - d } else { d }).to_f64()
+                }
+            }
+            sum += all * share[t]
+            if (sum.to_f32() / n + least) * 0.9999 > best { return (1.0e9, gone) }
+        }
+        if !grain { continue }
+        blurred_into(mut e, b.c[c], w, h, 1)
+        for y in 0..h - 1 { for x in 0..w - 1 {
+            let i = y * w + x
+            if !on[i] { continue }
+            ea += std.f32.abs(soft.least[c][i + 1] - soft.least[c][i]) + std.f32.abs(soft.least[c][i + w] - soft.least[c][i])
+            eb += std.f32.abs(e[i + 1] - e[i]) + std.f32.abs(e[i + w] - e[i])
+        } }
+    }
+    (sum.to_f32() / n + (if grain { 0.15 * fmin(std.f32.abs(eb / fmax(ea, 0.001) - 1.0) * 100.0, 150.0) } else { 4.0 }) + 50.0 * gone + 50.0 * fmin(more / fmax(all, 20.0), 1.0), gone)
+}
+/// The few colours a stroke is made of, .None when it is one: that takes the colour of the line, and another one when the line gets it.
+fn own_colours(u: Shot) -> Vec<Col> {
+    let v: Vec<Col> = []
+    let n = u.w * u.h
+    let step = n / 6000 + 1
+    let i: u64 = 0
+    let mid = Col { r: 0.0, g: 0.0, b: 0.0 }
+    while i < n {
+        let a = u.px[i * 4 + 3].to_f32()
+        if a > 60.0 {
+            let c = Col { r: fmin(u.px[i * 4].to_f32() / a, 1.0), g: fmin(u.px[i * 4 + 1].to_f32() / a, 1.0), b: fmin(u.px[i * 4 + 2].to_f32() / a, 1.0) }
+            v.push(c)
+            mid = Col { r: mid.r + c.r, g: mid.g + c.g, b: mid.b + c.b }
+        }
+        i += step
+    }
+    if v.len() < 12 { return [] }
+    let m = v.len().to_f32()
+    mid = Col { r: mid.r / m, g: mid.g / m, b: mid.b / m }
+    let off: f32 = 0.0
+    for c in v { off += col_off(c, mid) / m }
+    if off < 0.03 { return [] }
+    // Begin with the one furthest from all there are, and settle them.
+    let k = clampf(std.f32.ceil(off * 45.0) + 1.0, 2.0, 8.0).to_u64()
+    let out: Vec<Col> = [mid]
+    while out.len() < k {
+        let best: f32 = -1.0
+        let pick = mid
+        for c in v {
+            let d: f32 = 9.0
+            for q in out { d = fmin(d, col_off(c, q)) }
+            if d > best {
+                best = d
+                pick = c
+            }
+        }
+        if best < 0.02 { break }
+        out.push(pick)
+    }
+    for _ in 0..8u64 {
+        let sum: Vec<[f32; 4]> = Vec.filled(out.len(), [0.0, 0.0, 0.0, 0.0])
+        for c in v {
+            let j = nearest_col(out, c)
+            sum[j][0] += c.r
+            sum[j][1] += c.g
+            sum[j][2] += c.b
+            sum[j][3] += 1.0
+        }
+        for j in 0..out.len() { if sum[j][3] > 0.0 { out[j] = Col { r: sum[j][0] / sum[j][3], g: sum[j][1] / sum[j][3], b: sum[j][2] / sum[j][3] } } }
+    }
+    out
+}
+fn col_off(a: Col, b: Col) -> f32 { (std.f32.abs(a.r - b.r) + std.f32.abs(a.g - b.g) + std.f32.abs(a.b - b.b)) / 3.0 }
+fn nearest_col(v: Vec<Col>, c: Col) -> u64 {
+    let at: u64 = 0
+    for i in 1..v.len() { if col_off(v[i], c) < col_off(v[at], c) { at = i } }
+    at
+}
+/// The artwork in its colours: each where it is seen, a hair over its neighbours so nothing shows between them.
+fn coloured(u: Shot, m: Vec<u8>, v: Vec<Col>, most: u64) -> Vec<AiBit> {
+    let n = u.w * u.h
+    let of: Vec<u8> = Vec.filled(n, 255)
+    let count: Vec<u64> = Vec.filled(v.len(), 0)
+    for i in 0..n {
+        let a = u.px[i * 4 + 3].to_f32()
+        if a < 6.0 { continue }
+        let j = nearest_col(v, Col { r: fmin(u.px[i * 4].to_f32() / a, 1.0), g: fmin(u.px[i * 4 + 1].to_f32() / a, 1.0), b: fmin(u.px[i * 4 + 2].to_f32() / a, 1.0) })
+        of[i] = j.to_u8()
+        count[j] += 1
+    }
+    let all: u64 = 1
+    for e in count { all += e }
+    let out: Vec<AiBit> = []
+    for j in 0..v.len() {
+        if count[j] == 0 { continue }
+        let p: Vec<u8> = Vec.filled(n, 0)
+        for y in 0..u.h { for x in 0..u.w {
+            let i = y * u.w + x
+            if m[i] == 0 { continue }
+            let me = of[i].to_u64() == j
+            if !me && x > 0 && of[i - 1].to_u64() == j { me = true }
+            if !me && x + 1 < u.w && of[i + 1].to_u64() == j { me = true }
+            if !me && y > 0 && of[i - u.w].to_u64() == j { me = true }
+            if !me && y + 1 < u.h && of[i + u.w].to_u64() == j { me = true }
+            if me { p[i] = m[i] }
+        } }
+        for b in trace_in(p, u.w, u.h, u.k, pt(u.x, u.y), fmax(most.to_f32() * count[j].to_f32() / all.to_f32(), 60.0).to_u64(), 2) { out.push(AiBit { q: b.q.clone(), op: b.op, c: v[j] }) }
+    }
+    out
+}
+/// What a stroke is with the brush it shares: that brush, or .None for a line alone, its run, how strong it is, also along its way, and its colour.
+struct SharedLook { k: Option<AiKind> = .None, r: Vec<R> = [], closed: bool = false, seed: f32 = 0.0, op: f32 = 1.0, fade: Vec<(f32, f32)> = [], c: Col = Col {}, fc: Vec<Shade> = [] }
+/// How that will look in Illustrator.
+fn shared_seen(z: Seen, l: SharedLook, way: Vec<R>) -> Seen {
+    let n = z.w * z.h
+    let f = Press { w: z.w, h: z.h, lo: z.lo, k: z.k, v: Vec.filled(n, 0.0) }
+    if l.k is .Some(k) {
+        if k.tight {
+            let mean: f32 = 0.0
+            for e in l.r { mean += e.h / l.r.len().to_f32() }
+            let size = mean / fmax(k.half, 0.001)
+            let step = fmax(k.gap * k.tall * 2.0 * size, 0.05)
+            let len = l.r[l.r.len() - 1].s
+            let at: u64 = 0
+            for i in 0..=fmin(std.f32.floor(len / step), 4000.0).to_u64() {
+                let e = along(l.r, fmin(i.to_f32() * step, len), mut at)
+                let d = if k.follow && e.d.len() > 0.5 { e.d.unit() } else { pt(1.0, 0.0) }
+                for b in k.bits { f.lay(b.q, Mat { a: d.x * size, b: d.y * size, c: 0.0 - d.y * size, d: d.x * size, e: e.p.x, f: e.p.y }, 0.0 - std.f32.ln(1.0 - fmin(b.op, 0.995))) }
+            }
+        } else { for e in seen_art(k, l.r, l.seed) { f.lay(e.0, Mat {}, 0.0 - std.f32.ln(1.0 - fmin(e.1, 0.995))) } }
+    } else { f.lay(band_of(l.r, l.closed), Mat {}, 9.0) }
+    let o = Seen { w: z.w, h: z.h, lo: z.lo, k: z.k, ground: z.ground, c: [[], [], []] }
+    // Strength and colour that change along the way go by the nearest part of the line.
+    let along_it = l.fade.len() > 1 || l.fc.len() > 1
+    let near = if along_it { Near.of(Shot { w: z.w, h: z.h, x: z.lo.x, y: z.lo.y, k: z.k }, way) } else { Near {} }
+    for i in 0..n {
+        let a = (1.0 - std.f32.exp(0.0 - f.v[i])) * l.op
+        let c = l.c
+        if along_it && a > 0.0 && near.id[i] != 4294967295 {
+            let t = near.id[i].to_f32() / fmax((near.v.len() - 1).to_f32(), 1.0)
+            if l.fade.len() > 1 {
+                let k: u64 = 0
+                while k + 2 < l.fade.len() && l.fade[k + 1].0 < t { k += 1 }
+                a *= mixf(l.fade[k].1, l.fade[k + 1].1, clampf((t - l.fade[k].0) / fmax(l.fade[k + 1].0 - l.fade[k].0, 0.0001), 0.0, 1.0))
+            }
+            if l.fc.len() > 1 {
+                let k: u64 = 0
+                while k + 2 < l.fc.len() && l.fc[k + 1].at < t { k += 1 }
+                c = l.fc[k].c.mix(l.fc[k + 1].c, clampf((t - l.fc[k].at) / fmax(l.fc[k + 1].at - l.fc[k].at, 0.0001), 0.0, 1.0))
+                a *= c.a
+            }
+        }
+        o.a.push(clampf(a * 255.0 + 0.5, 0.0, 255.0).to_u8())
+        for k in 0..3u64 { o.c[k].push(clampf(((if k == 0 { c.r } else { if k == 1 { c.g } else { c.b } }) * a + (1.0 - a) * z.ground) * 255.0 + 0.5, 0.0, 255.0).to_u8()) }
+    }
+    o
+}
+/// The artwork of one stroke, and how close it and the shared brush come. shared: .None when that is not known.
+fn own_made(l: OwnLook, b: Brush, c: Col, shared: Option<SharedLook>, left: Waiting) -> OwnMade needs { std.tasks.Tasks } {
+    let o = OwnMade { n: l.n, most: l.most, id: l.id, q: l.q.clone(), r: l.r.clone() }
+    let near = if l.paper is .Some(t) { t.2.clone() } else { Shot {} }
+    o.closed = if l.plain is .Some(z) { is_closed(z, l.r, l.wide) } else { if l.one is .Some(z) { is_closed(z, l.r, l.wide) } else { is_closed(if l.z.w > 0 { l.z } else { near }, l.r, l.wide) } }
+    // A brush leaves a little more paint the larger it is painted: 4 to 7 parts in a hundred at three times its size. What counts is the drawing as it is.
+    let real = if l.one is .Some(z) { seen_shot(z) } else { if l.z.w > 0 { seen_shot(l.z) } else { seen_shot(near) } }
+    let woven: Option<Weave> = .None
+    if l.paper is .Some(t) {
+        let v = weave_told(t.2, l.plain, t.0, t.1)
+        o.sheet = .Some((AiSheet { m: t.1, areas: v.areas(t.0) }, v.mean))
+        v.sift = v.kept_in(t.0, real)
+        // A stroke of nothing but loose specks is best had as specks.
+        o.baked_less = BAKED_LESS * (1.0 - clampf(v.faint * 2.0, 0.0, 1.0))
+        woven = .Some(move v)
+    }
+    let got_of = Seen {}
+    let soft = SeenSoft {}
+    let book = NearBook {}
+    // The same line with a little width in the turns where it goes back on itself: which of the two serves better is tried out.
+    let turns = !l.calm && hairpins(paint_run(l.raw, b)).len() > 0
+    if shared is .Some(e) {
+        let bare = if e.k is .Some(k) { k.paper.on() && woven.is_none() } else { false }
+        got_of = if woven is .Some(q) { if l.paper is .Some(t) { q.through(t.0, shared_seen(real, SharedLook { op: fmin(e.op / q.mean, 1.0), ..e.clone() }, l.r)) } else { shared_seen(real, e, l.r) } } else { shared_seen(real, e, l.r) }
+        let w = off_about(real, mut soft, got_of, !bare, threads_wide(l), 1.0e9)
+        o.was = w.0
+        o.was_lost = w.1
+        // Good as it is: no need to look any further.
+        if o.was <= l.from { return o }
+    }
+    // Without its grain first: then its paper lies over it, and its points are free for the paint. Each of these takes as long as all before it, so
+    // only where the first is not good yet.
+    if woven is .Some(q) {
+        // Traced as large as its paper was looked at: a larger picture has no more to tell, only more edges for the same points, and those come out coarse
+        // and too dark.
+        let from = if l.paper is .Some(t) { if near_does(t.2.k, if l.z.w > 0 { l.z.k } else { l.large }) { t.2.clone() } else { l.z.clone() } } else { l.z.clone() }
+        let plain = OwnLook { z: if l.paper is .Some(t) { q.with_paper(t.0, from) } else { from.clone() }, most: fmin(fmax((holds(l.most) / 3 + 60).to_f32(), l.r[l.r.len() - 1].s / UNITS_A_POINT), fmax(l.most.to_f32(), 120.0)).to_u64(), ..l.clone() }
+        own_try(mut o, plain, l.q, l.r, b, c, real, mut soft, mut book, woven, left)
+        if o.off > 9.0 && turns {
+            let e = own_line(l.raw, b, true)
+            if e.1.len() > 1 {
+                // Its turns are not those that were drawn: it has to be worth that.
+                let was = o.clone()
+                o.off -= OTHER_LINE
+                let to_beat = o.off
+                own_try(mut o, plain, e.0, e.1, b, c, real, mut soft, mut book, woven, left)
+                if o.off >= to_beat { o = move was }
+            }
+        }
+        // Some papers bring out lines of bristles that are not there without it. How much more or less of them shows along the line goes into the paint.
+        if q.plain && o.off > 4.5 && o.r.len() > 1 {
+            let best = (o.q.clone(), o.r.clone())
+            // Such streaks also come where paint is solid: it has to be worth that.
+            let paint_alone = o.off - EVENED_OUT
+            for w in [Weave { along: true, ..q.clone() }, Weave { plain: false, ..q.clone() }] {
+                let was = o.clone()
+                // Of these two the closer one, without having to be worth it twice.
+                o.off = fmin(o.off, paint_alone)
+                let to_beat = o.off
+                own_try(mut o, OwnLook { z: if w.plain { plain.z.clone() } else { if l.paper is .Some(t) { w.with_paper(t.0, from) } else { from.clone() } }, ..plain.clone() }, best.0, best.1, b, c, real, mut soft, mut book, .Some(w.clone()), left)
+                if o.off >= to_beat { o = move was }
+            }
+        }
+    }
+    let h = OwnRest { b: b, c: c, real: move real, soft: move soft, got: move got_of, bare: if shared is .Some(e) { if e.k is .Some(k) { k.paper.on() && woven.is_none() } else { false } } else { false }, shared: shared.clone() }
+    // Its large picture is only painted when it is needed after all; where that takes too long the one its paper was looked at in has to do.
+    if o.off > 9.0 && l.z.w == 0 && !l.enough {
+        h.l = OwnLook { paper: if l.paper is .Some(t) { .Some((t.0.clone(), t.1, Shot {})) } else { .None }, plain: .None, one: .None, ..l.clone() }
+        o.rest = .Some(move h)
+        return o
+    }
+    if o.off > 9.0 && l.z.w == 0 && l.enough { if l.paper is .Some(t) {
+        own_baked(mut o, OwnLook { z: t.2.clone(), ..l.clone() }, mut h, mut book, left)
+        return o
+    } }
+    own_baked(mut o, l, mut h, mut book, left)
+    o
+}
+/// Whether the picture its paper is seen in does for its artwork too: a larger one has no more to tell. near, large: how close both are.
+fn near_does(near: f32, large: f32) -> bool { near < large && near >= CLOSE_ENOUGH }
+/// Whether grain in the artwork is worth trying on a roomier line too: where it came close to the best there was on the drawn line, or where that costs
+/// next to nothing. In the 137 strokes of six drawings where it was tried it never won on the other when it was far behind on the one, but for one tiny stroke.
+fn worth_roomy(nearest: f32, to_beat: f32, dots: u64) -> bool { nearest < to_beat + ROOMY_NEAR || dots < ROOMY_SMALL }
+const ROOMY_NEAR: f32 = 5.0
+const ROOMY_SMALL: u64 = 40000
+/// Goes on where own_made stopped: with its grain in its artwork when its paint alone does not do, and the shared brush made softer where that is better.
+fn own_baked(mut o: OwnMade, l: OwnLook, mut h: OwnRest, mut book: NearBook, left: Waiting) needs { std.tasks.Tasks } {
+    let turns = !l.calm && hairpins(paint_run(l.raw, h.b)).len() > 0
+    if o.off > 9.0 && l.z.w > 0 {
+        // With its grain in it.
+        o.many = 0
+        let to_beat = o.off
+        o.nearest = 1.0e9
+        own_try(mut o, l, l.q, l.r, h.b, h.c, h.real, mut h.soft, mut book, .None, left)
+        if o.off > 9.0 && turns && worth_roomy(o.nearest, to_beat, l.z.w * l.z.h) {
+            let e = own_line(l.raw, h.b, true)
+            if e.1.len() > 1 {
+                // Its turns are not those that were drawn: it has to be worth that.
+                let was = o.clone()
+                o.off -= OTHER_LINE
+                let to_beat = o.off
+                own_try(mut o, l, e.0, e.1, h.b, h.c, h.real, mut h.soft, mut book, .None, left)
+                if o.off >= to_beat { o = move was }
+            }
+        }
+    }
+    if h.shared is .Some(e) {
+        // Not for what is good as it is, nor for marks thrown by chance: where those will lie is not known here.
+        let loose = if e.k is .Some(k) { k.how == LIVE_SCATTER && !k.tight } else { false }
+        if !loose && !clearly_closer(o) && e.fade.len() < 2 && e.fc.len() < 2 {
+            let m = soften(h.real, mut h.soft, h.got, e, l.wide, !h.bare, o.was - fmax(SOFT_GAIN, o.was * SOFT_PART))
+            o.soft_off = m.off
+            if m.dark.len() > 0 && m.off < o.was - fmax(SOFT_GAIN, o.was * SOFT_PART) && m.lost < o.was_lost + 0.03 {
+                o.was = m.off
+                o.was_lost = m.lost
+                o.soft = move m
+            }
+        }
+    }
+}
+/// What one number of tones makes of a stroke: its artwork, how that looks, how much of it is open and was at first. some: whether there is any.
+struct Tried { some: bool = false, k: AiKind = AiKind {}, got: Seen = Seen {}, share: f32 = 0.0, first: f32 = 0.0 }
+/// A stroke laid straight, ready to be traced; see own_try().
+struct Straight { u: Shot = Shot {}, m: Vec<u8> = [], refused: Vec<Refused> = [], turns: Vec<Fold> = [], painted: Vec<u8> = [], cs: Vec<Col> = [], len: f32 = 0.0, op: f32 = 1.0, full: bool = false, level: bool = false, streaks: bool = false }
+fn own_tones(l: OwnLook, r: Vec<R>, b: Brush, c: Col, real: Seen, woven: Option<Weave>, even: Option<Weave>, s: Straight, mut look: FirstLook, many: u64) -> Tried {
+    let u: view Shot = s.u
+    let m: view Vec<u8> = s.m
+    let refused: view Vec<Refused> = s.refused
+    let turns: view Vec<Fold> = s.turns
+    let painted: view Vec<u8> = s.painted
+    let cs: view Vec<Col> = s.cs
+    let len = s.len
+    let op = s.op
+    let full = s.full
+    let level = s.level
+    let streaks = s.streaks
+    let more: Option<(Shot, Vec<u8>)> = .None
+    let k = AiKind {}
+    let got = Seen {}
+    let holes = Holes {}
+    let first: f32 = 0.0
+    let asked: u64 = 0
+    // The best of the turns it took, with its artwork as it lies along the line.
+    let best: Option<(AiKind, Seen, f32, Vec<AiBit>)> = .None
+    let laid: Vec<AiBit> = []
+    for turn in 0..3u64 {
+        k = AiKind { how: LIVE_ART, b: b, long: len, half: 1.0, ends: fmin(l.wide, len * 0.3), alone: true, own: cs.len() > 0 }
+        // What covers its turns comes on top of what is traced. A scribble with very many of them is traced with so many points less.
+        let room = l.most
+        for again in 0..2u64 {
+            k.bits = if more is .Some(e) { trace_in(e.1, e.0.w, e.0.h, e.0.k, pt(e.0.x, e.0.y), room, many) } else { if k.own { coloured(u, m, cs, room) } else { trace_from(m, mut look, u.w, u.h, u.k, pt(u.x, u.y), room, many) } }
+            let traced = anchors_of(k.bits)
+            // Every tone the paint there has.
+            let ups: Vec<bool> = []
+            for e in k.bits { ups.push(runs_up(e.q)) }
+            let left: f32 = 1.0
+            for i in 0..k.bits.len() {
+                let before = 1.0 - left
+                left = left * (1.0 - k.bits[i].op)
+                // A tone is drawn where the paint is nearer to it than to the one before.
+                let least = fmax((before + 1.0 - left) * 0.5 * op * 255.0, 4.0)
+                for f in s.turns {
+                    let cap = if woven is .Some(e) { e.fold_cap(r, l.wide, f, least, if again == 0 { FOLD_STEPS } else { FOLD_FEW }) } else { if even is .Some(e) { e.fold_cap(r, l.wide, f, least, if again == 0 { FOLD_STEPS } else { FOLD_FEW }) } else { Option<Path>.None } }
+                    if cap is .Some(q) { k.bits[i].q.push(run_like(q, ups[i])) }
+                }
+            }
+            let all = anchors_of(k.bits)
+            if again > 0 || all <= COVERED_MOST || all == traced { break }
+            // Then they are made of fewer steps too: three points of each are its ends.
+            room = room_beside((all - traced) * (FOLD_FEW + 3) / (FOLD_STEPS + 3))
+        }
+        let bits: Vec<AiBit> = []
+        for e in k.bits { bits.push(AiBit { q: bent_art(AiKind { bits: [AiBit { q: e.q.clone() }], long: len, ends: k.ends, half: 1.0 }, r), op: e.op, c: e.c }) }
+        // Tones of one colour get their strengths below, and are looked at again with those: here only slits count, and those are where no paint is.
+        if cs.len() > 0 { got = seen_art_as(real, bits, k.own, c, op) } else { if full { got = seen_strength(real, bits, op) } }
+        laid = move bits
+        // What is painted in the app and open here goes to every pass that reaches it. Speckled artwork is full of holes that belong there.
+        if !full || cs.len() > 0 { break }
+        holes = holes_in(painted, got, holes)
+        if turn == 0 { first = holes.share }
+        if best is .Some(e) { if holes.share >= e.2 { break } }
+        best = .Some((k.clone(), got.clone(), holes.share, laid.clone()))
+        if holes.share < 0.0002 || turn == 2 { break }
+        // Holes stay known, so what is asked for only grows. When it does not, the artwork would come out as it is.
+        let some: Vec<Refused> = []
+        for e in s.refused { if holes.at(e.p) { some.push(e) } }
+        if some.len() == asked { break }
+        asked = some.len()
+        let next = asked_for(u, l.z, some)
+        let paint = if streaks { own_streaks(l, next) } else { own_strip(l, next, level) }
+        if op < 0.99 { for i in 0..paint.len() { paint[i] = clampf(paint[i].to_f32() / op, 0.0, 255.0).to_u8() } }
+        clear_folds(mut paint, next, turns)
+        more = .Some((move next, move paint))
+    }
+    if best is .Some(e) {
+        k = e.0.clone()
+        got = e.1.clone()
+        holes.share = e.2
+        laid = e.3.clone()
+    }
+    if cs.len() == 0 && k.bits.len() > 0 {
+        // Tones are told apart by their outlines; how strong each is, is measured where it lies: as dark on the whole as the stroke is there.
+        let sift = if woven is .Some(e) { if e.sift.fits(real) { e.sift.v.clone() } else { if l.paper is .Some(t) { e.kept_in(t.0, real).v } else { [] } } } else { [] }
+        let ops = ring_strengths(real, laid, sift, op)
+        for i in 0..k.bits.len() {
+            k.bits[i].op = ops[i]
+            laid[i].op = ops[i]
+        }
+        got = seen_art_as(real, laid, false, c, op)
+    }
+    // Paint so thin that none of it could be traced: artwork without anything in it looks like the stroke, for that is next to nothing too, but a
+    // brush without artwork is a black line as wide as the stroke.
+    let some = false
+    for e in k.bits { if e.q.len() > 0 { some = true } }
+    if !some { return Tried {} }
+    k.tall = fmax(tall_of(k.bits), 0.01)
+    if woven is .Some(e) { if l.paper is .Some(t) { got = e.through(t.0, got) } }
+    Tried { some: true, k: move k, got: move got, share: holes.share, first: first }
+}
+/// How many strokes of this step have not been begun, for every core to see.
+struct Waiting { n: std.sync.Atomic<u64> }
+fn Waiting.of(n: u64) -> Waiting { Waiting { n: std.sync.Atomic.new(n) } }
+fn Waiting.begin(w: Waiting) { let _ = w.n.fetch_sub(1, std.sync.Ordering.Relaxed) }
+fn Waiting.none(w: Waiting) -> bool { w.n.load(std.sync.Ordering.Relaxed) == 0 }
+/// Over how much of the canvas colours of a stroke are compared: wider than its paper repeats a thread.
+fn threads_wide(l: OwnLook) -> f32 { if l.paper is .Some(t) { clampf(t.0.fine * 9.0, 4.0, 16.0) } else { 4.0 } }
+/// How many points are left for tracing in one brush when what covers its turns takes `covers`.
+fn room_beside(covers: u64) -> u64 { if covers + 650 < COVERED_MOST { COVERED_MOST - covers - 50 } else { 600 } }
+/// The most points of one brush with all covers in it: Illustrator likes none over 4000.
+const COVERED_MOST: u64 = 3900
+/// Artwork unbent along this line, when it comes closer than what there is. The second line is tried with as many tones as served the first.
+fn own_try(mut o: OwnMade, l: OwnLook, q: Path, r: Vec<R>, b: Brush, c: Col, real: Seen, mut soft: SeenSoft, mut book: NearBook, woven: Option<Weave>, left: Waiting) needs { std.tasks.Tasks } {
+    // Paint without grain is even, and one outline is filled once: passes may lie over each other as much as they like. That leaves no slits between them.
+    let len = r[r.len() - 1].s
+    // So it is with paint that never had any grain.
+    let even = if woven.is_some() { Option<Weave>.None } else { even_weave(l.z) }
+    let full = woven.is_some() || even.is_some()
+    let over = if full { clampf(l.wide * 0.12, 1.0, 8.0) } else { 0.0 }
+    let refused: Vec<Refused> = []
+    // Paint that was seen without its paper is as it should be; else its grain is evened out along the line.
+    let level = if woven is .Some(e) { !e.plain } else { false }
+    let u = book.straight(l, r, over, if woven is .Some(e) { e.plain } else { false }, mut refused)
+    let streaks = if woven is .Some(e) { e.along } else { false }
+    let m = if streaks { own_streaks(l, u) } else { own_strip(l, u, level) }
+    let top: u8 = 0
+    for e in m { if e > top { top = e } }
+    if top < 4 { return }
+    // The strength of the whole stroke stays a setting of the stroke.
+    let op = clampf(fmax(l.op, top.to_f32() / 255.0), 0.01, 1.0)
+    if op < 0.99 { for i in 0..m.len() { m[i] = clampf(m[i].to_f32() / op, 0.0, 255.0).to_u8() } }
+    let cs = if woven.is_some() { [] } else { own_colours(u) }
+    let painted = if full { meant_paint(book.of(Shot { w: real.w, h: real.h, x: real.lo.x, y: real.lo.y, k: real.k }, r), u, m, r, real) } else { [] }
+    // Only what the app paints there can be open.
+    let there = if !full { [] } else { if woven is .Some(e) { if l.paper is .Some(t) { e.around(t.0, real) } else { real.a.clone() } } else { real.a.clone() } }
+    for i in 0..painted.len() { painted[i] = fmin(painted[i].to_f32() * op, there[i].to_f32()).to_u8() }
+    // Specks are solid, washes have many strengths: what comes closest is tried out.
+    let turns: Vec<Fold> = if cs.len() > 0 { [] } else { if woven is .Some(e) { e.clean_folds(r, l.wide) } else { if even is .Some(e) { e.clean_folds(r, l.wide) } else { [] } } }
+    clear_folds(mut m, u, turns)
+    let look = if cs.len() > 0 { FirstLook {} } else { first_look(m, u.w, u.h) }
+    let only = o.many
+    let all: Vec<u64> = []
+    for many in [1u64, 2, 5] { if (only == 0 || many == only) && (cs.len() == 0 || many == 1 || only > 0) { all.push(many) } }
+    let s = Straight { u: move u, m: move m, refused: move refused, turns: move turns, painted: move painted, cs: move cs, len: len, op: op, full: full, level: level, streaks: streaks }
+    // No stroke is waiting any more: whoever has nothing to do takes a number of tones of this one. While there are, one after the other is quicker, for
+    // what is seen from far away is shared then.
+    let ahead: Vec<Tried> = if all.len() > 1 && left.none() { std.tasks.par_map_dynamic(all, 1, { many =>
+        let own = look.clone()
+        own_tones(l, r, b, c, real, woven, even, s, mut own, many)
+    }) } else { [] }
+    for n in 0..all.len() {
+        let many = all[n]
+        let e = if ahead.len() > 0 { ahead[n].clone() } else { own_tones(l, r, b, c, real, woven, even, s, mut look, many) }
+        if !e.some { continue }
+        let k = e.k.clone()
+        let got = e.got.clone()
+        let first = e.first
+        // A slit is seen at once, however small it is.
+        let slits = if full { fmin(e.share * 400.0, 20.0) } else { 0.0 }
+        let off = off_about(real, mut soft, got, true, threads_wide(l), o.off - slits - (if woven.is_none() { o.baked_less } else { 0.0 }))
+        off.0 += slits
+        // Grain in the artwork itself comes out coarser than it is measured: only where it is clearly closer.
+        if woven.is_none() { off.0 += o.baked_less }
+        o.nearest = fmin(o.nearest, off.0)
+        if off.0 < o.off {
+            o.woven = woven.is_some()
+            o.holes = e.share
+            o.holes_were = first
+            o.off = off.0
+            o.many = many
+            o.op = op
+            o.q = q.clone()
+            o.r = r.clone()
+            o.lost = off.1
+            o.k = move k
+        }
+        if o.off < (if woven.is_some() { 4.5 } else { 2.0 }) { break }
+    }
+}
+/// How far from the outer edge of a tone its strength is measured, in units of the canvas; and from which strength on it is full.
+const RING_RIM: f32 = 5.0
+const FULL: f32 = 0.975
+/// How strong each of these nested tones has to be for the stroke to be as dark as it is, ring by ring: where the first lies alone, the first and the
+/// second, and so on. sift: how much of the paint its paper leaves in every pixel, or nothing; op: how strong the stroke is as a whole.
+fn ring_strengths(real: Seen, v: Vec<AiBit>, sift: Vec<f32>, op: f32) -> Vec<f32> {
+    let n = real.w * real.h
+    let top: Vec<u8> = Vec.filled(n, 0)
+    let page = Press { w: real.w, h: real.h, lo: real.lo, k: real.k }
+    for i in 0..v.len() {
+        let f = turns_of(page, v[i].q, Mat {})
+        for y in 0..f.h {
+            let t: i32 = 0
+            for x in 0..f.w {
+                t += f.v[y * f.w + x]
+                if t != 0 { top[(y + f.y) * real.w + f.x + x] = (i + 1).to_u8() }
+            }
+        }
+    }
+    let ink: Vec<f32> = Vec.filled(v.len() + 1, 0.0)
+    let room: Vec<f32> = Vec.filled(v.len() + 1, 0.0)
+    let core_ink: Vec<f32> = Vec.filled(v.len() + 1, 0.0)
+    let core_room: Vec<f32> = Vec.filled(v.len() + 1, 0.0)
+    let full: Vec<f32> = Vec.filled(v.len() + 1, 0.0)
+    let count: Vec<f32> = Vec.filled(v.len() + 1, 0.0)
+    // Near the outer edge of a tone the stroke fades: that would make all of a wide solid stroke paler.
+    let rim = fmax(std.f32.round(RING_RIM * real.k), 1.0).to_u64()
+    for y in 0..real.h { for x in 0..real.w {
+        let i = y * real.w + x
+        let t = top[i]
+        if t == 0 { continue }
+        let a = real.a[i].to_f32() / 255.0
+        let e = if sift.len() == n { sift[i] } else { 1.0 }
+        ink[t.to_u64()] += a
+        room[t.to_u64()] += e
+        if x < rim || y < rim || x + rim >= real.w || y + rim >= real.h { continue }
+        if top[i - rim] < t || top[i + rim] < t || top[i - rim * real.w] < t || top[i + rim * real.w] < t { continue }
+        core_ink[t.to_u64()] += a
+        core_room[t.to_u64()] += e
+    } }
+    for i in 0..ink.len() { if core_room[i] > fmax(room[i] * 0.35, 12.0) {
+        ink[i] = core_ink[i]
+        room[i] = core_room[i]
+    } }
+    // Whether most of a ring is full, patch by patch: on paper one pixel tells nothing, for it has holes where it is painted full too.
+    let patch: u64 = 8
+    let y: u64 = 0
+    while y + patch <= real.h {
+        let x: u64 = 0
+        while x + patch <= real.w {
+            let t = top[y * real.w + x]
+            let a: f32 = 0.0
+            let e: f32 = 0.0
+            let one = t > 0
+            for q in y..y + patch { for k in x..x + patch {
+                let i = q * real.w + k
+                if top[i] != t { one = false }
+                a += real.a[i].to_f32() / 255.0
+                e += if sift.len() == n { sift[i] } else { 1.0 }
+            } }
+            if one {
+                count[t.to_u64()] += 1.0
+                if a >= e * op * FULL { full[t.to_u64()] += 1.0 }
+            }
+            x += patch
+        }
+        y += patch
+    }
+    let most_full: Vec<bool> = []
+    for i in 0..ink.len() { most_full.push(count[i] > 3.0 && full[i] > count[i] * 0.5) }
+    let out: Vec<f32> = []
+    let was: f32 = 0.0
+    let guess: f32 = 0.0
+    for i in 0..v.len() {
+        guess = 1.0 - (1.0 - guess) * (1.0 - v[i].op)
+        // A ring of a few pixels tells nothing.
+        // Full is full: what is a hair less lets show through what lies under it.
+        let want = if room[i + 1] < 12.0 { guess } else { clampf(ink[i + 1] / room[i + 1] / fmax(op, 0.01), 0.0, 1.0) }
+        if want >= FULL || most_full[i + 1] { want = 1.0 }
+        // Further in is never paler.
+        want = fmax(want, was + 0.004)
+        out.push(clampf((want - was) / fmax(1.0 - was, 0.004), 0.004, 1.0))
+        was = fmin(want, 1.0)
+    }
+    out
+}
+/// A stroke laid straight, and the paint in it; without its grain when `even`.
+fn own_strip(l: OwnLook, u: Shot, even: bool) -> Vec<u8> {
+    if even { if l.paper is .Some(t) { even_paint(u, fmax(t.0.fine * 9.0 * u.k, 2.0).to_u64()) } else { alpha_of(u) } } else { alpha_of(u) }
+}
+/// The same with the streaks its paper brings out.
+fn own_streaks(l: OwnLook, u: Shot) -> Vec<u8> {
+    if l.paper is .Some(t) { streaked_paint(u, fmax(t.0.fine * 9.0 * u.k, 2.0).to_u64()) } else { alpha_of(u) }
+}
+fn alpha_of(z: Shot) -> Vec<u8> {
+    let o: Vec<u8> = Vec.filled(z.w * z.h, 0)
+    for i in 0..z.w * z.h { o[i] = z.px[i * 4 + 3] }
+    o
+}
+/// Whether the prints of a brush lie so close and so alike along this stroke that nobody sees one: then it is a line, not a row of marks. A pencil a few
+/// units wide lays a thousand of them, each next to nothing, and with one shared print for all it came out as a pale grey thread. It goes by the prints
+/// themselves, not by the settings of the brush: those are thrown about, turned, squeezed or coloured in many ways, and leaves melted into an orange wash.
+fn run_together(s: Shape, art: Vec<Art>) -> bool {
+    if s.paths.len() != 1 { return false }
+    let r = paint_run(s.paths[0], s.brush)
+    if r.len() < 2 { return false }
+    let v = marks_of(s, art)
+    let n = v.len()
+    if n < 20 { return false }
+    let wide: f32 = 0.0
+    for e in v { wide += e.w / n.to_f32() }
+    // As wide as the line says or as the prints are, whichever is less: a needle is long, and lies far from the next for all that.
+    let line: f32 = 0.0
+    for e in r { line += e.h / r.len().to_f32() }
+    if wide <= 0.0 || r[r.len() - 1].s / n.to_f32() > fmin(wide, line) * 2.0 * PRINTS_APART { return false }
+    // How far each lies from the line, and how unlike the one before it is. A few hundred tell.
+    let step = n / 300 + 1
+    let off: f32 = 0.0
+    let size: f32 = 0.0
+    let turn: f32 = 0.0
+    let flat: f32 = 0.0
+    let hue: f32 = 0.0
+    let many: f32 = 0.0
+    let i: u64 = 1
+    while i < n {
+        let a = v[i - 1]
+        let b = v[i]
+        let near: f32 = 1.0e9
+        for k in 1..r.len() {
+            let d = r[k].p.sub(r[k - 1].p)
+            let t = if d.dot(d) > 0.0 { clampf(b.p.sub(r[k - 1].p).dot(d) / d.dot(d), 0.0, 1.0) } else { 0.0 }
+            near = fmin(near, r[k - 1].p.add(d.mul(t)).dist(b.p))
+        }
+        off += near
+        size += std.f32.abs(a.w - b.w)
+        // A print upside down is the same print to the eye.
+        turn += std.f32.abs(std.f32.sin(a.g - b.g))
+        flat += std.f32.abs(a.round - b.round)
+        hue += col_off(a.c, b.c)
+        many += 1.0
+        i += step
+    }
+    if many < 1.0 { return false }
+    // Measured in real drawings, off the line and turned: thin pencils 0.04 to 0.07 and 0.31 to 0.38, needles of a tree 0.15 to 0.19 and 0.18 to 0.21,
+    // leaves 0.8 and more and 0.62; turned any way at all is 0.64.
+    off / many < wide * 0.1 && size / many < wide * 0.12 && turn / many < 0.42 && flat / many < 0.1 && hue / many < 0.02
+}
+/// How far apart prints are at most to be one line, as a part of how wide they are.
+const PRINTS_APART: f32 = 0.15
+/// Whether paint is closed along the middle of its line: no gap between prints and none of them to be seen. z: the stroke without its paper, or as it is.
+fn is_closed(z: Shot, r: Vec<R>, wide: f32) -> bool {
+    if r.len() < 2 || z.w == 0 || z.h == 0 { return false }
+    let a = alpha_of(z)
+    let sum: f32 = 0.0
+    let many: f32 = 0.0
+    let v: Vec<f32> = []
+    let at: u64 = 0
+    let s: f32 = 0.0
+    let step = fmax(1.0 / fmax(z.k, 0.01), r[r.len() - 1].s / 20000.0)
+    // Along the line, and a third of the way to both sides.
+    while s <= r[r.len() - 1].s {
+        let e = along(r, s, mut at)
+        for k in 0..3u64 {
+            let p = e.p.add(e.d.perp().mul(wide * (k.to_f32() - 1.0) * 0.33))
+            let x = (p.x - z.x) * z.k
+            let y = (p.y - z.y) * z.k
+            let q: f32 = if x < 0.0 || y < 0.0 || x >= z.w.to_f32() || y >= z.h.to_f32() { 0.0 } else { a[y.to_u64() * z.w + x.to_u64()].to_f32() }
+            v.push(q)
+            sum += q
+            many += 1.0
+        }
+        s += step
+    }
+    if many < 12.0 || sum <= 0.0 { return false }
+    // Compared with what lies around it along the line: a stroke may get stronger and weaker slowly.
+    let far: u64 = 12
+    let rough: f32 = 0.0
+    let open: f32 = 0.0
+    for i in 0..v.len() {
+        let mean: f32 = 0.0
+        let n: f32 = 0.0
+        for k in 0..=far * 2 { if i + k * 3 >= far * 3 && i + k * 3 - far * 3 < v.len() {
+            mean += v[i + k * 3 - far * 3]
+            n += 1.0
+        } }
+        mean = mean / fmax(n, 1.0)
+        rough += std.f32.abs(v[i] - mean)
+        if v[i] < mean * 0.3 { open += 1.0 }
+    }
+    rough / sum < 0.3 && open / many < 0.06
+}
+/// Whether a stroke is nothing but its line: Illustrator has that itself.
+fn own_wants(j: StrokeJob, s: Shape, id: u64) -> bool {
+    if s.burn.len() > 0 || !s.stroke || !s.tex.is_empty() || rubs_out(s) || drags(s) || s.brush.mode == MODE_WATER || s.paths.len() != 1 || j.smears.contains(id) { return false }
+    let i = j.of.lookup(id) ?? return false
+    // A tap of a ribbon is a disc: painted by itself its two halves show.
+    if j.kinds[i].dot && s.brush.mode == MODE_RIBBON { return false }
+    // Two crisp colours along or across are a gradient there, that can be changed.
+    if shaded(s.brush) || inky(s.brush) { return false }
+    !(s.brush.mode == MODE_RIBBON && plain_mat(s.brush.look) && s.brush.round >= 0.8 && s.brush.press_op <= 0.001) && j.kinds[i].b.mode == s.brush.mode
+}
+/// Half as far off again is the shared brush: then a little more paint missing is no reason against it, for that is in how far off it is already. Faint
+/// pencils lose some of their loosest specks in any artwork, and with the shared brush they were an even grey.
+fn closer_all_told(m: OwnMade) -> bool { m.off * 1.45 < m.was && m.lost < m.was_lost + 0.15 }
+/// Close by itself, while the shared brush is far off. What is missing is part of how far off it is, so it does not count against it once more.
+/// Told from real pictures: of 148 random strokes in Illustrator, those refused for missing paint that were this close had scores of 14 to 53.
+fn clearly_closer(m: OwnMade) -> bool { m.off < 18.0 && m.was > 30.0 && m.was > m.off * 2.2 && m.lost < 0.25 }
+/// Looks at the next few strokes; false when all are done.
+fn App.own_step(mut a: App, mut j: StrokeJob) -> bool needs { Host, std.tasks.Tasks } {
+    if j.own_at == 0 && j.own_ids.len() == 0 {
+        // Prints that are known one by one are put down one by one.
+        if !j.marks_laid {
+            j.marks_laid = true
+            a.lay_marks(mut j)
+        }
+        // Every other stroke keeps the brush it shares, see Quick in the export sheet.
+        if j.quick { return false }
+        for l in j.layers { for id in a.doc.layers[l].items { if !j.own_pens.contains(id) && own_wants(j, a.pool[id].sh, id) { j.own_ids.push(id) } } }
+    }
+    if j.own_at >= j.own_ids.len() && j.own_ready.len() == 0 && j.own_wait.len() == 0 && j.own_late.len() == 0 {
+        // The last ones may have had no picture.
+        if j.own_next < j.own_set.len() { a.own_think(mut j) }
+        return false
+    }
+    if j.own_at == 0 && j.own_set.len() == 0 {
+        for _ in j.own_ids {
+            j.own_set.push(false)
+            j.own_out.push(.None)
+        }
+        for id in j.own_ids {
+            let k = j.of.lookup(id) ?? 0
+            j.own_alike.insert(k, (j.own_alike.lookup(k) ?? 0) + 1)
+        }
+        // Every stroke gets points by how much of the canvas it covers; together they stay within what one file may have.
+        for id in j.own_ids {
+            let e = a.pool[id].sh.clone()
+            let r = if e.paths.len() == 1 { paint_run(e.paths[0], e.brush) } else { [] }
+            let sum: f32 = 0.0
+            for i in 1..r.len() { sum += (r[i].s - r[i - 1].s) * r[i].h * 2.0 }
+            j.own_most.push(clampf(200.0 + sum / 4.0, 200.0, OWN_MOST))
+        }
+        let all: f32 = 0.0
+        for e in j.own_most { all += e }
+        if all > OWN_POINTS { for i in 0..j.own_most.len() { j.own_most[i] = fmax(j.own_most[i] * OWN_POINTS / all, 60.0) } }
+    }
+    let asks: Vec<Asked> = []
+    let some: Vec<OwnLook> = []
+    let at: Vec<(Option<u64>, Option<u64>, Option<u64>, Option<u64>)> = []
+    let size: u64 = 0
+    j.few.begin()
+    // One stroke can take as long as a whole step should. With hardly more of them than there are cores most cores would wait for the last one.
+    let least = std.tasks.Tasks.width() * 3
+    let few = if j.few.n > least { j.few.n } else { least }
+    let room = at_once(EASEL_BYTES)
+    // First those that need to be seen large after all.
+    let wait = std.mem.replace(mut j.own_wait, [])
+    let again: Vec<OwnMade> = []
+    for e in wait { if e.rest is .Some(h) {
+        if size < room {
+            size += h.l.ask.bytes()
+            asks.push(h.l.ask.clone())
+            again.push(e.clone())
+        } else { j.own_wait.push(e.clone()) }
+    } }
+    while j.own_at < j.own_ids.len() && some.len() + again.len() < few && size < room {
+        let id = j.own_ids[j.own_at]
+        let most = j.own_most[j.own_at].to_u64()
+        let n = j.own_at
+        j.own_at += 1
+        // Until it is put back there is nothing to wait for.
+        j.own_set[n] = true
+        if j.of.lookup(id) is .Some(i) { if !j.kinds[i].fits(a.pool[id].sh, a.art, holds(most)) && !run_together(a.pool[id].sh, a.art) { continue } }
+        if a.own_ask(id, most) is .Some(q) {
+            j.own_set[n] = false
+            let l = q.0.clone()
+            l.n = n
+            l.large = q.1.k
+            l.ask = q.1.clone()
+            let had: Option<u64> = .None
+            let near: Option<u64> = .None
+            let plain: Option<u64> = .None
+            let one: Option<u64> = .None
+            // Its paper is looked at from as close as that needs.
+            let s = a.pool[id].sh.clone()
+            let fine: Option<f32> = .None
+            if j.of.lookup(id) is .Some(i) { if j.kinds[i].paper.weaves() { fine = .Some(j.kinds[i].paper.fine) } }
+            let paper: Option<Asked> = if fine is .Some(f) { weave_ask(s, s.paths[0], f, a.look_most(id)) } else { .None }
+            if paper is .Some(e) {
+                let y = e.clone()
+                size += y.bytes()
+                near = .Some(asks.len())
+                asks.push(y.clone())
+                // And once more without it, which is what its artwork is to be.
+                if fine is .Some(f) { if weave_ask_plain(s, s.paths[0], f, a.look_most(id)) is .Some(b) {
+                    size += b.bytes()
+                    plain = .Some(asks.len())
+                    asks.push(b.clone())
+                } }
+                l.enough = a.heaped(id)
+                // Large only when it is needed: at once where this is not close enough, or when nothing else shows it at 100%.
+                if !near_does(y.k, q.1.k) || q.1.at_full().is_none() { had = .Some(asks.len()) }
+            } else { had = .Some(asks.len()) }
+            if had is .Some(e) { if e == asks.len() {
+                size += q.1.bytes()
+                asks.push(q.1.clone())
+            } }
+            // The one with its paper is that very picture when it is painted at 100% itself.
+            let same = if paper is .Some(e) { e.k == 1.0 } else { false }
+            if q.1.at_full() is .Some(e) { if same { one = near } else {
+                size += e.bytes()
+                one = .Some(asks.len())
+                asks.push(e.clone())
+            } }
+            some.push(move l)
+            at.push((had, near, plain, one))
+        }
+    }
+    // The chip paints these while the ones before are thought about.
+    let under = a.samples_go(asks)
+    a.own_think(mut j)
+    let zs = a.samples_land(move under)
+    for n in 0..again.len() {
+        let e = again[n].clone()
+        if e.rest is .Some(h) {
+            let g = h.clone()
+            if std.mem.replace(mut zs[n], .None) is .Some(z) {
+                g.l.z = move z
+                if g.l.ink > 0.0 { g.l.z.with_ink(g.l.ink) }
+            }
+            e.rest = .Some(move g)
+        }
+        j.own_late.push(move e)
+    }
+    for n in 0..some.len() {
+        let l = some[n].clone()
+        let there = true
+        if at[n].3 == at[n].1 { if at[n].1 is .Some(e) { l.one = zs[e].clone() } }
+        if at[n].1 is .Some(e) { if std.mem.replace(mut zs[e], .None) is .Some(y) { if j.of.lookup(l.id) is .Some(i) {
+            l.paper = .Some((j.kinds[i].paper.tile.clone(), j.kinds[i].paper.under(a.pool[l.id].sh), move y))
+        } } }
+        if at[n].0 is .Some(e) { if l.z.w == 0 { if std.mem.replace(mut zs[e], .None) is .Some(z) { l.z = move z } else { there = false } } }
+        if at[n].3 is .Some(e) { if at[n].3 != at[n].1 { l.one = std.mem.replace(mut zs[e], .None) } }
+        if l.z.w == 0 && l.paper.is_none() { there = false }
+        if !there {
+            j.own_set[l.n] = true
+            continue
+        }
+        // Its artwork is made from close by, where grain comes out darker: the pictures of that get as much paint as the stroke has at 100%.
+        if fills_up(a.pool[l.id].sh.brush) {
+            if l.one is .Some(o) { l.ink = ink_in(o) }
+            if l.ink > 0.0 {
+                if l.z.w > 0 { l.z.with_ink(l.ink) }
+                if l.paper is .Some(t) {
+                    let y = t.2.clone()
+                    y.with_ink(l.ink)
+                    l.paper = .Some((t.0.clone(), t.1, move y))
+                }
+            }
+        }
+        if at[n].2 is .Some(e) { l.plain = std.mem.replace(mut zs[e], .None) }
+        j.own_ready.push(move l)
+    }
+    j.few.end()
+    true
+}
+/// Works out artwork for the strokes that are painted, on every core, and decides which get it.
+fn App.own_think(mut a: App, mut j: StrokeJob) needs { std.tasks.Tasks } {
+    let v = std.mem.replace(mut j.own_ready, [])
+    let late = std.mem.replace(mut j.own_late, [])
+    let b: Vec<Brush> = []
+    let was: Vec<Option<SharedLook>> = []
+    let c: Vec<Col> = []
+    let cost: Vec<u64> = []
+    for n in 0..v.len() {
+        let id = v[n].id
+        let s = a.pool[id].sh.clone()
+        let p = a.pen_of(j, id, s.paths[0], .None)
+        let look = SharedLook { r: p.1.clone(), closed: s.paths[0].closed, seed: s.seed, c: p.0.c }
+        let sure = p.1.len() > 1
+        if p.0.k is .Some(i) {
+            if j.kinds[i].own { sure = false }
+            if j.kinds[i].how != LIVE_NIB { look.k = .Some(j.kinds[i].clone()) }
+        }
+        if p.0.grad is .Some(g) { if g.1 == 1 { look.fc = g.0.stops.clone() } else { sure = false } } else {
+            look.fade = a.fades(j, id, 0, s.paths[0], mut p.0).v
+            if p.0.grad is .Some(g) { look.fc = g.0.stops.clone() }
+        }
+        look.op = p.0.op.to_f32()
+        c.push(p.0.c)
+        cost.push(v[n].z.px.len() + (if v[n].plain is .Some(z) { z.px.len() } else { 0 }) + 1000)
+        v[n].from = OWN_FROM + std.f32.sqrt((j.own_alike.lookup(j.of.lookup(id) ?? 0) ?? 1).to_f32())
+        b.push(s.brush)
+        was.push(if sure { .Some(move look) } else { .None })
+    }
+    for e in late { cost.push((if e.rest is .Some(h) { h.l.z.px.len() } else { 0 }) + 1000) }
+    let deal = dealt(cost, std.tasks.Tasks.width())
+    let left = Waiting.of(deal.len())
+    let hands = std.tasks.par_map_dynamic(deal, 1, { hand =>
+        left.begin()
+        let out: Vec<OwnMade> = []
+        for i in hand {
+            if i < v.len() { out.push(own_made(v[i], b[i], c[i], was[i], left)) } else {
+                let o = late[i - v.len()].clone()
+                if std.mem.replace(mut o.rest, .None) is .Some(h) {
+                    let l = std.mem.replace(mut h.l, OwnLook {})
+                    let book = NearBook {}
+                    own_baked(mut o, l, mut h, mut book, left)
+                }
+                out.push(move o)
+            }
+        }
+        out
+    })
+    // In the order of the drawing, whichever core was ready first: the same drawing gives the same file.
+    for x in 0..hands.len() { for y in 0..hands[x].len() {
+        let m = std.mem.replace(mut hands[x][y], OwnMade {})
+        if m.rest.is_some() { j.own_wait.push(move m) } else {
+            let n = m.n
+            j.own_set[n] = true
+            j.own_out[n] = .Some(move m)
+        }
+    } }
+    while j.own_next < j.own_set.len() && j.own_set[j.own_next] {
+        let e = std.mem.replace(mut j.own_out[j.own_next], .None)
+        j.own_next += 1
+        if e is .Some(m) {
+        let ref = j.of.lookup(m.id) ?? 0
+        // A little more of it missing is no reason to keep what is far worse.
+        // Among many alike a brush of its own has to be worth it, or a flower would be a hundred brushes.
+        let alike = std.f32.sqrt((j.own_alike.lookup(ref) ?? 1).to_f32())
+        let take = m.k.bits.len() > 0 && (if m.was < 1.0e8 { m.off + OWN_GAIN + alike * a.alike_part(m.id) < m.was && m.was > OWN_FROM + alike && (m.lost < m.was_lost + 0.02 + clampf((m.was - m.off - 15.0) * 0.004, 0.0, 0.06) || clearly_closer(m) || closer_all_told(m)) } else { m.off < OWN_BLIND })
+        // Marks thrown by chance never lie where the app threw them, so anything looks closer than those. Artwork of its own has to be close by
+        // itself: melted blobs in the right place are worse than crisp marks in another one.
+        if j.kinds[ref].marks && j.kinds[ref].dots.len() == 0 {
+            // One line of so many prints that they would melt in artwork: only when they are melted in the app's own picture as well.
+            let line = m.closed && run_together(a.pool[m.id].sh, a.art)
+            if !line && (m.off > MARKS_OFF || !j.kinds[ref].fits(a.pool[m.id].sh, a.art, holds(m.most))) { take = false }
+        }
+        j.own_told = "${j.own_told}O ${m.id} own ${m.off} shared ${m.was} lost ${m.lost} ${m.was_lost} soft ${m.soft_off} holes ${m.holes_were} ${m.holes} woven ${m.woven} points ${anchors_of(m.k.bits)} tones ${m.k.bits.len()} col ${m.k.own} ${if take { "OWN" } else { if m.soft.dark.len() > 0 { "SOFT" } else { "-" } }} ${j.kinds[ref].name}\n"
+        // Its paper lies over it, unless its grain is in its artwork.
+        if m.sheet is .Some(e) { if !take || m.woven { j.weaves.insert(way_key(m.id, 0), (e.0.clone(), e.1)) } }
+        if !take {
+            if m.soft.dark.len() > 0 { j.softs.insert(m.id, (m.soft.dark.clone(), m.soft.top)) }
+            continue
+        }
+        j.own_n += 1
+        let k = m.k.clone()
+        k.name = "${j.kinds[ref].name} ${j.own_n}"
+        k.key = "own ${m.id}"
+        // Its colours move along when the stroke gets another one; those of coloured artwork never did.
+        let s = a.pool[m.id].sh.clone()
+        if k.own && (s.brush.mine || !has_own(s.brush, a.art)) {
+            k.many = true
+            k.key_colour = pure_tint(s.sc, s.brush.dab)
+        }
+        j.of.insert(m.id, j.kinds.len())
+        j.kinds.push(move k)
+        // It is made already, and has its grain in it.
+        j.at += 1
+        j.papers += 1
+        j.wides.push(1.0)
+        j.longs.push(1.0)
+        j.used.push(1)
+        j.own_pens.insert(m.id, (m.q.clone(), m.r.clone(), m.op))
+    } }
+}

@@ -1,0 +1,113 @@
+namespace drawslop
+
+/// The colour the cover of a fill has at a place, from its corners.
+fn cover_at(m: Mesh, p: P) -> Col {
+    let i: u64 = 0
+    while i + 2 < m.v.len() {
+        let a = m.v[i]
+        let b = m.v[i + 1]
+        let c = m.v[i + 2]
+        let u = pt(b.x - a.x, b.y - a.y)
+        let v = pt(c.x - a.x, c.y - a.y)
+        let q = pt(p.x - a.x, p.y - a.y)
+        let d = u.cross(v)
+        if std.f32.abs(d) > 0.0000001 {
+            let s = q.cross(v) / d
+            let t = u.cross(q) / d
+            if s >= -0.0001 && t >= -0.0001 && s + t <= 1.0001 {
+                return Col { r: a.u + (b.u - a.u) * s + (c.u - a.u) * t, g: a.v + (b.v - a.v) * s + (c.v - a.v) * t, b: a.t + (b.t - a.t) * s + (c.t - a.t) * t, a: a.a + (b.a - a.a) * s + (c.a - a.a) * t }
+            }
+        }
+        i += 3
+    }
+    Col { r: -1.0 }
+}
+fn mesh_area(m: Mesh) -> f32 {
+    let s: f32 = 0.0
+    for i in 0..m.v.len() / 3 {
+        let a = m.v[i * 3]
+        s += std.f32.abs(pt(m.v[i * 3 + 1].x - a.x, m.v[i * 3 + 1].y - a.y).cross(pt(m.v[i * 3 + 2].x - a.x, m.v[i * 3 + 2].y - a.y))) * 0.5
+    }
+    s
+}
+fn off(a: Col, b: Col) -> f32 { fmax(fmax(std.f32.abs(a.r - b.r), std.f32.abs(a.g - b.g)), fmax(std.f32.abs(a.b - b.b), std.f32.abs(a.a - b.a))) }
+test "the cover of a gradient fills the box once and has the right colour everywhere" {
+    let st: Vec<Shade> = [Shade { at: 0.1, c: Col { r: 1.0, g: 0.0, b: 0.0 } }, Shade { at: 0.4, c: Col { r: 0.0, g: 1.0, b: 0.0, a: 0.5 } }, Shade { at: 1.0, c: Col { r: 0.0, g: 0.0, b: 1.0, a: 0.0 } }]
+    let lo = pt(10.0, 20.0)
+    let hi = pt(110.0, 80.0)
+    for kind in 1..4u64 {
+        let g = Grad { kind: kind, a: pt(50.0, 45.0), b: pt(90.0, 60.0), c: pt(42.0, 65.0), stops: st.clone() }
+        let m = Mesh {}
+        grad_cover(mut m, g, lo, hi, 3)
+        assert std.f32.abs(mesh_area(m) - 6000.0) < 2.0
+        for k in 0..200u64 {
+            let p = pt(10.5 + rand01(k * 3) * 99.0, 20.5 + rand01(k * 7 + 1) * 59.0)
+            let e = g.b.sub(g.a)
+            let f = g.c.sub(g.a)
+            let q = p.sub(g.a)
+            let t = q.dot(e) / e.dot(e)
+            if kind == 2 { t = pt(q.cross(f) / e.cross(f), e.cross(q) / e.cross(f)).len() }
+            if kind == 3 {
+                t = (std.f32.atan2(q.y, q.x) - std.f32.atan2(e.y, e.x)) / 6.2831853
+                t -= std.f32.floor(t)
+                if t < 0.01 || t > 0.99 { continue }
+            }
+            assert off(cover_at(m, p), g.at(t)) < 0.012
+        }
+    }
+}
+test "a gradient goes along with its shape, and stretched it stays square to its lines of one colour" {
+    let g = Grad { kind: 1, a: pt(0.0, 0.0), b: pt(10.0, 10.0), stops: two_shades(Col {}, Col { r: 1.0 }) }
+    let m = Mat.scale_at(pt(0.0, 0.0), 2.0, 1.0)
+    let was = g.clone()
+    g.map(m)
+    for k in 0..20u64 {
+        let p = pt(rand01(k) * 10.0, rand01(k + 50) * 10.0)
+        let e = was.b.sub(was.a)
+        let f = g.b.sub(g.a)
+        assert std.f32.abs(p.sub(was.a).dot(e) / e.dot(e) - m.apply(p).sub(g.a).dot(f) / f.dot(f)) < 0.001
+    }
+}
+test "gradient: open, colour, add, slide, reverse, take away, and it is in a file and an svg" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = ruled([20.0])
+        a.doc.layers[0].items.push(a.alloc(disc_at(200.0, 200.0, 60.0)))
+        let id = a.doc.layers[0].items[1]
+        a.sel = [a.doc.layers[0].items[0]]
+        a.grad_open()
+        assert !a.grad.on
+        a.sel = [id]
+        a.undo.clear()
+        a.grad_open()
+        let g = a.grad_now()
+        assert a.grad.on && g.kind == 1 && g.stops.len() == 2 && g.stops[1].c.a == 0.0 && a.undo.len() == 1
+        a.styling = false
+        a.set_col(Col { r: 1.0, g: 0.5, b: 0.0 })
+        a.grad_step()
+        a.styling = false
+        assert a.grad_now().stops[0].c.r == 1.0 && a.undo.len() == 2
+        a.grad_add(0.5)
+        a.grad_slide(1, 1.0)
+        a.styling = false
+        assert a.grad_now().stops.len() == 3 && a.grad_now().stops[a.grad.at].at == 1.0
+        // The end is pulled to another place with the pen.
+        let p = a.screen(a.grad_now().b)
+        a.press_canvas(Ev { kind: 1, x: p.x, y: p.y, p: 0.5 }, false)
+        assert a.drag == .Grad
+        a.move_canvas(Ev { kind: 2, x: p.x + 50.0, y: p.y, p: 0.5 }, false)
+        a.release_canvas(Ev { kind: 3, x: p.x + 50.0, y: p.y }, false)
+        assert std.f32.abs(a.screen(a.grad_now().b).x - p.x - 50.0) < 1.0
+        let b = App { w: 1200.0, h: 800.0 }
+        assert b.load_text(a.encode(true)) && b.pool[b.doc.layers[0].items[1]].sh.grad.stops.len() == 3
+        let s = a.svg_flat(ExportSet {})
+        assert s.contains("<linearGradient") && s.contains("stop-opacity") && s.contains("url(#g")
+        a.grad_drop()
+        a.grad_drop()
+        assert a.grad_now().stops.len() == 2
+        a.grad_kind(G_ROUND)
+        assert a.svg_flat(ExportSet {}).contains("<radialGradient")
+        a.grad_put(Grad {})
+        a.grad_step()
+        assert !a.grad.on && a.pool[a.sel[0]].sh.grad.kind == 0
+    }
+}

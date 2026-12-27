@@ -1,0 +1,107 @@
+/// Print ink: hard specks of full colour with a true share of paper between them. One tile holds four patterns, and every
+/// pattern uses each of its 256 tones equally often, so "tone below 0.4" inks exactly 40%.
+namespace drawslop
+
+pub const MAT_HALFTONE: u64 = 9
+pub const MAT_INK: u64 = 18
+/// Looks you tap. Every one is finished as it is; the sliders are only for fine tuning.
+pub const INK_NAMES: [str; 8] = ["Riso", "Screen print", "Newsprint", "Photocopy", "Letterpress", "Dry roller", "Stipple", "Sand"]
+/// Patterns: 0 grit, 1 round dots, 2 streaks, 3 crumbs; 4 more takes the same pattern as paper instead of ink. 8 to 10 are dots, lines and squares in rows.
+pub fn ink_look(i: u64) -> Look {
+    let k = Look { mat: MAT_INK, grit: 1.0, scale: 1.0 }
+    match i {
+        0 => Look { kind: 0, amount: 0.87, scale: 1.5, uneven: 0.33, ..k }
+        1 => Look { kind: 5, amount: 0.90, scale: 0.8, uneven: 0.5, ..k }
+        2 => Look { mat: MAT_HALFTONE, print: true, kind: 8, amount: 0.50, scale: 1.3, angle: 0.7854, uneven: 0.2, ..k }
+        3 => Look { kind: 3, amount: 0.72, scale: 1.5, uneven: 0.9, ..k }
+        4 => Look { kind: 4, amount: 0.90, scale: 0.55, uneven: 1.0, ..k }
+        5 => Look { kind: 2, amount: 0.62, scale: 0.7, uneven: 0.6, ..k }
+        6 => Look { kind: 1, amount: 0.26, scale: 0.5, uneven: 0.3, ..k }
+        _ => Look { kind: 7, amount: 0.42, scale: 1.0, uneven: 0.4, ..k }
+    }
+}
+/// Whether a surface is drawn by the print part of the shader. Halftones from before it keep their old look.
+pub fn Look.prints(k: Look) -> bool { k.mat == MAT_INK || (k.mat == MAT_HALFTONE && k.print) }
+/// One ink is one print run: everything in one colour shares its grain, and another colour gets another.
+pub fn ink_seed(c: Col) -> f32 { rand01((c.pack() & 0xffffff).to_u64() + 7) }
+fn frac_of(x: f32) -> f32 { x - std.f32.floor(x) }
+/// The table row of a print surface. The second colour's place carries the print settings.
+pub fn ink_row(g: GShape, c: Col, k: Look) -> GShape {
+    GShape {
+        mat: MAT_INK.to_f32(), seed: ink_seed(c), r1: k.uneven, g1: k.grit
+        b1: k.kind.to_f32() + frac_of(k.fade_dir / 6.2831853) * 0.999
+        a1: k.fade.to_f32() + clampf(k.fade_to, 0.0, 1.0) * 0.99, ..g
+    }
+}
+
+/// The tile goes to the graphics card with the grains, far behind their own places; the hosts know this number.
+pub const INK_SLOT: u32 = 255
+pub const INK_SIDE: u64 = 512
+/// Tones ranked: after this every one of 256 values covers the same area.
+fn rank_tones(v: Vec<f32>, mut out: Vec<u8>, at: u64) {
+    let lo: f32 = 1.0e9
+    let hi: f32 = -1.0e9
+    for e in v {
+        lo = fmin(lo, e)
+        hi = fmax(hi, e)
+    }
+    let k = 16383.0 / fmax(hi - lo, 0.000001)
+    let bins: Vec<u64> = Vec.filled(16385, 0)
+    for e in v { bins[((e - lo) * k).to_u64() + 1] += 1 }
+    for i in 1..bins.len() { bins[i] += bins[i - 1] }
+    let n = v.len()
+    for i in 0..n {
+        let b = ((v[i] - lo) * k).to_u64()
+        let r = (bins[b] + bins[b + 1]) * 128 / n
+        out[i * 4 + at] = (if r > 255 { 255 } else { r }).to_u8()
+    }
+}
+/// Nearest of the points scattered one to a cell: how far, and that point's own number.
+fn seeds_at(x: f32, y: f32, per: i64, loose: f32, s: u64) -> (f32, f32) {
+    let ix = std.f32.floor(x).to_i64()
+    let iy = std.f32.floor(y).to_i64()
+    let best: f32 = 9.0
+    let who: f32 = 0.0
+    for j in -1..2i64 { for i in -1..2i64 {
+        let gx = (((ix + i) % per) + per) % per
+        let gy = (((iy + j) % per) + per) % per
+        let dx = (ix + i).to_f32() + 0.5 + (grid(gx, gy, s) - 0.5) * loose - x
+        let dy = (iy + j).to_f32() + 0.5 + (grid(gx, gy, s + 5) - 0.5) * loose - y
+        let e = dx * dx + dy * dy
+        if e < best {
+            best = e
+            who = grid(gx, gy, s + 9)
+        }
+    } }
+    (std.f32.sqrt(best), who)
+}
+/// The four patterns, one in each colour of the tile.
+pub fn ink_tile() -> Vec<u8> { ink_patterns(4) }
+/// The same tile with only one of them filled in.
+pub fn ink_pattern(c: u64) -> Vec<u8> { ink_patterns(c) }
+fn ink_patterns(only: u64) -> Vec<u8> {
+    let n = INK_SIDE
+    let out: Vec<u8> = Vec.filled(n * n * 4, 0)
+    for c in 0..4u64 {
+        if only < 4 && c != only { continue }
+        let v: Vec<f32> = Vec.filled(n * n, 0.0)
+        for y in 0..n { for x in 0..n {
+            let u = x.to_f32() / n.to_f32()
+            let w = y.to_f32() / n.to_f32()
+            v[y * n + x] = match c {
+                0 => waves(u * 97.0, w * 97.0, 97, 97, 3) * 0.5 + waves(u * 151.0 + 0.5, w * 151.0 + 0.5, 151, 151, 11) * 0.5 + waves(u * 53.0 + 0.3, w * 53.0 + 0.7, 53, 53, 19) * 0.3
+                1 => {
+                    let e = seeds_at(u * 73.0, w * 73.0, 73, 0.72, 23)
+                    e.0 * (0.72 + 0.6 * e.1)
+                }
+                2 => waves(u * 7.0, w * 113.0, 7, 113, 31) * 0.5 + waves(u * 19.0, w * 171.0, 19, 171, 37) * 0.35 + waves(u * 90.0, w * 130.0, 90, 130, 41) * 0.28 + waves(u * 3.0, w * 23.0, 3, 23, 43) * 0.3
+                _ => {
+                    let e = seeds_at(u * 113.0, w * 113.0, 113, 1.0, 47)
+                    e.1 + e.0 * 0.25 + waves(u * 41.0, w * 41.0, 41, 41, 53) * 0.35
+                }
+            }
+        } }
+        rank_tones(v, mut out, c)
+    }
+    out
+}

@@ -1,0 +1,283 @@
+/// A plain SVG is worked out from the top down: when the turn comes to a stroke, all that lies on it has been painted, so it is known how much of it
+/// shows, and grain that nobody can see is not written, see hush.blood. What was written is kept and put together from the bottom up at the end.
+namespace drawslop
+
+/// How much shows, 255 for all, in cells of the canvas from `at` on, `k` cells to a unit. Where a cell is not covered evenly it says the most.
+struct Veil { w: u64 = 0, h: u64 = 0, at: P = P {}, k: f32 = 1.0, v: Vec<u8> = [] }
+fn veil_over(lo: P, hi: P) -> Veil {
+    let wide = fmax(hi.x - lo.x, 1.0)
+    let tall = fmax(hi.y - lo.y, 1.0)
+    let k = fmin(1.25, std.f32.sqrt(12000000.0 / (wide * tall)))
+    let o = Veil { w: std.f32.ceil(wide * k).to_u64(), h: std.f32.ceil(tall * k).to_u64(), at: lo, k: k }
+    o.v = Vec.filled(o.w * o.h, 255)
+    o
+}
+/// One share of another, never less than it is.
+@inline fn part_of_all(a: u8, b: u8) -> u8 { ((a.to_u32() * b.to_u32() + 254) / 255).to_u8() }
+/// Of every cell along one side the first and the last pixel of a picture in it, last one not counted; nothing when it reaches out of the picture.
+fn cells_to(at: f32, k: f32, n: u64, from: f32, fine: f32, m: u64) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for c in 0..n {
+        let a = std.f32.floor((at + c.to_f32() / k - from) * fine + 0.01)
+        let b = std.f32.ceil((at + (c + 1).to_f32() / k - from) * fine - 0.01)
+        out.push(if a < 0.0 || b > m.to_f32() || b <= a { (0, 0) } else { (a.to_u32(), b.to_u32()) })
+    }
+    out
+}
+/// Lays a painted piece on it.
+fn Veil.cover(mut o: Veil, s: Shot) {
+    let xs = cells_to(o.at.x, o.k, o.w, s.x, s.k, s.w)
+    let ys = cells_to(o.at.y, o.k, o.h, s.y, s.k, s.h)
+    for y in 0..o.h {
+        if ys[y].1 == 0 { continue }
+        for x in 0..o.w {
+            let i = y * o.w + x
+            if xs[x].1 == 0 || o.v[i] == 0 { continue }
+            let least: u8 = 255
+            for v in ys[y].0.to_u64()..ys[y].1.to_u64() { for u in xs[x].0.to_u64()..xs[x].1.to_u64() {
+                let c = s.px[(v * s.w + u) * 4 + 3]
+                if c < least { least = c }
+            } }
+            if least > 0 { o.v[i] = part_of_all(o.v[i], 255 - least) }
+        }
+    }
+}
+/// What shows of every pixel of a picture, under this and under the paint of its own layer. Outside the canvas all of it does.
+fn Veil.over(o: Veil, own: Veil, s: Shot) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(s.w * s.h, 255)
+    let xs: Vec<u64> = []
+    for x in 0..s.w {
+        let c = (s.x + (x.to_f32() + 0.5) / s.k - o.at.x) * o.k
+        xs.push(if c < 0.0 || c >= o.w.to_f32() { o.w } else { c.to_u64() })
+    }
+    for y in 0..s.h {
+        let c = (s.y + (y.to_f32() + 0.5) / s.k - o.at.y) * o.k
+        if c < 0.0 || c >= o.h.to_f32() { continue }
+        let row = c.to_u64() * o.w
+        for x in 0..s.w { if xs[x] < o.w { out[y * s.w + x] = part_of_all(o.v[row + xs[x]], own.v[row + xs[x]]) } }
+    }
+    out
+}
+/// The layer under `own` is done: all of its paint together lies on what is below, as strong as the layer is.
+fn Veil.sink(mut o: Veil, own: Veil, op: f32) {
+    for i in 0..o.v.len() { if own.v[i] < 255 {
+        o.v[i] = part_of_all(o.v[i], std.f32.ceil(255.0 - op * (255 - own.v[i]).to_f32()).to_u8())
+    } }
+}
+
+/// A layer of the export: its objects, back to front, and what was written of each.
+struct Sheaf { l: u64 = 0, base: u64 = 0, clipped: bool = false, v: Vec<Piece> = [], settled: u64 = 0, said: Vec<Vec<u8>> = [], n: Vec<u64> = [], plain: Vec<bool> = [] }
+/// stage: 0 finds the objects, 1 writes them from the top down, 2 puts all together. at: the layer in hand, left: how many of its objects are still to come.
+pub struct Down { on: bool = false, stage: u64 = 0, at: u64 = 0, left: u64 = 0, fresh: bool = true, all: u64 = 0, done: u64 = 0, sheaves: Vec<Sheaf> = [], top: Veil = Veil {}, own: Veil = Veil {} }
+pub fn Down.part(d: Down) -> f32 { if d.stage == 0 { 0.0 } else { d.done.to_f32() / fmax(d.all.to_f32(), 1.0) } }
+
+/// The next bit of work of a plain SVG. False when a part of it could not be painted. When all is there `j.l` is past the last layer.
+fn App.down_step(a: App, mut j: SvgJob) -> bool needs { Host, std.tasks.Tasks } {
+    if !j.down.on {
+        j.down = Down { on: true }
+        for l in 0..a.doc.layers.len() {
+            if !a.doc.layers[l].clip { j.base = l }
+            if !a.goes(j, l) { continue }
+            let s = Sheaf { l: l, base: j.base, clipped: a.doc.layers[l].clip && j.base < l, v: a.pieces(l) }
+            if a.doc.layers[l].grain > 0 || a.burnt(l) {
+                s.v = whole_layer(s.v, a.doc.layers[l].items)
+                s.settled = s.v.len()
+            }
+            j.down.sheaves.push(move s)
+        }
+        return true
+    }
+    if j.down.stage == 0 {
+        // What a smudge took along can only be told by painting.
+        for z in 0..j.down.sheaves.len() { if j.down.sheaves[z].settled < j.down.sheaves[z].v.len() {
+            let v = std.mem.replace(mut j.down.sheaves[z].v, [])
+            let ok = a.settle_run(j.down.sheaves[z].l, mut v, j.down.sheaves[z].settled)
+            j.down.sheaves[z].v = move v
+            j.down.sheaves[z].settled += 1
+            return ok
+        } }
+        for s in mut j.down.sheaves {
+            s.said = Vec.filled(s.v.len(), [])
+            s.n = Vec.filled(s.v.len(), 0)
+            s.plain = Vec.filled(s.v.len(), false)
+            j.down.all += s.v.len()
+        }
+        j.down.stage = 1
+        j.down.at = j.down.sheaves.len()
+        j.down.left = 0
+        let rim = pt(a.doc.w * 0.1, a.doc.h * 0.1)
+        j.down.top = veil_over(a.doc.corner().sub(rim), a.doc.far().add(rim))
+        j.few.begin()
+        return true
+    }
+    if j.down.stage == 1 {
+        if j.down.left > 0 { return a.down_some(mut j) }
+        // One layer further down.
+        if j.down.at < j.down.sheaves.len() {
+            let l = j.down.sheaves[j.down.at].l
+            // Paint that mixes with what is under it hides nothing for sure.
+            if a.doc.layers[l].blend == 0 {
+                let own = std.mem.replace(mut j.down.own, Veil {})
+                j.down.top.sink(own, a.doc.layers[l].opacity)
+            }
+        }
+        if j.down.at == 0 {
+            j.down.stage = 2
+            j.down.top = Veil {}
+            j.down.own = Veil {}
+            return true
+        }
+        j.down.at -= 1
+        j.down.left = j.down.sheaves[j.down.at].v.len()
+        j.down.own = Veil { v: Vec.filled(j.down.top.v.len(), 255), ..j.down.top.clone() }
+        return true
+    }
+    for s in j.down.sheaves {
+        a.layer_head(mut j, s.l)
+        for i in 0..s.v.len() {
+            if s.v[i].gone { continue }
+            a.group_turn(mut j.o, mut j.grp, s.l, s.v[i].ids)
+            if s.plain[i] { a.put_item(mut j, s.v[i].ids[0], a.pool[s.v[i].ids[0]].sh) }
+            j.o.push_bytes(s.said[i])
+            j.count += s.n[i]
+        }
+        a.group_turn(mut j.o, mut j.grp, s.l, [])
+        j.o.push_str("</g>\n")
+    }
+    j.down = Down {}
+    j.l = a.doc.layers.len()
+    true
+}
+/// How many bytes of pictures may be in memory together. A stroke can be as large as the page, and an iPad has little room beside the drawing.
+const TOGETHER_BYTES: u64 = 60000000
+/// Whether a picture of `more` bytes can still come with those of `under`. The first always can.
+fn fits_beside(under: u64, more: u64) -> bool { under == 0 || under < UNDER_WAY && under + more <= TOGETHER_BYTES }
+/// About how many pixels wide and tall the picture of an object is, see svg_piece().
+fn App.piece_size(a: App, j: SvgJob, i: u64) -> (u64, u64) {
+    let rim = pt(a.doc.w * 0.1, a.doc.h * 0.1)
+    let wide = fmin(j.v[i].hi.x + 1.0, a.doc.x + a.doc.w + rim.x) - fmax(j.v[i].lo.x - 1.0, a.doc.x - rim.x)
+    let tall = fmin(j.v[i].hi.y + 1.0, a.doc.y + a.doc.h + rim.y) - fmax(j.v[i].lo.y - 1.0, a.doc.y - rim.y)
+    if wide < 0.5 || tall < 0.5 { return (0, 0) }
+    let k = fmin(a.scale_of(j, i), std.f32.sqrt(SHOT_MOST / (wide * tall)))
+    (std.f32.ceil(wide * k).to_u64(), std.f32.ceil(tall * k).to_u64())
+}
+/// How many pixels the chip may need room for in one go, all sizes of frames together. A pixel takes it some 16 bytes and more.
+const ROOM_DOTS: u64 = 3000000
+/// And how many all frames together: each is copied to where the app can read it, four bytes a pixel, and stays there until it is fetched.
+const FRAME_DOTS: u64 = 10000000
+/// The size of the frame a picture is painted in, or its tiles, as one number; see draws_go().
+fn frame_of(w: u64, h: u64) -> u64 {
+    let most: u64 = if w <= 2112 && h <= 2112 { 2112 } else { 2048 - TILE_RIM * 2 }
+    let a = ((if w < most { w } else { most }) + TILE_RIM * 2 + 255) / 256
+    let b = ((if h < most { h } else { most }) + TILE_RIM * 2 + 255) / 256
+    a * 100 + b
+}
+fn frame_dots(f: u64) -> u64 { (f / 100) * (f % 100) * 65536 }
+/// The next few objects from the top: painted together; then how much shows of each, one after the other; then written on every core.
+fn App.down_some(a: App, mut j: SvgJob) -> bool needs { Host, std.tasks.Tasks } {
+    let z = j.down.at
+    let l = j.down.sheaves[z].l
+    j.v = std.mem.replace(mut j.down.sheaves[z].v, [])
+    j.clipped = j.down.sheaves[z].clipped
+    j.base = j.down.sheaves[z].base
+    let v: Vec<GoingPiece> = []
+    let under: u64 = 0
+    let painted: u64 = 0
+    j.few.begin()
+    let take: Vec<(u64, u64)> = []
+    let kinds: Vec<u64> = []
+    let room: u64 = 0
+    let frames: u64 = 0
+    while j.down.left > 0 && painted < j.few.n && take.len() < 400 && under < UNDER_WAY {
+        let i = j.down.left - 1
+        if !j.v[i].gone {
+            let (wide, tall) = a.piece_size(j, i)
+            let f = frame_of(wide, tall)
+            let more = if kinds.contains(f) { 0 } else { frame_dots(f) }
+            if !fits_beside(under, wide * tall * 4) || room > 0 && room + more > ROOM_DOTS || frames > 0 && frames + frame_dots(f) > FRAME_DOTS { break }
+            if more > 0 { kinds.push(f) }
+            room += more
+            frames += frame_dots(f)
+            under += wide * tall * 4
+            if wide * tall > 0 { painted += 1 }
+            take.push((f, i))
+        }
+        j.down.left -= 1
+        j.down.done += 1
+    }
+    // Pictures of one size after each other: for every other size the chip needs new room to paint in, and what it had is only free again when it is
+    // done with it. In which order they are painted makes no difference to them.
+    take.sort_by { p, q => if p.0 < q.0 || p.0 == q.0 && p.1 > q.1 { Ordering.Less } else { if p == q { Ordering.Equal } else { Ordering.Greater } } }
+    for e in take {
+        let i = e.1
+        let q = a.svg_piece(mut j, l, i)
+        if q.plain {
+            j.down.sheaves[z].plain[i] = true
+            j.down.sheaves[z].n[i] = q.n
+            // It goes out as it is, but it hides what is under it. A small one is not worth the painting.
+            let lo = j.v[i].lo
+            let hi = j.v[i].hi
+            if (hi.x - lo.x) * (hi.y - lo.y) < 400.0 { continue }
+            q.on = true
+            q.s = a.shot_go(j.v[i].ids, lo.sub(pt(1.0, 1.0)), hi.add(pt(1.0, 1.0)), j.down.top.k, false, GLayer {})
+        } else { if !q.on {
+            j.down.sheaves[z].said[i] = q.text.clone()
+            j.down.sheaves[z].n[i] = q.n
+            continue
+        } }
+        v.push(move q)
+    }
+    // From here on from the top down again.
+    v.sort_by { p, q => if p.at > q.at { Ordering.Less } else { if p.at < q.at { Ordering.Greater } else { Ordering.Equal } } }
+    j.down.sheaves[z].v = std.mem.replace(mut j.v, [])
+    let ss: Vec<Shot> = []
+    let sees: Vec<Vec<u8>> = []
+    let cost: Vec<u64> = []
+    for q in v {
+        let s = landed(q.s)
+        let bad = s.bad
+        if q.was is .Some(g) {
+            let e = landed(g)
+            if e.bad { bad = true } else { if !bad { let _ = lay_over(mut s, e) } }
+        }
+        if q.by is .Some(g) {
+            let e = landed(g)
+            if e.bad { bad = true } else { if !bad { clip_shot(mut s, e) } }
+        }
+        if bad && !q.plain { return false }
+        sees.push(if q.plain || q.ink || j.d.all { [] } else { j.down.top.over(j.down.own, s) })
+        if q.style == "" && !bad { j.down.own.cover(s) }
+        cost.push(if q.plain { 1 } else { s.px.len() + 1 })
+        ss.push(move s)
+    }
+    let d = j.d
+    // First what there is to know of each. Then the pictures of those in one colour go, before room is taken for the outlines.
+    let known = std.tasks.par_map_dynamic(dealt(cost, std.tasks.Tasks.width()), 1, { hand =>
+        let out: Vec<(u64, Reading)> = []
+        for i in hand { if !v[i].plain { out.push((i, read_shot(ss[i], sees[i], d, v[i].ink))) } }
+        out
+    })
+    for h in known { for e in h { if !e.1.many || e.1.own { ss[e.0].px = [] } } }
+    for i in 0..v.len() { if v[i].plain { ss[i].px = [] } }
+    let place: Vec<(u64, u64)> = Vec.filled(v.len(), (0, 0))
+    for h in 0..known.len() { for k in 0..known[h].len() { place[known[h][k].0] = (h, k) } }
+    let hands = std.tasks.par_map_dynamic(dealt(cost, std.tasks.Tasks.width()), 1, { hand =>
+        let out: Vec<(u64, Vec<u8>, u64)> = []
+        for i in hand { if !v[i].plain {
+            let o = std.bytes.Bytes.new()
+            let q = known[place[i].0][place[i].1].1
+            let n = put_read(mut o, q, if q.many && !q.own { ss[i] } else { q.s }, sees[i], d, v[i].id, v[i].style)
+            out.push((i, std.bytes.Bytes.into_vec(move o), n))
+        } }
+        out
+    })
+    for h in hands { for e in h {
+        let i = v[e.0].at
+        let t = v[e.0].text.clone()
+        t.append_copy(e.1)
+        j.down.sheaves[z].said[i] = move t
+        j.down.sheaves[z].n[i] = v[e.0].n + e.2
+    } }
+    j.few.end()
+    true
+}

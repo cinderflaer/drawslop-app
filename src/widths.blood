@@ -1,0 +1,786 @@
+/// The width along a path as a few points of its own, apart from the path's nodes, and simplifying either one.
+/// Places are shares of the path's length, 0 at its start and 1 at its end, so nodes can come and go under them.
+namespace drawslop
+
+/// A width point: where along the path, and how wide (a factor of the brush size).
+@derive(Copy, std.Json)
+pub struct Wp { at: f32 = 0.0, w: f32 = 1.0 }
+/// Pen force, tilt and speed at a place, kept when the node that carried them is gone.
+@derive(Copy, std.Json)
+pub struct Fp { at: f32 = 0.0, f: f32 = -1.0, t: P = P {}, v: f32 = 0.0 }
+
+/// How far along the path everything lies, measured in small steps.
+pub struct Ruler { s: Vec<f32> = [], len: f32 = 0.0 }
+priv const NOTCH: u64 = 24
+pub fn ruler(q: Path) -> Ruler { rule_line(q.a, q.closed) }
+/// The same for a line that is not a path. Four notches at once; every number comes out as it would one by one.
+pub fn rule_line(v: [Anchor], closed: bool) -> Ruler {
+    let n = v.len()
+    let m = if n < 2 { 0 } else { if closed { n } else { n - 1 } }
+    let out = Ruler { s: Vec.with_capacity(m * NOTCH + 1) }
+    let l: f32 = 0.0
+    out.s.push(0.0)
+    if m == 0 {
+        out.len = 0.0000001
+        return out
+    }
+    let one = std.simd.f32x4.splat(1.0)
+    let three = std.simd.f32x4.splat(3.0)
+    let k0: [f32; 24] = [0.0; 24]
+    let k1: [f32; 24] = [0.0; 24]
+    let k2: [f32; 24] = [0.0; 24]
+    let k3: [f32; 24] = [0.0; 24]
+    for c in 0..6u64 {
+        let j = (c * 4).to_f32()
+        let t = std.simd.f32x4.from_array([j + 1.0, j + 2.0, j + 3.0, j + 4.0]).div(std.simd.f32x4.splat(NOTCH.to_f32()))
+        let r = one.sub(t)
+        r.mul(r).mul(r).store_slice(mut k0, c * 4)
+        three.mul(r).mul(r).mul(t).store_slice(mut k1, c * 4)
+        three.mul(r).mul(t).mul(t).store_slice(mut k2, c * 4)
+        t.mul(t).mul(t).store_slice(mut k3, c * 4)
+    }
+    let x: [f32; 25] = [0.0; 25]
+    let y: [f32; 25] = [0.0; 25]
+    let d: [f32; 24] = [0.0; 24]
+    for k in 0..m {
+        let a = v[k]
+        let b = v[if k + 1 < n { k + 1 } else { 0 }]
+        x[0] = a.p.x
+        y[0] = a.p.y
+        let ax = std.simd.f32x4.splat(a.p.x)
+        let ay = std.simd.f32x4.splat(a.p.y)
+        let bx = std.simd.f32x4.splat(a.o.x)
+        let by = std.simd.f32x4.splat(a.o.y)
+        let cx = std.simd.f32x4.splat(b.i.x)
+        let cy = std.simd.f32x4.splat(b.i.y)
+        let dx = std.simd.f32x4.splat(b.p.x)
+        let dy = std.simd.f32x4.splat(b.p.y)
+        for c in 0..6u64 {
+            let at = c * 4
+            let w0 = std.simd.f32x4.load_slice(k0, at)
+            let w1 = std.simd.f32x4.load_slice(k1, at)
+            let w2 = std.simd.f32x4.load_slice(k2, at)
+            let w3 = std.simd.f32x4.load_slice(k3, at)
+            ax.mul(w0).add(bx.mul(w1)).add(cx.mul(w2)).add(dx.mul(w3)).store_slice(mut x, at + 1)
+            ay.mul(w0).add(by.mul(w1)).add(cy.mul(w2)).add(dy.mul(w3)).store_slice(mut y, at + 1)
+        }
+        for c in 0..6u64 {
+            let at = c * 4
+            let ex = std.simd.f32x4.load_slice(x, at + 1).sub(std.simd.f32x4.load_slice(x, at))
+            let ey = std.simd.f32x4.load_slice(y, at + 1).sub(std.simd.f32x4.load_slice(y, at))
+            ex.mul(ex).add(ey.mul(ey)).sqrt().store_slice(mut d, at)
+        }
+        for e in d {
+            l += e
+            out.s.push(l)
+        }
+    }
+    out.len = fmax(l, 0.0000001)
+    out
+}
+/// The share of the length at part `t` of segment `k`.
+pub fn Ruler.at(r: Ruler, k: u64, t: f32) -> f32 {
+    let x = clampf(t, 0.0, 1.0) * NOTCH.to_f32()
+    let i = fmin(std.f32.floor(x), NOTCH.to_f32() - 1.0)
+    let j = k * NOTCH + i.to_u64()
+    if j + 1 >= r.s.len() { return 1.0 }
+    mixf(r.s[j], r.s[j + 1], x - i) / r.len
+}
+/// The segment and part where a share of the length lies.
+pub fn Ruler.find(r: Ruler, u: f32) -> (u64, f32) {
+    if r.s.len() < 2 { return (0, 0.0) }
+    let d = clampf(u, 0.0, 1.0) * r.len
+    let lo: u64 = 0
+    let hi = r.s.len() - 1
+    while hi - lo > 1 {
+        let m = (lo + hi) / 2
+        if r.s[m] <= d { lo = m } else { hi = m }
+    }
+    let t = if r.s[hi] > r.s[lo] { clampf((d - r.s[lo]) / (r.s[hi] - r.s[lo]), 0.0, 1.0) } else { 0.0 }
+    (lo / NOTCH, ((lo % NOTCH).to_f32() + t) / NOTCH.to_f32())
+}
+pub fn Path.marked(q: Path) -> bool { q.ws.len() + q.fs.len() > 0 }
+
+/// Neighbour `i + d` of a width point, going round on a closed path.
+@inline priv fn wp_near(v: [Wp], closed: bool, i: i64) -> Option<Wp> {
+    let n = v.len().to_i64()
+    if i >= 0 && i < n { return .Some(v[i.to_u64()]) }
+    if !closed { return .None }
+    if i < 0 { .Some(Wp { at: v[(i + n).to_u64()].at - 1.0, w: v[(i + n).to_u64()].w }) } else { .Some(Wp { at: v[(i - n).to_u64()].at + 1.0, w: v[(i - n).to_u64()].w }) }
+}
+priv fn wp_slope(v: [Wp], closed: bool, i: i64) -> f32 {
+    let e = wp_near(v, closed, i) ?? Wp {}
+    let l = wp_near(v, closed, i - 1)
+    let r = wp_near(v, closed, i + 1)
+    if l is .Some(a) {
+        let h0 = fmax(e.at - a.at, 0.0000001)
+        let d0 = (e.w - a.w) / h0
+        let .Some(b) = r else { return d0 }
+        let h1 = fmax(b.at - e.at, 0.0000001)
+        let d1 = (b.w - e.w) / h1
+        if d0 * d1 <= 0.0 { return 0.0 }
+        let g0 = 2.0 * h1 + h0
+        let g1 = h1 + 2.0 * h0
+        return (g0 + g1) / (g0 / d0 + g1 / d1)
+    }
+    if r is .Some(b) { return (b.w - e.w) / fmax(b.at - e.at, 0.0000001) }
+    0.0
+}
+/// The width between points: it eases from one to the next and never overshoots. Past the first and last point it stays level.
+pub fn width_in(v: [Wp], closed: bool, u: f32) -> f32 {
+    let n = v.len()
+    if n == 0 { return 1.0 }
+    if n == 1 { return v[0].w }
+    if !closed {
+        if u <= v[0].at { return v[0].w }
+        if u >= v[n - 1].at { return v[n - 1].w }
+    }
+    // The last point at or before u; -1 on a closed path is the last one, a round earlier.
+    let lo: u64 = 0
+    let hi = n
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if v[m].at <= u { lo = m + 1 } else { hi = m }
+    }
+    let i = lo.to_i64() - 1
+    let a = wp_near(v, closed, i) ?? v[0]
+    let b = wp_near(v, closed, i + 1) ?? v[n - 1]
+    let h = b.at - a.at
+    if h < 0.0000001 { return b.w }
+    let t = clampf((u - a.at) / h, 0.0, 1.0)
+    let r = 1.0 - t
+    let y = a.w * (1.0 + 2.0 * t) * r * r + b.w * (3.0 - 2.0 * t) * t * t + (wp_slope(v, closed, i) * t * r * r - wp_slope(v, closed, i + 1) * t * t * r) * h
+    fmax(y, 0.0)
+}
+/// Force, tilt and speed at a place, evenly between the kept ones.
+pub fn force_in(v: [Fp], u: f32) -> Fp {
+    let n = v.len()
+    if u <= v[0].at { return v[0] }
+    if u >= v[n - 1].at { return v[n - 1] }
+    let lo: u64 = 0
+    let hi = n - 1
+    while hi - lo > 1 {
+        let m = (lo + hi) / 2
+        if v[m].at <= u { lo = m } else { hi = m }
+    }
+    let a = v[lo]
+    let b = v[hi]
+    let t = clampf((u - a.at) / fmax(b.at - a.at, 0.0000001), 0.0, 1.0)
+    Fp { at: u, f: mix_force(a.f, b.f, t), t: a.t.mix(b.t, t), v: mixf(a.v, b.v, t) }
+}
+/// Puts a path's own width and force points on a sample at share `u`.
+pub fn dress(q: Path, u: f32, s: S) -> S { dressed(q.ws, q.fs, q.closed, u, s) }
+/// The same with the points already at hand.
+pub fn dressed(ws: [Wp], fs: [Fp], closed: bool, u: f32, s: S) -> S {
+    let out = s
+    if ws.len() > 0 { out.w = width_in(ws, closed, u) }
+    if fs.len() > 0 {
+        let e = force_in(fs, u)
+        out.f = e.f
+        out.t = e.t
+        out.v = e.v
+    }
+    out
+}
+/// Writes the profile onto the nodes too, for everything that only looks at nodes.
+pub fn bake(mut q: Path) {
+    if !q.marked() { return }
+    let r = ruler(q)
+    let n = q.a.len()
+    for k in 0..n {
+        let u = if k + 1 == n && !q.closed { 1.0 } else { r.at(k, 0.0) }
+        let s = dress(q, u, S { w: q.a[k].w, f: q.a[k].f, t: q.a[k].t, v: q.a[k].v })
+        q.a[k].w = s.w
+        q.a[k].f = s.f
+        q.a[k].t = s.t
+        q.a[k].v = s.v
+    }
+}
+/// The points of the stretch u0 .. u1 (which may pass the seam of a closed path), as shares of that stretch.
+pub fn marks_between(q: Path, u0: f32, u1: f32) -> (Vec<Wp>, Vec<Fp>) { marks_in(q.ws, q.fs, q.closed, u0, u1) }
+/// The same with the points already at hand.
+pub fn marks_in(vw: [Wp], vf: [Fp], closed: bool, u0: f32, u1: f32) -> (Vec<Wp>, Vec<Fp>) {
+    let ws: Vec<Wp> = []
+    let fs: Vec<Fp> = []
+    let len = fmax(u1 - u0, 0.0000001)
+    let edge = len * 0.00001
+    let round = u1 > 1.0 + edge || u0 < 0.0
+    if vw.len() > 0 {
+        ws.push(Wp { at: 0.0, w: width_in(vw, closed, turned_back(u0)) })
+        for go in 0..(if round { 2u64 } else { 1 }) { for e in vw {
+            let u = e.at + go.to_f32()
+            if u > u0 + edge && u < u1 - edge { ws.push(Wp { at: (u - u0) / len, w: e.w }) }
+        } }
+        ws.push(Wp { at: 1.0, w: width_in(vw, closed, turned_back(u1)) })
+    }
+    if vf.len() > 0 {
+        fs.push(Fp { at: 0.0, ..force_in(vf, turned_back(u0)) })
+        for go in 0..(if round { 2u64 } else { 1 }) { for e in vf {
+            let u = e.at + go.to_f32()
+            if u > u0 + edge && u < u1 - edge { fs.push(Fp { at: (u - u0) / len, ..e }) }
+        } }
+        fs.push(Fp { at: 1.0, ..force_in(vf, turned_back(u1)) })
+    }
+    (move ws, move fs)
+}
+priv fn turned_back(u: f32) -> f32 { if u > 1.0 { u - 1.0 } else { u } }
+/// Squeezes all places into `from` .. `from + part`.
+pub fn shift_marks(mut q: Path, from: f32, part: f32) {
+    for e in mut q.ws { e.at = from + e.at * part }
+    for e in mut q.fs { e.at = from + e.at * part }
+}
+/// A path whose widths and forces are all points of its own, exactly where its nodes are.
+pub fn own_marks(mut q: Path) {
+    let r = ruler(q)
+    let n = q.a.len()
+    let ws: Vec<Wp> = []
+    let fs: Vec<Fp> = []
+    for k in 0..n {
+        let u = if k + 1 == n && !q.closed { 1.0 } else { r.at(k, 0.0) }
+        ws.push(Wp { at: u, w: q.a[k].w })
+        fs.push(Fp { at: u, f: q.a[k].f, t: q.a[k].t, v: q.a[k].v })
+    }
+    if q.ws.len() == 0 { q.ws = move ws }
+    if q.fs.len() == 0 { q.fs = move fs }
+}
+
+// ---- What a brush makes of the width
+/// The drawn width factor of a stroke whose width still comes from the pen: textured brushes work it out in ways of their own.
+pub fn drawn_w(b: Brush, w: f32, f: f32) -> f32 {
+    if b.mode != MODE_DAB { return w }
+    if b.dab.ps is .Some(p) {
+        if p.size.c != 2 && p.size.c != 3 { return w }
+        let e = if f < 0.0 { clampf(w, 0.0, 1.0) } else { std.f32.pow(clampf(f, 0.0, 1.0), b.curve) }
+        return w * mixf(p.size.min, 1.0, e)
+    }
+    mixf(1.0, w, b.dab.p_size)
+}
+/// The brush for a path with width points of its own: they say how wide it is, and the pen no longer does.
+pub fn drawn_brush(b: Brush, q: Path) -> Brush {
+    let out = b
+    out.cut = cut_of(q)
+    if b.mode != MODE_DAB || q.ws.len() == 0 { return out }
+    if b.dab.ps is .Some(p) {
+        out.dab.ps = .Some(Ps { own: true, ..p })
+        return out
+    }
+    out.taper_in = b.taper_in * b.dab.p_size
+    out.taper_out = b.taper_out * b.dab.p_size
+    out.dab.p_size = 1.0
+    out
+}
+
+// ---- Leaving points out
+/// Takes away one point after the other, always the one that is missed least, and tells for each at what error it went.
+/// `cost` says how far off the result would be without point i, given who is next to whom (n means nobody). It is asked again for
+/// `near` neighbours on both sides whenever a point goes. Fixed points stay; so do the last `least`, and all that cost more than `stop`.
+priv fn peel(n: u64, fixed: Vec<bool>, closed: bool, least: u64, near: u64, stop: f32, cost: ([u64], [u64], u64) -> f32) -> Vec<f32> {
+    let never: f32 = 1.0e30
+    let out: Vec<f32> = Vec.filled(n, never)
+    if n == 0 { return out }
+    let prev: Vec<u64> = []
+    let next: Vec<u64> = []
+    for k in 0..n {
+        prev.push(if k > 0 { k - 1 } else { if closed { n - 1 } else { n } })
+        next.push(if k + 1 < n { k + 1 } else { if closed { 0 } else { n } })
+    }
+    let c: Vec<f32> = []
+    for k in 0..n { c.push(if fixed[k] || n <= least { never } else { cost(prev, next, k) }) }
+    // The lowest cost of every 64 points, so that finding the lowest of all stays quick on very long strokes.
+    let blocks = (n + 63) / 64
+    let low: Vec<f32> = Vec.filled(blocks, never)
+    for k in 0..n { low[k / 64] = fmin(low[k / 64], c[k]) }
+    let left = n
+    let env: f32 = 0.0
+    while left > least {
+        let b: u64 = 0
+        for j in 1..blocks { if low[j] < low[b] { b = j } }
+        if low[b] >= never || low[b] > stop { break }
+        let i = b * 64
+        while c[i] > low[b] { i += 1 }
+        env = fmax(env, c[i])
+        out[i] = env
+        c[i] = never
+        low[b] = block_low(c, b)
+        let p = prev[i]
+        let x = next[i]
+        if p < n { next[p] = x }
+        if x < n { prev[x] = p }
+        left -= 1
+        for side in 0..2u64 {
+            let k = if side == 0 { p } else { x }
+            for _ in 0..near {
+                if k >= n { break }
+                if !fixed[k] {
+                    c[k] = cost(prev, next, k)
+                    low[k / 64] = block_low(c, k / 64)
+                }
+                k = if side == 0 { prev[k] } else { next[k] }
+            }
+        }
+    }
+    out
+}
+priv fn block_low(c: [f32], b: u64) -> f32 {
+    let v: f32 = 1.0e30
+    let k = b * 64
+    while k < c.len() && k < b * 64 + 64 {
+        v = fmin(v, c[k])
+        k += 1
+    }
+    v
+}
+
+/// Everything needed to simplify one path by any amount, worked out once: moving a slider then only picks from it.
+pub struct Peeled {
+    q: Path = Path {}
+    // The line in fine steps (twice round when closed), and where each node lies in it
+    pts: Vec<P> = [], idx: Vec<u64> = [], one: u64 = 0
+    // Which way the path leaves and enters each node, whether it is a corner, and at what error the node goes
+    ahead: Vec<P> = [], back: Vec<P> = [], corner: Vec<bool> = [], cost: Vec<f32> = [], size: f32 = 0.0
+    // The width in fine steps, the points it needs, and at what error each of those goes
+    dense: Vec<Wp> = [], ws: Vec<Wp> = [], wcost: Vec<f32> = [], wmax: f32 = 0.0, wtol: f32 = 0.0
+}
+priv const SHARP: f32 = 0.87
+/// `b` is the brush the path is drawn with. Pass `nodes` false to look at the width only.
+pub fn peel_path(q: Path, b: Brush, nodes: bool) -> Peeled {
+    let out = Peeled { q: q.clone() }
+    peel_width(mut out, q, b)
+    if nodes { peel_nodes(mut out, q) }
+    out
+}
+priv fn peel_width(mut o: Peeled, q: Path, b: Brush) {
+    let n = q.a.len()
+    if n == 0 { return }
+    let r = ruler(q)
+    let m = q.segs()
+    if q.ws.len() > 0 {
+        let v = q.ws.clone()
+        let c = v.len()
+        for i in 0..c {
+            let to = if i + 1 < c { v[i + 1].at } else { if q.closed { v[0].at + 1.0 } else { v[i].at } }
+            for j in 0..8u64 {
+                if j > 0 && to <= v[i].at { break }
+                let u = turned_back(mixf(v[i].at, to, j.to_f32() / 8.0))
+                o.dense.push(Wp { at: u, w: width_in(v, q.closed, u) })
+            }
+        }
+        o.dense.sort_by { x, y => if x.at < y.at { Ordering.Less } else { if x.at > y.at { Ordering.Greater } else { Ordering.Equal } } }
+    } else {
+        for k in 0..m {
+            let flat = std.f32.abs(q.a[k].w - q.a[(k + 1) % n].w) < 0.0001 && std.f32.abs(q.a[k].f - q.a[(k + 1) % n].f) < 0.0001
+            let c: u64 = if flat { 2 } else { 8 }
+            for j in 0..c {
+                let t = j.to_f32() / c.to_f32()
+                let s = path_in(q, Ruler {}, k, t)
+                o.dense.push(Wp { at: r.at(k, t), w: drawn_w(b, s.w, s.f) })
+            }
+        }
+        if !q.closed { o.dense.push(Wp { at: 1.0, w: drawn_w(b, q.a[n - 1].w, q.a[n - 1].f) }) }
+    }
+    for e in o.dense { o.wmax = fmax(o.wmax, e.w) }
+    // A third of a pixel on either side is invisible; so is the tremor of a hand, a twenty-fifth of the width.
+    o.wtol = clampf(0.7 / fmax(b.size, 0.01), o.wmax * 0.04, o.wmax * 0.1)
+    let own = q.ws.len() > 0
+    let cand = if own { q.ws.clone() } else { straight_points(o.dense, o.wtol * 0.3) }
+    if !own {
+        // What lies between those is straight enough, so a few places on it stand for all of it, however long the stroke.
+        let few: Vec<Wp> = []
+        for i in 0..cand.len() {
+            few.push(cand[i])
+            if i + 1 < cand.len() { for j in 1..5u64 { few.push(Wp { at: mixf(cand[i].at, cand[i + 1].at, j.to_f32() / 5.0), w: mixf(cand[i].w, cand[i + 1].w, j.to_f32() / 5.0) }) } }
+        }
+        o.dense = move few
+    }
+    let c = cand.len()
+    let fixed: Vec<bool> = Vec.filled(c, false)
+    if !q.closed && c > 0 {
+        fixed[0] = true
+        fixed[c - 1] = true
+    }
+    let closed = q.closed
+    let cost = peel(c, fixed, closed, if closed { 1 } else { 2 }, 3, fmax(o.wmax * 0.37, o.wtol)) { prev, next, i => width_cost(o.dense, cand, closed, prev, next, i) }
+    if own {
+        o.ws = move cand
+        o.wcost = move cost
+        return
+    }
+    for i in 0..c { if cost[i] > o.wtol {
+        o.ws.push(cand[i])
+        o.wcost.push(cost[i])
+    } }
+}
+/// Points between which straight lines stay within `tol` of the width.
+priv fn straight_points(v: [Wp], tol: f32) -> Vec<Wp> {
+    let n = v.len()
+    let keep: Vec<bool> = Vec.filled(n, false)
+    keep[0] = true
+    keep[n - 1] = true
+    let todo: Vec<(u64, u64)> = [(0, n - 1)]
+    while (try todo.pop()).ok() is .Some(r) {
+        let far = tol
+        let at: u64 = 0
+        let a = v[r.0]
+        let b = v[r.1]
+        for k in r.0 + 1..r.1 {
+            let d = std.f32.abs(mixf(a.w, b.w, (v[k].at - a.at) / fmax(b.at - a.at, 0.0000001)) - v[k].w)
+            if d > far {
+                far = d
+                at = k
+            }
+        }
+        if at > 0 {
+            keep[at] = true
+            todo.push((r.0, at))
+            todo.push((at, r.1))
+        }
+    }
+    let out: Vec<Wp> = []
+    for k in 0..n { if keep[k] { out.push(v[k]) } }
+    out
+}
+/// The largest error in the width when point i is left out.
+priv fn width_cost(dense: [Wp], v: [Wp], closed: bool, prev: [u64], next: [u64], i: u64) -> f32 {
+    let n = v.len()
+    // Three points on both sides decide what the width does around the gap.
+    let line: [Wp; 6] = [Wp {}; 6]
+    let left: u64 = 0
+    let k = i
+    let off: f32 = 0.0
+    for _ in 0..3u64 {
+        let p = prev[k]
+        if p < n && p >= k { off -= 1.0 }
+        k = p
+        if k == i && closed {
+            p = prev[k]
+            if p >= k { off -= 1.0 }
+            k = p
+        }
+        if k >= n || k == i { break }
+        line[left] = Wp { at: v[k].at + off, w: v[k].w }
+        left += 1
+    }
+    if left > 1 {
+        let e = line[0]
+        line[0] = line[left - 1]
+        line[left - 1] = e
+    }
+    let m = left
+    k = i
+    off = 0.0
+    for _ in 0..3u64 {
+        let x = next[k]
+        if x <= k { off += 1.0 }
+        k = x
+        if k == i && closed {
+            x = next[k]
+            if x <= k { off += 1.0 }
+            k = x
+        }
+        if k >= n || k == i { break }
+        line[m] = Wp { at: v[k].at + off, w: v[k].w }
+        m += 1
+    }
+    if m == 0 { return 1.0e29 }
+    let near = line[0..m]
+    let lo = if left >= 3 { near[1].at } else { near[0].at }
+    let hi = if m - left >= 3 { near[m - 2].at } else { near[m - 1].at }
+    let worst: f32 = 0.0
+    for go in 0..(if closed { 3u64 } else { 1 }) {
+        let s: f32 = if closed { go.to_f32() - 1.0 } else { 0.0 }
+        let j = first_at(dense, lo - s)
+        while j < dense.len() && dense[j].at + s <= hi {
+            worst = fmax(worst, std.f32.abs(width_in(near, false, dense[j].at + s) - dense[j].w))
+            j += 1
+        }
+    }
+    worst
+}
+priv fn first_at(v: [Wp], u: f32) -> u64 {
+    let lo: u64 = 0
+    let hi = v.len()
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if v[m].at < u { lo = m + 1 } else { hi = m }
+    }
+    lo
+}
+priv fn peel_nodes(mut o: Peeled, q: Path) {
+    let n = q.a.len()
+    let m = q.segs()
+    if n < 3 { return }
+    let all: Vec<P> = []
+    for e in q.a {
+        all.push(e.p)
+        all.push(e.i)
+        all.push(e.o)
+    }
+    let bb = bounds([move all])
+    o.size = fmax(bb.0.dist(bb.1), 0.000001)
+    for k in 0..m {
+        let a = q.a[k]
+        let b = q.a[(k + 1) % n]
+        let c = clampf(flat_steps(a.p, a.o, b.i, b.p, o.size * 0.0002).to_f32(), 4.0, 40.0).to_u64()
+        o.idx.push(o.pts.len())
+        for j in 0..c { o.pts.push(cubic(a.p, a.o, b.i, b.p, j.to_f32() / c.to_f32())) }
+    }
+    o.one = o.pts.len()
+    if q.closed {
+        for k in 0..o.one { o.pts.push(o.pts[k]) }
+    } else {
+        o.idx.push(o.one)
+        o.pts.push(q.a[n - 1].p)
+    }
+    let tiny = o.size * 0.000001
+    for k in 0..n {
+        let e = q.a[k]
+        let u = pt(0.0, 0.0)
+        let v = pt(0.0, 0.0)
+        if q.closed || k + 1 < n {
+            let x = q.a[(k + 1) % n]
+            u = if e.o.dist(e.p) > tiny { e.o.sub(e.p) } else { if x.i.dist(e.p) > tiny { x.i.sub(e.p) } else { x.p.sub(e.p) } }
+        }
+        if q.closed || k > 0 {
+            let x = q.a[(k + n - 1) % n]
+            v = if e.i.dist(e.p) > tiny { e.i.sub(e.p) } else { if x.o.dist(e.p) > tiny { x.o.sub(e.p) } else { x.p.sub(e.p) } }
+        }
+        u = u.unit()
+        v = v.unit()
+        if u.len() < 0.5 { u = v.mul(-1.0) }
+        if v.len() < 0.5 { v = u.mul(-1.0) }
+        let sharp = 0.0 - u.dot(v) < SHARP
+        if !sharp && 0.0 - u.dot(v) < 0.9999 {
+            // A gentle turn between two straight pieces is a bend, not a corner.
+            u = u.sub(v).unit()
+            v = u.mul(-1.0)
+        }
+        o.ahead.push(u)
+        o.back.push(v)
+        o.corner.push(sharp && (q.closed || (k > 0 && k + 1 < n)))
+    }
+    let fixed: Vec<bool> = Vec.filled(n, false)
+    fixed[0] = true
+    if !q.closed { fixed[n - 1] = true }
+    let cost = node_costs(o, fixed)
+    o.cost = move cost
+}
+priv fn node_costs(o: Peeled, fixed: Vec<bool>) -> Vec<f32> {
+    peel(o.q.a.len(), fixed, o.q.closed, if o.q.closed { 3 } else { 2 }, 1, o.node_tol(1.0)) { prev, next, i =>
+        let e = span_guess(o, prev[i], next[i])
+        // Leaving out a corner shows far more than a bend that runs a little differently.
+        if o.corner[i] { e * 6.0 } else { e }
+    }
+}
+/// The curve that replaces everything between two nodes, and how far off it is.
+priv fn span_of(o: Peeled, from: u64, to: u64, rounds: u64) -> (P, P, f32) {
+    let a = o.idx[from]
+    let b = o.idx[to] + (if to <= from { o.one } else { 0 })
+    span_curve(o.pts[a..b + 1], o.ahead[from], o.back[to], rounds)
+}
+/// How far off it would be, from at most a hundred places along it.
+priv fn span_guess(o: Peeled, from: u64, to: u64) -> f32 {
+    let a = o.idx[from]
+    let b = o.idx[to] + (if to <= from { o.one } else { 0 })
+    if b - a <= 100 { return span_curve(o.pts[a..b + 1], o.ahead[from], o.back[to], 4).2 }
+    let v: Vec<P> = []
+    for k in 0..=100u64 { v.push(o.pts[a + (b - a) * k / 100]) }
+    span_curve(v, o.ahead[from], o.back[to], 4).2
+}
+/// How far off the line may be at a slider's amount.
+pub fn Peeled.node_tol(o: Peeled, amount: f32) -> f32 { o.size * 0.0003 * std.f32.pow(600.0, clampf(amount, 0.0, 1.0)) }
+pub fn Peeled.width_tol(o: Peeled, amount: f32) -> f32 { o.wtol * std.f32.pow(fmax(o.wmax * 0.36 / fmax(o.wtol, 0.000001), 1.0), clampf(amount, 0.0, 1.0)) }
+/// The path with fewer nodes and fewer width points. Amounts run from 0, nothing changes, to 1, as simple as can be. Neither touches the other.
+pub fn Peeled.at(o: Peeled, nodes: f32, widths: f32) -> Path {
+    if nodes <= 0.0 && widths <= 0.0 { return o.q.clone() }
+    let out = o.q.clone()
+    if o.dense.len() > 0 { out.ws = if widths > 0.0 { fewer_widths(o, o.width_tol(widths)) } else { o.ws.clone() } }
+    if nodes > 0.0 && o.cost.len() > 0 { fewer_nodes(mut out, o, o.node_tol(nodes)) }
+    bake(mut out)
+    out
+}
+priv fn fewer_widths(o: Peeled, tol: f32) -> Vec<Wp> {
+    let v: Vec<Wp> = []
+    for i in 0..o.ws.len() { if o.wcost[i] > tol { v.push(o.ws[i]) } }
+    if v.len() == o.ws.len() || v.len() == 0 { return v }
+    // The points that stay move to where the whole profile is met best. The ends of an open stroke stay, so tapers do too.
+    let best = v.clone()
+    let least = width_misfit(o, v)
+    let n = v.len()
+    for _ in 0..8u64 {
+        let up: Vec<f32> = Vec.filled(n, 0.0)
+        let by: Vec<f32> = Vec.filled(n, 0.000001)
+        for k in 0..o.dense.len() {
+            let e = o.dense[k]
+            let far = (if k + 1 < o.dense.len() { o.dense[k + 1].at } else { e.at }) - (if k > 0 { o.dense[k - 1].at } else { e.at })
+            let miss = e.w - width_in(v, o.q.closed, e.at)
+            let i = first_at(v, e.at)
+            let l = if i > 0 { i - 1 } else { n - 1 }
+            let h = i % n
+            if i == 0 && !o.q.closed { l = 0 }
+            if i == n && !o.q.closed { h = n - 1 }
+            let a = v[l].at - (if l > h || (i == 0 && o.q.closed) { 1.0 } else { 0.0 })
+            let b = v[h].at
+            let u = if i == n && o.q.closed { e.at - 1.0 } else { e.at }
+            let t = if b > a { clampf((u - a) / (b - a), 0.0, 1.0) } else { 0.5 }
+            up[l] += miss * (1.0 - t) * far
+            by[l] += (1.0 - t) * far
+            up[h] += miss * t * far
+            by[h] += t * far
+        }
+        for i in 0..n { if o.q.closed || (i > 0 && i + 1 < n) { v[i].w = fmax(v[i].w + up[i] / by[i], 0.0) } }
+        let now = width_misfit(o, v)
+        if now < least {
+            least = now
+            best = v.clone()
+        } else { break }
+    }
+    best
+}
+/// Mean square error, with the largest one counted in.
+priv fn width_misfit(o: Peeled, v: [Wp]) -> f32 {
+    let sum: f32 = 0.0
+    let worst: f32 = 0.0
+    for e in o.dense {
+        let d = width_in(v, o.q.closed, e.at) - e.w
+        sum += d * d
+        worst = fmax(worst, d * d)
+    }
+    sum / o.dense.len().to_f32() + worst * 0.3
+}
+priv fn fewer_nodes(mut out: Path, o: Peeled, tol: f32) {
+    let q = o.q.clone()
+    let n = q.a.len()
+    let left: Vec<u64> = []
+    for k in 0..n { if o.cost[k] > tol { left.push(k) } }
+    let m = left.len()
+    if m == n { return }
+    if q.fs.len() == 0 { out.fs = force_points(q) }
+    let v: Vec<Anchor> = []
+    for k in left { v.push(q.a[k]) }
+    for i in 0..m {
+        if i + 1 == m && !q.closed { break }
+        let a = left[i]
+        let j = (i + 1) % m
+        let b = left[j]
+        if b == a + 1 || (j == 0 && a + 1 == n && b == 0) { continue }
+        let c = span_of(o, a, b, 14)
+        v[i].o = c.0
+        v[j].i = c.1
+    }
+    for i in 0..m {
+        let e = v[i]
+        v[i].smooth = !o.corner[left[i]] && e.o.dist(e.p) > 0.0 && e.i.dist(e.p) > 0.0 && 0.0 - e.o.sub(e.p).unit().dot(e.i.sub(e.p).unit()) > 0.9995
+    }
+    out.a = move v
+}
+/// The force, tilt and speed of the nodes as few points, for a path that is about to lose nodes. Empty when nothing was recorded.
+priv fn force_points(q: Path) -> Vec<Fp> {
+    let some = false
+    for e in q.a { if e.f >= 0.0 || e.t.len() > 0.0 || e.v > 0.0 { some = true } }
+    if !some { return [] }
+    let r = ruler(q)
+    let v: Vec<Fp> = []
+    for k in 0..q.segs() { for j in 0..4u64 {
+        let s = path_in(q, Ruler {}, k, j.to_f32() / 4.0)
+        v.push(Fp { at: r.at(k, j.to_f32() / 4.0), f: s.f, t: s.t, v: s.v })
+    } }
+    let z = q.a[if q.closed { 0 } else { q.a.len() - 1 }]
+    v.push(Fp { at: 1.0, f: z.f, t: z.t, v: z.v })
+    let n = v.len()
+    let keep: Vec<bool> = Vec.filled(n, false)
+    keep[0] = true
+    keep[n - 1] = true
+    let todo: Vec<(u64, u64)> = [(0, n - 1)]
+    while (try todo.pop()).ok() is .Some(g) {
+        let far: f32 = 0.006
+        let at: u64 = 0
+        for k in g.0 + 1..g.1 {
+            let e = force_in([v[g.0], v[g.1]], v[k].at)
+            let d = fmax(fmax(std.f32.abs(e.f - v[k].f), e.t.dist(v[k].t)), std.f32.abs(e.v - v[k].v) * 0.5)
+            if d > far {
+                far = d
+                at = k
+            }
+        }
+        if at > 0 {
+            keep[at] = true
+            todo.push((g.0, at))
+            todo.push((at, g.1))
+        }
+    }
+    let out: Vec<Fp> = []
+    for k in 0..n { if keep[k] { out.push(v[k]) } }
+    out
+}
+/// The width points that matter: the ones the width cannot do without.
+pub fn width_points(q: Path, b: Brush) -> Vec<Wp> { if q.ws.len() > 0 { q.ws.clone() } else { peel_path(q, b, false).ws.clone() } }
+
+// ---- Changing the width by hand
+/// The profile with the width at `u` made `to`. With `on` that point moves; otherwise the points on both sides do, each by how close it is.
+/// `reach`: points this close to a moved one are the same place to the hand, and come along.
+pub fn pull_width(v: Vec<Wp>, closed: bool, u: f32, on: Option<u64>, to: f32, most: f32, reach: f32) -> Vec<Wp> {
+    let n = v.len()
+    if n == 0 { return [Wp { at: u, w: clampf(to, 0.0, most) }] }
+    let share: Vec<f32> = Vec.filled(n, 0.0)
+    let at = u
+    if on is .Some(i) {
+        share[i] = 1.0
+        at = v[i].at
+    } else {
+        let i = first_at(v, u)
+        if !closed && i == 0 { share[0] = 1.0 } else { if !closed && i == n { share[n - 1] = 1.0 } else {
+            let l = if i > 0 { i - 1 } else { n - 1 }
+            let h = i % n
+            let a = v[l].at - (if i == 0 { 1.0 } else { 0.0 })
+            let b = v[h].at + (if i == n { 1.0 } else { 0.0 })
+            let t = if b > a { clampf((u - a) / (b - a), 0.0, 1.0) } else { 0.5 }
+            share[l] = 1.0 - t * t * (3.0 - 2.0 * t)
+            share[h] = fmax(share[h], t * t * (3.0 - 2.0 * t))
+            if l == h { share[l] = 1.0 }
+        } }
+    }
+    if reach > 0.0 { for k in 0..n {
+        let d = std.f32.abs(v[k].at - at)
+        if closed { d = fmin(d, 1.0 - d) }
+        if d < reach {
+            let e = 1.0 - (d / reach) * (d / reach)
+            share[k] = fmax(share[k], e * e)
+        }
+    } }
+    let want = clampf(to, 0.0, most)
+    let now = width_in(v, closed, u)
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    let way = want - now
+    if std.f32.abs(way) < 0.000001 { return v.clone() }
+    // How hard to pull so that the place under the pen lands exactly where the pen is.
+    for _ in 0..12u64 {
+        let w = width_in(pulled(v, share, way * hi, most), closed, u)
+        if (way > 0.0 && w >= want) || (way < 0.0 && w <= want) { break }
+        hi *= 2.0
+    }
+    for _ in 0..26u64 {
+        let k = (lo + hi) * 0.5
+        let w = width_in(pulled(v, share, way * k, most), closed, u)
+        if (way > 0.0 && w >= want) || (way < 0.0 && w <= want) { hi = k } else { lo = k }
+    }
+    pulled(v, share, way * hi, most)
+}
+priv fn pulled(v: [Wp], share: [f32], by: f32, most: f32) -> Vec<Wp> {
+    let out: Vec<Wp> = []
+    for k in 0..v.len() { out.push(Wp { at: v[k].at, w: if share[k] > 0.0 { clampf(v[k].w + by * share[k], 0.0, fmax(most, v[k].w)) } else { v[k].w } }) }
+    out
+}
+/// One more width point at `u`. The width stays as it was. Returns which one it is.
+pub fn add_width(mut v: Vec<Wp>, closed: bool, u: f32) -> u64 {
+    let w = width_in(v, closed, u)
+    let i = first_at(v, u)
+    v.insert(i, Wp { at: u, w: w }) ?? ()
+    i
+}
+/// What is drawn at a share of the length.
+pub fn path_at_share(q: Path, u: f32) -> S {
+    let r = ruler(q)
+    let e = r.find(u)
+    path_in(q, r, e.0, e.1)
+}

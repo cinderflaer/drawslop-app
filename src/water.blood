@@ -1,0 +1,1378 @@
+/// Live watercolour. Strokes stay outlines; what flows is the colour inside them.
+///
+/// Wet strokes that follow each other on a layer share one pool: a grid over the canvas that holds how much
+/// paint lies where, which colour it has, where the paper is wet and how lively the water still is.
+/// Colour only moves through wet paper, and only while the water is lively, about two seconds, as in Fresco.
+namespace drawslop
+
+/// Paint and water on a grid. Cells are `cell` canvas units wide; x, y is the grid's corner in cells.
+pub struct Pool {
+    cell: f32 = 2.4, x: i64 = 0, y: i64 = 0, w: u64 = 0, h: u64 = 0
+    // Per cell: three pigment amounts and the density they belong to.
+    c: Vec<f32> = []
+    wet: Vec<f32> = []
+    lively: Vec<f32> = []
+    // How easily water runs here: fibres of the paper, fixed to the canvas; 0 where it has never been wet
+    ease: Vec<f32> = []
+    // Where something still moves, in cells of this grid.
+    ax: u64 = 0, ay: u64 = 0, bx: u64 = 0, by: u64 = 0
+    left: u64 = 0          // ticks until it has settled
+    // Per row, from where to where paint has changed since its picture was last made
+    from: Vec<u64> = [], to: Vec<u64> = []
+}
+/// Ticks are 1/60 s. After this many without a new stroke nothing visible moves any more.
+pub const SETTLE: u64 = 180
+/// How much of the paint below still counts against fresh paint, and how dense paint can get.
+const UNDER: f32 = 1.85
+const THICK: f32 = 6.0
+/// So many ticks may wait for a pool that is on the other thread.
+const BEHIND: u64 = 3
+/// Rounds of spreading in one tick.
+const ROUNDS: u64 = 3
+/// How much liveliness is left after one tick.
+const FADE: f32 = 0.978
+
+/// Colours mix as pigments do: blue and yellow make green. Fitted to 25 pairs painted wet into wet in Fresco,
+/// which it meets within 4.4 of 255 on average (a plain average misses the greens).
+const PIG_POW: f32 = 0.37053
+const PIG_GAMMA: f32 = 2.2
+const PIG: [f32; 9] = [
+    0.77191, 0.23004, -0.00195,
+    0.00718, 0.87885, 0.11396,
+    0.01094, -0.02390, 1.01297
+]
+const PIG_BACK: [f32; 9] = [
+    1.29806, -0.33867, 0.04060,
+    -0.00877, 1.13666, -0.12790,
+    -0.01422, 0.03048, 0.98374
+]
+@inline fn keep_sign(v: f32, e: f32) -> f32 { if v < 0.0 { 0.0 - std.f32.pow(0.0 - v, e) } else { std.f32.pow(v, e) } }
+pub fn to_pig(c: Col) -> [f32; 3] {
+    let l: [f32; 3] = [std.f32.pow(clampf(c.r, 0.0, 1.0), PIG_GAMMA), std.f32.pow(clampf(c.g, 0.0, 1.0), PIG_GAMMA), std.f32.pow(clampf(c.b, 0.0, 1.0), PIG_GAMMA)]
+    let o: [f32; 3] = [0.0, 0.0, 0.0]
+    for i in 0..3u64 { o[i] = keep_sign(PIG[i * 3] * l[0] + PIG[i * 3 + 1] * l[1] + PIG[i * 3 + 2] * l[2], PIG_POW) }
+    o
+}
+pub fn from_pig(v: [f32; 3]) -> Col {
+    let l: [f32; 3] = [keep_sign(v[0], 1.0 / PIG_POW), keep_sign(v[1], 1.0 / PIG_POW), keep_sign(v[2], 1.0 / PIG_POW)]
+    let o: [f32; 3] = [0.0, 0.0, 0.0]
+    for i in 0..3u64 { o[i] = std.f32.pow(clampf(PIG_BACK[i * 3] * l[0] + PIG_BACK[i * 3 + 1] * l[1] + PIG_BACK[i * 3 + 2] * l[2], 0.0, 1.0), 1.0 / PIG_GAMMA) }
+    Col { r: o[0], g: o[1], b: o[2] }
+}
+/// The same as tables, for whole pictures.
+pub struct Pig { up: Vec<f32> = [], out: Vec<u8> = [] }
+pub fn pig_table() -> Pig {
+    let o = Pig {}
+    for i in 0..4097u64 { o.up.push(std.f32.pow(i.to_f32() / 4096.0, 1.0 / PIG_POW)) }
+    for i in 0..16385u64 { o.out.push(byte(std.f32.pow(i.to_f32() / 16384.0, 1.0 / PIG_GAMMA))) }
+    o
+}
+
+/// Where a grid has to lie to hold a box of canvas as well: its corner and its size, or a size of 0 when it does so already.
+fn grid_for(x: i64, y: i64, w: u64, h: u64, cell: f32, lo: P, hi: P, ahead: bool) -> [i64; 4] {
+    let step: i64 = 48
+    let x0 = div_down(std.f32.floor(lo.x / cell).to_i64() - 2, step) * step
+    let y0 = div_down(std.f32.floor(lo.y / cell).to_i64() - 2, step) * step
+    let x1 = (div_down(std.f32.ceil(hi.x / cell).to_i64() + 2, step) + 1) * step
+    let y1 = (div_down(std.f32.ceil(hi.y / cell).to_i64() + 2, step) + 1) * step
+    if w > 0 {
+        if x0 >= x && y0 >= y && x1 <= x + w.to_i64() && y1 <= y + h.to_i64() { return [0, 0, 0, 0] }
+        let mx = if ahead { (w.to_i64() / 4 / step + 1) * step } else { 0i64 }
+        let my = if ahead { (h.to_i64() / 4 / step + 1) * step } else { 0i64 }
+        x0 = if x0 < x { x0 - mx } else { x }
+        y0 = if y0 < y { y0 - my } else { y }
+        x1 = if x1 > x + w.to_i64() { x1 + mx } else { x + w.to_i64() }
+        y1 = if y1 > y + h.to_i64() { y1 + my } else { y + h.to_i64() }
+    }
+    [x0, y0, x1 - x0, y1 - y0]
+}
+/// Room for a box of canvas, keeping what is there. Sides grow in steps so drawing on doesn't copy each time.
+/// How large the grid is makes no difference to the picture: water only moves through wet cells, and those lie two cells or more from its edge.
+/// Steps are even, because the pairs that trade water are counted from the edge.
+pub fn Pool.fit(mut q: Pool, lo: P, hi: P) { q.fit_on(lo, hi, false) }
+/// The same; `ahead` leaves room for more on the side that was too small.
+pub fn Pool.fit_on(mut q: Pool, lo: P, hi: P, ahead: bool) {
+    let g = grid_for(q.x, q.y, q.w, q.h, q.cell, lo, hi, ahead)
+    if g[2] == 0 { return }
+    let x0 = g[0]
+    let y0 = g[1]
+    let x1 = g[0] + g[2]
+    let y1 = g[1] + g[3]
+    let w = (x1 - x0).to_u64()
+    let h = (y1 - y0).to_u64()
+    let c: Vec<f32> = Vec.filled(w * h * 4, 0.0)
+    let wet: Vec<f32> = Vec.filled(w * h, 0.0)
+    let lively: Vec<f32> = Vec.filled(w * h, 0.0)
+    let dx = (q.x - x0).to_u64()
+    let dy = (q.y - y0).to_u64()
+    let was_w = q.w
+    let was_h = q.h
+    if q.w > 0 {
+        for j in 0..q.h {
+            let a = j * q.w
+            let b = (j + dy) * w + dx
+            for i in 0..q.w {
+                wet[b + i] = q.wet[a + i]
+                lively[b + i] = q.lively[a + i]
+            }
+            for i in 0..q.w * 4 { c[b * 4 + i] = q.c[a * 4 + i] }
+        }
+        q.ax += dx
+        q.bx += dx
+        q.ay += dy
+        q.by += dy
+    }
+    q.x = x0
+    q.y = y0
+    q.w = w
+    q.h = h
+    // What changed since the last picture is still that; what is new is empty.
+    let from: Vec<u64> = Vec.filled(h, if was_w > 0 { w } else { 0 })
+    let to: Vec<u64> = Vec.filled(h, if was_w > 0 { 0 } else { w })
+    if was_w > 0 { for j in 0..was_h { if q.from[j] < q.to[j] {
+        from[j + dy] = q.from[j] + dx
+        to[j + dy] = q.to[j] + dx
+    } } }
+    q.from = move from
+    q.to = move to
+    q.c = move c
+    q.wet = move wet
+    q.lively = move lively
+    // Worked out when a cell gets wet: it is a lot of work, and dry paper has no use for it.
+    let ease: Vec<f32> = Vec.filled(w * h, 0.0)
+    if was_w > 0 { for j in 0..was_h {
+        let a = j * was_w
+        let b = (j + dy) * w + dx
+        for i in 0..was_w { ease[b + i] = q.ease[a + i] }
+    } }
+    q.ease = move ease
+}
+/// Cells of the size this brush needs: wide washes flow on a coarse grid, which is far less work.
+/// A pool only ever gets finer, by halves, when a smaller brush joins in.
+pub fn cell_for(size: f32, doc: f32) -> f32 {
+    let c = clampf(doc / 1000.0, 1.0, 8.0)
+    let k: u64 = 0
+    while k < 3 && c * 2.0 <= size / CELLS {
+        c *= 2.0
+        k += 1
+    }
+    c
+}
+const CELLS: f32 = 20.0
+pub fn Pool.halve(mut q: Pool) {
+    let n = Pool { cell: q.cell * 0.5, x: q.x * 2, y: q.y * 2, w: q.w * 2, h: q.h * 2, ax: q.ax * 2, ay: q.ay * 2, bx: q.bx * 2, by: q.by * 2, left: q.left }
+    let count = n.w * n.h
+    n.from = Vec.filled(n.h, 0)
+    n.to = Vec.filled(n.h, n.w)
+    n.c = Vec.filled(count * 4, 0.0)
+    n.wet = Vec.filled(count, 0.0)
+    n.lively = Vec.filled(count, 0.0)
+    n.ease = Vec.filled(count, 0.0)
+    for j in 0..n.h { for i in 0..n.w {
+        let a = (j / 2) * q.w + i / 2
+        let b = j * n.w + i
+        n.wet[b] = q.wet[a]
+        n.lively[b] = q.lively[a]
+        if n.wet[b] > 0.0 { n.ease[b] = fibre(n.x + i.to_i64(), n.y + j.to_i64()) }
+        for k in 0..4u64 { n.c[b * 4 + k] = q.c[a * 4 + k] }
+    } }
+    q = move n
+}
+/// Gets the pool ready for a brush of this size.
+pub fn Pool.suit(mut q: Pool, size: f32, doc: f32) {
+    let c = cell_for(size, doc)
+    if q.w == 0 { q.cell = c }
+    while q.cell > c * 1.5 { q.halve() }
+}
+fn div_down(a: i64, b: i64) -> i64 { if a >= 0 { a / b } else { 0 - ((0 - a + b - 1) / b) } }
+
+/// A stroke on its way into the pool. `seen` remembers where along the stroke each cell was last under the brush,
+/// so one pass lays an even coat and only going over it again adds more.
+pub struct Wash { seen: Vec<f32> = [], x: i64 = 0, y: i64 = 0, w: u64 = 0, h: u64 = 0, s: f32 = 0.0, at: u64 = 0 }
+/// Room for these cells of the canvas. Only as large as the stroke itself: with mirror images each has its own, and the pool holds all of them.
+pub fn Wash.fit(mut o: Wash, x0: i64, y0: i64, x1: i64, y1: i64) {
+    let ox = o.x + o.w.to_i64()
+    let oy = o.y + o.h.to_i64()
+    if o.w > 0 && x0 >= o.x && y0 >= o.y && x1 <= ox && y1 <= oy { return }
+    let mx = o.w.to_i64() / 2 + 24
+    let my = o.h.to_i64() / 2 + 24
+    let nx = if o.w == 0 || x0 < o.x { x0 - mx } else { o.x }
+    let ny = if o.w == 0 || y0 < o.y { y0 - my } else { o.y }
+    let w = ((if o.w == 0 || x1 > ox { x1 + mx } else { ox }) - nx).to_u64()
+    let h = ((if o.w == 0 || y1 > oy { y1 + my } else { oy }) - ny).to_u64()
+    let n: Vec<f32> = Vec.filled(w * h, -1.0e9)
+    if o.w > 0 {
+        let dx = (o.x - nx).to_u64()
+        let dy = (o.y - ny).to_u64()
+        for j in 0..o.h {
+            let a = j * o.w
+            let b = (j + dy) * w + dx
+            for i in 0..o.w { n[b + i] = o.seen[a + i] }
+        }
+    }
+    o.seen = move n
+    o.x = nx
+    o.y = ny
+    o.w = w
+    o.h = h
+}
+/// How dense one pass is at a given pressure (0..1).
+pub fn coat(force: f32, flow: f32) -> f32 { (0.72 + 2.6 * clampf(force, 0.0, 1.0)) * flow }
+
+/// Lays paint along one straight piece of a stroke, from a to b.
+pub fn Pool.lay(mut q: Pool, mut o: Wash, a: R, b: R, col: Col, water: f32, flow: f32, size: f32) {
+    let big = fmax(a.h, b.h)
+    q.fit(pt(fmin(a.p.x, b.p.x) - big, fmin(a.p.y, b.p.y) - big), pt(fmax(a.p.x, b.p.x) + big, fmax(a.p.y, b.p.y) + big))
+    let pig = to_pig(col)
+    let pr = pig[0]
+    let pg = pig[1]
+    let pb = pig[2]
+    let ab = b.p.sub(a.p)
+    let l2 = fmax(ab.dot(ab), 1.0e-9)
+    // A cell counts as soon as the outline touches it: the outline cuts the edge, not the grid.
+    let slack = q.cell * 0.75
+    let i0 = clampf(std.f32.floor((fmin(a.p.x, b.p.x) - big - slack) / q.cell) - q.x.to_f32(), 0.0, (q.w - 1).to_f32()).to_u64()
+    let i1 = clampf(std.f32.ceil((fmax(a.p.x, b.p.x) + big + slack) / q.cell) - q.x.to_f32(), 0.0, (q.w - 1).to_f32()).to_u64()
+    let j0 = clampf(std.f32.floor((fmin(a.p.y, b.p.y) - big - slack) / q.cell) - q.y.to_f32(), 0.0, (q.h - 1).to_f32()).to_u64()
+    let j1 = clampf(std.f32.ceil((fmax(a.p.y, b.p.y) + big + slack) / q.cell) - q.y.to_f32(), 0.0, (q.h - 1).to_f32()).to_u64()
+    o.fit(q.x + i0.to_i64(), q.y + j0.to_i64(), q.x + i1.to_i64() + 1, q.y + j1.to_i64() + 1)
+    let sx = (q.x + i0.to_i64() - o.x).to_u64()
+    let sy = (q.y + j0.to_i64() - o.y).to_u64()
+    for j in j0..=j1 { for i in i0..=i1 {
+        let p = pt((q.x.to_f32() + i.to_f32() + 0.5) * q.cell, (q.y.to_f32() + j.to_f32() + 0.5) * q.cell)
+        let t = clampf(p.sub(a.p).dot(ab) / l2, 0.0, 1.0)
+        let d = p.dist(a.p.mix(b.p, t))
+        if d > mixf(a.h, b.h, t) + slack { continue }
+        let k = j * q.w + i
+        let s = mixf(a.s, b.s, t)
+        let e = (j - j0 + sy) * o.w + i - i0 + sx
+        let was = o.seen[e]
+        o.seen[e] = s
+        q.wet[k] = 1.0
+        if q.ease[k] == 0.0 { q.ease[k] = fibre(q.x + i.to_i64(), q.y + j.to_i64()) }
+        q.lively[k] = fmax(q.lively[k], water)
+        if s - was < size * 1.15 { continue }
+        let m = coat(mixf(a.f, b.f, t), flow)
+        // Fresh paint takes its full share however thick the paint below is; together they only get so dense.
+        let old = q.c[k * 4 + 3]
+        let under = fmin(old * UNDER, m * UNDER)
+        let all = fmin(old + m, THICK)
+        let y = if old > 0.0001 { under / old } else { 0.0 }
+        let z = all / (under + m)
+        q.c[k * 4] = (q.c[k * 4] * y + pr * m) * z
+        q.c[k * 4 + 1] = (q.c[k * 4 + 1] * y + pg * m) * z
+        q.c[k * 4 + 2] = (q.c[k * 4 + 2] * y + pb * m) * z
+        q.c[k * 4 + 3] = all
+    } }
+    for j in j0..=j1 { q.changed(j, i0, i1 + 1) }
+    q.stir(i0, j0, i1, j1)
+}
+fn Pool.changed(mut q: Pool, j: u64, from: u64, to: u64) {
+    if from >= to { return }
+    if from < q.from[j] { q.from[j] = from }
+    if to > q.to[j] { q.to[j] = to }
+}
+/// Marks a box as moving, with room around it for the water to go.
+pub fn Pool.stir(mut q: Pool, i0: u64, j0: u64, i1: u64, j1: u64) {
+    let pad: u64 = 26
+    let x0 = if i0 > pad { i0 - pad } else { 0 }
+    let y0 = if j0 > pad { j0 - pad } else { 0 }
+    let x1 = if i1 + pad < q.w { i1 + pad } else { q.w }
+    let y1 = if j1 + pad < q.h { j1 + pad } else { q.h }
+    if q.left == 0 || q.bx <= q.ax {
+        q.ax = x0
+        q.ay = y0
+        q.bx = x1
+        q.by = y1
+    } else {
+        if x0 < q.ax { q.ax = x0 }
+        if y0 < q.ay { q.ay = y0 }
+        if x1 > q.bx { q.bx = x1 }
+        if y1 > q.by { q.by = y1 }
+    }
+    q.left = SETTLE
+}
+fn speck(x: i64, y: i64) -> f32 {
+    let h = ((x * 374761393 + y * 668265263) & 0x7fffffff).to_u64()
+    let g = ((h ^ (h >> 13)) * 1274126177) & 0x7fffffff
+    ((g ^ (g >> 16)) & 1023).to_f32() / 1023.0
+}
+fn blotch(x: f32, y: f32) -> f32 {
+    let i = std.f32.floor(x)
+    let j = std.f32.floor(y)
+    let u = x - i
+    let v = y - j
+    let a = i.to_i64()
+    let b = j.to_i64()
+    mixf(mixf(speck(a, b), speck(a + 1, b), u * u * (3.0 - 2.0 * u)), mixf(speck(a, b + 1), speck(a + 1, b + 1), u * u * (3.0 - 2.0 * u)), v * v * (3.0 - 2.0 * v))
+}
+/// Paper fibres: water runs more easily in some places than in others, which gives its front a feathery edge.
+fn fibre(x: i64, y: i64) -> f32 {
+    let p = x.to_f32()
+    let q = y.to_f32()
+    let n = blotch(p * 0.11 + 7.3, q * 0.11) * 0.45 + blotch(p * 0.31, q * 0.31 + 3.1) * 0.35 + speck(x, y) * 0.2
+    let k = clampf((n - 0.28) * 2.3, 0.0, 1.0)
+    0.03 + 0.62 * k * k
+}
+/// One sixtieth of a second of flowing.
+pub fn Pool.tick(mut q: Pool) {
+    if q.left == 0 { return }
+    q.left -= 1
+    let w = q.w
+    let x0 = q.ax
+    let y0 = q.ay
+    let x1 = q.bx
+    let y1 = q.by
+    // Most of the box is still water: each row knows from where to where something moves in it, and nothing else is looked at.
+    let lo: Vec<u64> = []
+    let hi: Vec<u64> = []
+    for j in y0..y1 {
+        let e = alive(q.lively, j * w + x0, j * w + x1)
+        lo.push(e.0 - j * w)
+        hi.push(e.1 - j * w)
+    }
+    for _ in 0..ROUNDS { flow_round(mut q.lively, q.wet, q.ease, mut q.c, mut lo, mut hi, w, x0, y0, x1, y1) }
+    for j in y0..y1 { q.changed(j, lo[j - y0], hi[j - y0]) }
+    // Forget the parts that have come to rest.
+    let nx0 = x1
+    let ny0 = y1
+    let nx1: u64 = 0
+    let ny1: u64 = 0
+    for j in y0..y1 { for i in lo[j - y0]..hi[j - y0] {
+        let v = q.lively[j * w + i] * FADE
+        if v < 0.012 { v = 0.0 }
+        q.lively[j * w + i] = v
+        if v > 0.0 {
+            if i < nx0 { nx0 = i }
+            if i >= nx1 { nx1 = i + 1 }
+            if j < ny0 { ny0 = j }
+            ny1 = j + 1
+        }
+    } }
+    if nx1 == 0 { q.left = 0 } else {
+        // Water moves a few cells per tick at most.
+        let pad: u64 = 7
+        q.ax = if nx0 > pad { nx0 - pad } else { 0 }
+        q.ay = if ny0 > pad { ny0 - pad } else { 0 }
+        q.bx = if nx1 + pad < w { nx1 + pad } else { w }
+        q.by = if ny1 + pad < q.h { ny1 + pad } else { q.h }
+    }
+    if q.left == 0 { for v in 0..q.lively.len() { q.lively[v] = 0.0 } }
+}
+/// The first and one past the last lively cell of a stretch; the same place twice when there is none.
+fn alive(v: [f32], from: u64, to: u64) -> (u64, u64) {
+    let a = from
+    while a < to && v[a] == 0.0 { a += 1 }
+    if a == to { return (to, to) }
+    let b = to
+    while v[b - 1] == 0.0 { b -= 1 }
+    (a, b)
+}
+/// Each pair of neighbours trades once per round, one half of the pairs after the other: nothing is lost and nothing overshoots.
+/// lo and hi say per row what may be lively; that grows with the water.
+fn flow_round(mut lv: [f32], wet: [f32], ease: [f32], mut c: [f32], mut lo: [u64], mut hi: [u64], w: u64, x0: u64, y0: u64, x1: u64, y1: u64) {
+    for odd in 0..2u64 { for j in y0..y1 {
+        let from = lo[j - y0]
+        let to = hi[j - y0]
+        if from >= to { continue }
+        // The pairs lie where they always lie; the one that reaches in from outside counts too.
+        let i = x0 + (x0 + odd) % 2
+        if from > i + 1 { i += (from - i) / 2 * 2 }
+        if i < from { lo[j - y0] = i }
+        while i < to && i + 1 < x1 {
+            trade(mut lv, wet, ease, mut c, j * w + i, j * w + i + 1)
+            i += 2
+        }
+        if i > to { hi[j - y0] = i }
+    } }
+    for odd in 0..2u64 {
+        let j = y0 + (y0 + odd) % 2
+        while j + 1 < y1 {
+            let u = j - y0
+            let from = if lo[u] >= hi[u] { lo[u + 1] } else { if lo[u + 1] >= hi[u + 1] || lo[u] < lo[u + 1] { lo[u] } else { lo[u + 1] } }
+            let to = if lo[u] >= hi[u] { hi[u + 1] } else { if lo[u + 1] >= hi[u + 1] || hi[u] > hi[u + 1] { hi[u] } else { hi[u + 1] } }
+            if from < to {
+                let i = from
+                while i + 4 <= to {
+                    trade_four(mut lv, wet, ease, mut c, j * w + i, (j + 1) * w + i)
+                    i += 4
+                }
+                while i < to {
+                    trade(mut lv, wet, ease, mut c, j * w + i, (j + 1) * w + i)
+                    i += 1
+                }
+                lo[u] = from
+                lo[u + 1] = from
+                hi[u] = to
+                hi[u + 1] = to
+            }
+            j += 2
+        }
+    }
+}
+/// trade() for four pairs side by side, in the same steps: a pair that doesn't trade gives nothing, which changes nothing.
+@inline(always) fn trade_four(mut lv: [f32], wet: [f32], ease: [f32], mut c: [f32], a: u64, b: u64) {
+    let la = std.simd.f32x4.load_slice(lv, a)
+    let lb = std.simd.f32x4.load_slice(lv, b)
+    let l = la.add(lb)
+    if l.reduce_max() < 0.006 { return }
+    let zero = std.simd.f32x4.splat(0.0)
+    let on = (l >= std.simd.f32x4.splat(0.006)) & (std.simd.f32x4.load_slice(wet, a) > zero) & (std.simd.f32x4.load_slice(wet, b) > zero)
+    let m = std.simd.f32x4.select(on, la.sub(lb).mul(std.simd.f32x4.splat(0.3)), zero)
+    la.sub(m).store_slice(mut lv, a)
+    lb.add(m).store_slice(mut lv, b)
+    let e = std.simd.f32x4.load_slice(ease, a).add(std.simd.f32x4.load_slice(ease, b))
+    let k = std.simd.f32x4.select(on, std.simd.f32x4.min(l.mul(std.simd.f32x4.splat(0.5)), std.simd.f32x4.splat(1.0)).mul(std.simd.f32x4.splat(0.38)).mul(e), zero)
+    for t in 0..4u64 {
+        let p = std.simd.f32x4.load_slice(c, (a + t) * 4)
+        let q = std.simd.f32x4.load_slice(c, (b + t) * 4)
+        let d = p.sub(q).mul(std.simd.f32x4.splat(k.lane(t)))
+        p.sub(d).store_slice(mut c, (a + t) * 4)
+        q.add(d).store_slice(mut c, (b + t) * 4)
+    }
+}
+@inline(always) fn trade(mut lv: [f32], wet: [f32], ease: [f32], mut c: [f32], a: u64, b: u64) {
+    let la = lv[a]
+    let lb = lv[b]
+    let l = la + lb
+    if l < 0.006 { return }
+    if wet[a] <= 0.0 || wet[b] <= 0.0 { return }
+    // Water itself evens out faster than paint and wakes up wet paper around it.
+    let m = (la - lb) * 0.3
+    lv[a] = la - m
+    lv[b] = lb + m
+    let k = fmin(l * 0.5, 1.0) * 0.38 * (ease[a] + ease[b])
+    // Three pigments and the density at once.
+    let p = std.simd.f32x4.load_slice(c, a * 4)
+    let q = std.simd.f32x4.load_slice(c, b * 4)
+    let d = p.sub(q).mul(std.simd.f32x4.splat(k))
+    p.sub(d).store_slice(mut c, a * 4)
+    q.add(d).store_slice(mut c, b * 4)
+}
+/// Colour and cover of one cell, 0..1 each.
+pub fn Pool.at(q: Pool, i: u64, j: u64) -> Col {
+    let k = (j * q.w + i) * 4
+    let d = q.c[k + 3]
+    if d < 0.0001 { return Col { a: 0.0 } }
+    Col { a: 1.0 - std.f32.exp(0.0 - d), ..from_pig([q.c[k] / d, q.c[k + 1] / d, q.c[k + 2] / d]) }
+}
+/// Fills the pool's picture for a box of cells: straight colour and cover, four bytes each. Dry cells next to wet
+/// ones borrow their colour, so smoothing between cells never lightens an edge.
+pub fn Pool.pixels(q: Pool, lut: Pig, mut o: Vec<u8>, x0: u64, y0: u64, x1: u64, y1: u64) { for j in y0..y1 { q.pixel_row(lut, mut o, j, x0, x1) } }
+fn Pool.pixel_row(q: Pool, lut: Pig, mut o: Vec<u8>, j: u64, x0: u64, x1: u64) {
+    // Where wet paper lies within two rows: a dry cell with none in reach shows nothing, and most cells are that.
+    let a = if x0 > 2 { x0 - 2 } else { 0 }
+    let b = if x1 + 2 < q.w { x1 + 2 } else { q.w }
+    let near: Vec<f32> = Vec.filled(b - a, 0.0)
+    for v in (if j > 2 { j - 2 } else { 0 })..(if j + 3 < q.h { j + 3 } else { q.h }) {
+        let r: view [f32] = q.wet[v * q.w + a..v * q.w + b]
+        for u in 0..b - a { if r[u] > 0.0 { near[u] = 1.0 } }
+    }
+    for i in x0..x1 {
+        if near[i - a] == 0.0 {
+            let on = false
+            for u in (if i > a + 2 { i - a - 2 } else { 0 })..(if i + 3 < b { i + 3 - a } else { b - a }) { if near[u] > 0.0 { on = true } }
+            if !on {
+                o[(j * q.w + i) * 4 + 3] = 0
+                continue
+            }
+        }
+        let k = j * q.w + i
+        let e: [f32; 4] = [q.c[k * 4], q.c[k * 4 + 1], q.c[k * 4 + 2], q.c[k * 4 + 3]]
+        let n: f32 = 1.0
+        if q.wet[k] <= 0.0 {
+            n = 0.0
+            e = [0.0, 0.0, 0.0, 0.0]
+            for r in 1..=2u64 {
+                if n > 0.0 || i < r || j < r || i + r >= q.w || j + r >= q.h { continue }
+                for v in j - r..=j + r { for u in i - r..=i + r {
+                    let z = v * q.w + u
+                    if q.wet[z] <= 0.0 { continue }
+                    n += 1.0
+                    for m in 0..4u64 { e[m] += q.c[z * 4 + m] }
+                } }
+            }
+        }
+        let at = k * 4
+        if n <= 0.0 || e[3] < 0.0001 {
+            o[at + 3] = 0
+            continue
+        }
+        let l: [f32; 3] = [0.0, 0.0, 0.0]
+        for m in 0..3u64 {
+            let u = e[m] / e[3] * 4096.0
+            l[m] = if u < 0.0 { 0.0 - lut.up[fmin(0.0 - u, 4096.0).to_u64()] } else { lut.up[fmin(u, 4096.0).to_u64()] }
+        }
+        for m in 0..3u64 { o[at + m] = lut.out[clampf((PIG_BACK[m * 3] * l[0] + PIG_BACK[m * 3 + 1] * l[1] + PIG_BACK[m * 3 + 2] * l[2]) * 16384.0, 0.0, 16384.0).to_u64()] }
+        o[at + 3] = byte(1.0 - std.f32.exp(0.0 - e[3] / n))
+    }
+}
+@inline fn byte(v: f32) -> u8 { (clampf(v, 0.0, 1.0) * 255.0 + 0.5).to_u8() }
+
+/// Lays a whole stroke, letting the water run `ticks` meanwhile, spread evenly over its length.
+pub fn Pool.stroke(mut q: Pool, r: [R], b: Brush, col: Col, ticks: u64) {
+    if r.len() == 0 { return }
+    let o = Wash {}
+    let len = fmax(r[r.len() - 1].s, 0.001)
+    let done: u64 = 0
+    if r.len() == 1 { q.lay(mut o, r[0], r[0], col, b.wet, b.opacity, b.size) }
+    for k in 1..r.len() {
+        q.lay(mut o, r[k - 1], r[k], col, b.wet, b.opacity, b.size)
+        let due = (r[k].s / len * ticks.to_f32()).to_u64()
+        while done < due {
+            q.tick()
+            done += 1
+        }
+    }
+}
+
+/// The outline of a wet stroke as overlapping rings that all turn the same way, so together they are one shape.
+pub fn wet_mesh(mut m: Mesh, q: [S], b: Brush, closed: bool, id: u32) {
+    let r = shown_run(spine(q, b, closed), b)
+    let n = r.len()
+    if n == 0 { return }
+    let from = m.v.len()
+    let lo = pt(1.0e9, 1.0e9)
+    let hi = pt(-1.0e9, -1.0e9)
+    for k in 0..n {
+        let e = r[k]
+        lo = pt(fmin(lo.x, e.p.x - e.h), fmin(lo.y, e.p.y - e.h))
+        hi = pt(fmax(hi.x, e.p.x + e.h), fmax(hi.y, e.p.y + e.h))
+        wet_spot(mut m, r[if k > 0 { k - 1 } else { 0 }], e, r[if k + 1 < n { k + 1 } else { if closed { 0 } else { k } }], k > 0, k + 1 < n, id)
+        if k + 1 == n && closed { wet_link(mut m, e, r[0], id) }
+    }
+    m.segs.push(Seg { kind: K_FILL, start: from, count: m.v.len() - from, row: id })
+    let c0 = m.v.len()
+    wet_cover(mut m, lo, hi, id)
+    m.segs.push(Seg { kind: K_COVER, start: c0, count: 6, row: id })
+}
+/// What one point of the line gives to the outline: a round where the stroke begins, ends or bends, a wedge in a gentle turn, and the piece to the next.
+pub fn wet_spot(mut m: Mesh, a: R, e: R, c: R, pre: bool, post: bool, id: u32) {
+    let bend = pre && post && e.p.sub(a.p).unit().dot(c.p.sub(e.p).unit()) < 0.94
+    if !pre || !post || bend {
+        let c: u64 = if e.h < 3.0 { 12 } else { if e.h < 20.0 { 28 } else { 56 } }
+        let l: Vec<P> = []
+        for i in 0..c {
+            let g = i.to_f32() / c.to_f32() * 6.2831853
+            l.push(pt(e.p.x + std.f32.cos(g) * e.h, e.p.y + std.f32.sin(g) * e.h))
+        }
+        ring_edges(mut m, l, id)
+    }
+    if pre && post && !bend {
+        // A gentle turn opens a thin wedge on its outside.
+        let u = e.p.sub(a.p).unit().perp().mul(e.h)
+        let v = c.p.sub(e.p).unit().perp().mul(e.h)
+        // It reaches a little into the pieces before and after, so that no pinholes show along the seams.
+        let o = e.p.mix(a.p, fmin(e.h * 0.3 / fmax(e.p.dist(a.p), 0.001), 1.0))
+        let q = e.p.mix(c.p, fmin(e.h * 0.3 / fmax(e.p.dist(c.p), 0.001), 1.0))
+        ring_edges(mut m, [o, e.p.add(u), e.p.add(v), q], id)
+        ring_edges(mut m, [o, e.p.sub(u), e.p.sub(v), q], id)
+    }
+    if post { wet_link(mut m, e, c, id) }
+}
+fn wet_link(mut m: Mesh, e: R, z: R, id: u32) {
+    let u = z.p.sub(e.p).unit().perp()
+    if u.len() < 0.5 { return }
+    ring_edges(mut m, [e.p.sub(u.mul(e.h)), z.p.sub(u.mul(z.h)), z.p.add(u.mul(z.h)), e.p.add(u.mul(e.h))], id)
+}
+pub fn wet_cover(mut m: Mesh, lo: P, hi: P, id: u32) {
+    let v = Vtx { x: lo.x - 1.0, y: lo.y - 1.0, w: STROKE_COVER, s: id }
+    let w = Vtx { x: hi.x + 1.0, u: 1.0, ..v }
+    let y = Vtx { y: hi.y + 1.0, v: 1.0, ..w }
+    let z = Vtx { y: hi.y + 1.0, v: 1.0, ..v }
+    m.v.append_copy([v, w, y, v, y, z])
+}
+fn ring_edges(mut m: Mesh, l: Vec<P>, id: u32) {
+    let area: f32 = 0.0
+    let n = l.len()
+    let o = l[0]
+    // Measured from its own corner: far from the canvas corner rounding would turn thin pieces the wrong way, and those cut holes.
+    for i in 1..n - 1 {
+        let u = l[i].sub(o)
+        let v = l[i + 1].sub(o)
+        area += u.x * v.y - v.x * u.y
+    }
+    if std.f32.abs(area) < 0.00001 { return }
+    for i in 0..=n {
+        let p = if area >= 0.0 { l[i % n] } else { l[(n - i) % n] }
+        m.v.push(Vtx { x: p.x, y: p.y, u: o.x, v: o.y, w: if i == n { 0.0 } else { 1.0 }, s: id })
+    }
+}
+
+/// Wet strokes `ids` of one layer in one pool, and the picture of it on the graphics card.
+pub struct Wet { ids: Vec<u64> = [], vers: Vec<u32> = [], pool: Pool = Pool {}, slot: u64 = 0, used: u64 = 0, px: Vec<u8> = [], fresh: bool = true, owed: bool = false, rev: u32 = 0, w: u64 = 0, h: u64 = 0, x: i64 = 0, y: i64 = 0, cell: f32 = 0.0, away: bool = false, trip: u64 = 0, seen: Vec<u8> = [], near: [u64; 4] = [0, 0, 0, 0]
+    // How the picture on the graphics card lies: ahead of the pool while that is away
+    cx: i64 = 0, cy: i64 = 0, cw: u64 = 0, ch: u64 = 0 }
+/// A pool on its way to the other thread, with how many ticks it is to run, and on its way back, with the part of its picture that changed.
+pub struct Pond { t: Wet = Wet {}, drops: Vec<Drip> = [], wash: Vec<Wash> = [], col: Col = Col {}, water: f32 = 0.0, flow: f32 = 0.0, size: f32 = 0.0, box: [u64; 4] = [0, 0, 0, 0] }
+/// What one frame does to the pool: the pieces of line it lays, one row of points for each mirror image, the box they need, and the ticks after that.
+/// They are done in this order wherever that is, so it makes no difference how long the other thread takes.
+pub struct Drip { lines: Vec<Vec<R>> = [], start: bool = false, lo: P = P {}, hi: P = P { x: -1.0 }, due: u64 = 0 }
+/// A spot of a pool as it was, to be put back: in cells of the canvas.
+pub struct Spot_ { x: i64 = 0, y: i64 = 0, w: u64 = 0, h: u64 = 0, c: Vec<f32> = [], wet: Vec<f32> = [], lively: Vec<f32> = [], left: u64 = 0 }
+/// What is there now where `d` is going to be laid, a spot for each mirror image. The pool has room for it already.
+fn Pool.spots(q: Pool, d: Drip) -> Vec<Spot_> {
+    let o: Vec<Spot_> = []
+    for r in d.lines {
+        if r.len() == 0 { continue }
+        let lo = r[0].p
+        let hi = r[0].p
+        let big: f32 = 0.0
+        for e in r {
+            lo = pt(fmin(lo.x, e.p.x), fmin(lo.y, e.p.y))
+            hi = pt(fmax(hi.x, e.p.x), fmax(hi.y, e.p.y))
+            big = fmax(big, e.h)
+        }
+        big += q.cell * 2.0
+        let i0 = clampf(std.f32.floor((lo.x - big) / q.cell) - q.x.to_f32(), 0.0, q.w.to_f32()).to_u64()
+        let i1 = clampf(std.f32.ceil((hi.x + big) / q.cell) - q.x.to_f32() + 1.0, 0.0, q.w.to_f32()).to_u64()
+        let j0 = clampf(std.f32.floor((lo.y - big) / q.cell) - q.y.to_f32(), 0.0, q.h.to_f32()).to_u64()
+        let j1 = clampf(std.f32.ceil((hi.y + big) / q.cell) - q.y.to_f32() + 1.0, 0.0, q.h.to_f32()).to_u64()
+        let e = Spot_ { x: q.x + i0.to_i64(), y: q.y + j0.to_i64(), w: i1 - i0, h: j1 - j0, left: q.left }
+        for j in j0..j1 {
+            for i in j * q.w + i0..j * q.w + i1 {
+                e.wet.push(q.wet[i])
+                e.lively.push(q.lively[i])
+            }
+            for i in (j * q.w + i0) * 4..(j * q.w + i1) * 4 { e.c.push(q.c[i]) }
+        }
+        o.push(move e)
+    }
+    o
+}
+fn Pool.put_back(mut q: Pool, v: Vec<Spot_>) {
+    for e in v {
+        q.left = e.left
+        let i0 = (e.x - q.x).to_u64()
+        for j in 0..e.h {
+            let y = (e.y - q.y).to_u64() + j
+            let to = y * q.w + i0
+            let from = j * e.w
+            for i in 0..e.w {
+                q.wet[to + i] = e.wet[from + i]
+                q.lively[to + i] = e.lively[from + i]
+            }
+            for i in 0..e.w * 4 { q.c[to * 4 + i] = e.c[from * 4 + i] }
+            q.changed(y, i0, i0 + e.w)
+        }
+    }
+}
+fn Pool.take(mut q: Pool, mut o: Vec<Wash>, d: Drip, c: Col, water: f32, flow: f32, size: f32) {
+    // The pool grows once for all of them, and with room ahead: it takes a copy of all there is.
+    if d.lo.x <= d.hi.x { q.fit_on(d.lo, d.hi, true) }
+    for i in 0..d.lines.len() {
+        let r: view Vec<R> = d.lines[i]
+        if r.len() == 0 { continue }
+        if d.start { q.lay(mut o[i], r[0], r[0], c, water, flow, size) }
+        for k in 1..r.len() { q.lay(mut o[i], r[k - 1], r[k], c, water, flow, size) }
+    }
+    for _ in 0..d.due { q.tick() }
+}
+/// The other thread: runs the water and makes its picture.
+pub fn Pond.run(mut o: Pond, pig: Pig) {
+    for i in 0..o.drops.len() { o.t.pool.take(mut o.wash, o.drops[i], o.col, o.water, o.flow, o.size) }
+    o.box = o.t.picture(pig)
+}
+/// How a pool looked before one of its last strokes, for undo.
+pub struct Snap { ids: Vec<u64> = [], vers: Vec<u32> = [], pool: Pool = Pool {} }
+pub const SNAPS: u64 = 6
+
+fn starts(have: Vec<u64>, hv: Vec<u32>, want: Vec<u64>, wv: Vec<u32>) -> bool {
+    if have.len() > want.len() { return false }
+    for i in 0..have.len() { if have[i] != want[i] || hv[i] != wv[i] { return false } }
+    true
+}
+/// The pool for these strokes: the one already in use, one from before an undo, or a new one.
+fn App.find_wet(mut a: App, ids: Vec<u64>, vers: Vec<u32>) -> u64 {
+    let best = a.wets.len()
+    let most: u64 = 0
+    for i in 0..a.wets.len() {
+        let n = a.wets[i].ids.len()
+        if a.wets[i].used < a.stamp && starts(a.wets[i].ids, a.wets[i].vers, ids, vers) && (best == a.wets.len() || n > most) && (n > 0 || ids.len() == 0) {
+            best = i
+            most = n
+        }
+    }
+    let snap = a.snaps.len()
+    for i in 0..a.snaps.len() { if a.snaps[i].ids.len() > most && starts(a.snaps[i].ids, a.snaps[i].vers, ids, vers) {
+        snap = i
+        most = a.snaps[i].ids.len()
+    } }
+    if snap == a.snaps.len() && best < a.wets.len() { return best }
+    // A place for it: the longest unused one, once there are a few.
+    let at = a.wets.len()
+    if at >= 6 { for i in 0..a.wets.len() { if a.wets[i].used + 1 < a.stamp && (at == a.wets.len() || a.wets[i].used < a.wets[at].used) { at = i } } }
+    if at == a.wets.len() { a.wets.push(Wet { slot: at }) }
+    if snap < a.snaps.len() {
+        a.wets[at].ids = a.snaps[snap].ids.clone()
+        a.wets[at].vers = a.snaps[snap].vers.clone()
+        a.wets[at].pool = a.snaps[snap].pool.clone()
+        // Going back a stroke: nearly all of it looks as in the pool that has the stroke. Only what is not the same is painted.
+        let like = a.wets.len()
+        for i in 0..a.wets.len() { if i != at && !a.wets[i].away && !a.wets[i].fresh && a.wets[i].ids.len() > a.wets[at].ids.len() && starts(a.wets[at].ids, a.wets[at].vers, a.wets[i].ids, a.wets[i].vers) { like = i } }
+        a.wets[at].away = false
+        if like < a.wets.len() && a.wets[at].pool.w > 0 {
+            let q = std.mem.replace(mut a.wets[like], Wet {})
+            let same = a.wets[at].picture_from(q)
+            a.wets[like] = move q
+            if same { return at }
+        }
+    } else {
+        a.wets[at].ids.clear()
+        a.wets[at].vers.clear()
+        a.wets[at].pool = Pool {}
+    }
+    a.wets[at].fresh = true
+    a.wets[at].away = false
+    at
+}
+fn App.keep_snap(mut a: App, w: u64) {
+    let s = Snap { ids: a.wets[w].ids.clone(), vers: a.wets[w].vers.clone(), pool: a.wets[w].pool.clone() }
+    a.snaps.push(move s)
+    if a.snaps.len() > SNAPS { let _ = a.snaps.remove(0) ?? Snap {} }
+}
+fn App.back_to_snap(mut a: App, w: u64) {
+    let n = a.snaps.len()
+    if n == 0 { return }
+    // Should it be on the other thread: that one is not wanted back.
+    a.wets[w].away = false
+    a.drops.clear()
+    a.spots_on = false
+    a.spots.clear()
+    a.wets[w].seen = []
+    a.wets[w].near = [0, 0, 0, 0]
+    a.wets[w].pool = a.snaps[n - 1].pool.clone()
+    let side = a.doc.long()
+    let size = a.brush.size
+    a.wets[w].pool.suit(size, side)
+    a.wets[w].fresh = true
+}
+pub fn App.wet_now(a: App) -> bool { a.drag == .Ink && a.brush.mode == MODE_WATER }
+/// Pours what is new of the stroke under the pen into its pool.
+pub fn App.pour(mut a: App) {
+    if !a.wet_live { return }
+    let d = a.next_drip(false)
+    let w = a.wet_i
+    // Laid anew the next time: only this is put back then, not all of the pool.
+    a.spots_on = a.wet_start || a.ink.snapped
+    a.spots.clear()
+    if a.spots_on {
+        if d.lo.x <= d.hi.x { a.wets[w].pool.fit_on(d.lo, d.hi, true) }
+        a.spots = a.wets[w].pool.spots(d)
+    }
+    a.wets[w].pool.take(mut a.wash, d, a.col, a.brush.wet, a.brush.opacity, a.brush.size)
+}
+/// What is new of the stroke. `later`: it is laid when the pool is back.
+fn App.next_drip(mut a: App, later: bool) -> Drip {
+    let w = a.wet_i
+    let b = a.brush
+    // The first bit is laid anew until the pen has come down fully: the stroke must start as it will look when it is opened again.
+    // Should the pool still be on the other thread: that one is given up, and all of the stroke poured again from what was there before it.
+    let lost = a.wets[w].away && !later
+    let begun = a.ink.pts[0].p.dist(a.ink.pts[a.ink.pts.len() - 1].p) > b.size * 0.55
+    let anew = a.wet_start
+    if begun { a.wet_start = false }
+    if a.ink.snapped || anew || lost {
+        if a.spots_on && !lost {
+            let v = std.mem.replace(mut a.spots, [])
+            a.wets[w].pool.put_back(v)
+        } else { a.back_to_snap(w) }
+        a.wet_n = 0
+        a.wash.clear()
+        a.wet_line.clear()
+        a.drops.clear()
+        a.wet_log.clear()
+    }
+    // Up to the nib, not just as far as the smoothing has got: paint that ends up outside the outline is never seen.
+    let sure = a.ink.pts.len()
+    let ms = a.mirrors()
+    if !later { while a.wash.len() < ms.len() { a.wash.push(Wash {}) } }
+    let from = a.wet_n
+    // Points that stay are only worked out once. While there is one, or the stroke was held into a shape, all of it is taken as it is.
+    let one = sure < 2 || a.ink.snapped
+    let tail = if one { a.ink.shown(b, a.now) } else { if a.ink.on { a.ink.shown_past(b, a.now) } else { [] } }
+    if one || a.wet_line.len() != ms.len() {
+        a.wet_line.clear()
+        a.wet_fed = 0
+        for _ in ms { a.wet_line.push(LiveRun {}) }
+    }
+    let fix: Vec<u64> = []
+    let lo = pt(1.0e9, 1.0e9)
+    let hi = pt(-1.0e9, -1.0e9)
+    for i in 0..ms.len() {
+        let q: Vec<S> = []
+        if !one { for k in a.wet_fed..sure { q.push(S { p: ms[i].apply(a.ink.pts[k].p), ..a.ink.pts[k] }) } }
+        let t: Vec<S> = []
+        for p in tail { t.push(S { p: ms[i].apply(p.p), ..p }) }
+        fix.push(a.wet_line[i].line(q, t, b).fixed)
+        let off = a.wet_line[i].gone
+        for k in (if from > off { from - off - 1 } else { 0 })..a.wet_line[i].r.len() {
+            let z = a.wet_line[i].r[k]
+            lo = pt(fmin(lo.x, z.p.x - z.h), fmin(lo.y, z.p.y - z.h))
+            hi = pt(fmax(hi.x, z.p.x + z.h), fmax(hi.y, z.p.y + z.h))
+        }
+    }
+    let d = Drip { start: from == 0, lo: lo, hi: hi }
+    for i in 0..ms.len() {
+        d.lines.push([])
+        let fixed = fix[i]
+        // Points of the line before these are gone.
+        let off = a.wet_line[i].gone
+        let r: view Vec<R> = a.wet_line[i].r
+        if r.len() == 0 { continue }
+        for k in (if from == 0 { 0 } else { from - 1 })..off + r.len() { d.lines[i].push(r[k - off]) }
+        // The part beyond the settled ink is laid again next time, where the pen really went.
+        a.wet_n = if sure < off + r.len() { sure } else { off + r.len() }
+        // The next time begins one before that, or where points may still change.
+        let cut = std.num.min(if a.wet_n > off { a.wet_n - 1 - off } else { 0 }, if fixed > 0 { fixed - 1 } else { 0 })
+        a.wet_line[i].keep_from(cut, fixed)
+        a.wet_line[i].gone += cut
+    }
+    if !one { a.wet_fed = sure }
+    // Laid as it is kept: rounded.
+    d.rounded()
+    a.wet_log.push(d.clone())
+    d
+}
+/// The stroke under the pen became shape `id`: its paint is in the pool already.
+pub fn App.poured(mut a: App, id: u64) {
+    if !a.wet_live { return }
+    a.wets[a.wet_i].ids.push(id)
+    a.wets[a.wet_i].vers.push(a.pool[id].ver)
+    // What was laid as the pen lifted shows at once.
+    a.wets[a.wet_i].owed = true
+    a.wets[a.wet_i].seen = []
+    a.wets[a.wet_i].near = [0, 0, 0, 0]
+}
+/// Keeps every pool in step with the drawing and the clock, and sends what changed to the graphics card.
+pub fn App.sync_water(mut a: App) needs { Host } {
+    let was = a.wet_clock
+    a.wet_clock = std.f32.floor(a.now * 0.06)
+    let due = clampf(a.wet_clock - was, 0.0, 5.0).to_u64()
+    a.wet_busy = false
+    let live = a.wet_now()
+    let away = live && a.wet_live && a.wets[a.wet_i].away
+    if live && a.wet_live {
+        // A device that can't keep up: the water slows down, as it does when frames take long, or there would be ever more to catch up with.
+        let more: u64 = 0
+        for d in a.drops { more += d.due }
+        if more >= BEHIND { due = 0 }
+    }
+    if a.wet_live && !live {
+        // The pen was taken away without finishing.
+        let w = a.wet_i
+        a.back_to_snap(w)
+        a.wet_live = false
+    }
+    let budget: u64 = 260
+    let clock = GInfo {}
+    Host.info(mut clock)
+    let began = clock.ms
+    let top: u64 = 999
+    for l in 0..a.doc.layers.len() {
+        let ids: Vec<u64> = []
+        let vers: Vec<u32> = []
+        let n = a.doc.layers[l].items.len()
+        for k in 0..=n {
+            let wet = false
+            if k < n {
+                let id = a.doc.layers[l].items[k]
+                if a.pool[id].sh.stroke && !a.pool[id].sh.fill && a.pool[id].sh.brush.mode == MODE_WATER {
+                    wet = true
+                    ids.push(id)
+                    vers.push(a.pool[id].ver)
+                }
+            }
+            if wet && k < n { continue }
+            let mine = live && l == a.cur && k == n
+            if ids.len() == 0 && !mine { continue }
+            let w = if mine && a.wet_live { a.wet_i } else { a.find_wet(ids, vers) }
+            a.wets[w].used = a.stamp
+            if !mine && a.wets[w].away {
+                // It runs on the other thread, without a pen: its last picture stays until the next is there.
+                a.frames = 3
+                if a.wet_top != l { a.soil(l) }
+                if l == a.cur && k == n && w == a.wet_hot && a.pop != .Layers { top = l }
+                for id in ids { a.water_row(SLOTS + id * ROWS + 1, w) }
+                ids.clear()
+                vers.clear()
+                continue
+            }
+            // Strokes that came from a file, an undo or an edit.
+            while a.wets[w].ids.len() < ids.len() && !a.wet_live {
+                if budget == 0 {
+                    a.wet_busy = true
+                    a.frames = 3
+                    break
+                }
+                let at = a.wets[w].ids.len()
+                let id = ids[at]
+                if at + SNAPS > ids.len() { a.keep_snap(w) }
+                let s = a.pool[id].sh.clone()
+                for _ in 0..s.wait {
+                    a.wets[w].pool.tick()
+                    if budget > 0 { budget -= 1 }
+                }
+                let side = a.doc.long()
+                a.wets[w].pool.suit(s.brush.size, side)
+                // Those that were painted together as mirror images go in together, exactly as they were laid.
+                let v: Vec<Soak> = []
+                let like: Vec<Shape> = []
+                for k in at..ids.len() {
+                    let e = a.pool[ids[k]].sh.clone()
+                    let .Some(o) = soak_of(e.soak) else { break }
+                    if o.of != soaked(e) || o.drips.len() == 0 || (v.len() > 0 && (o.group != v[0].group || o.drips.len() != v[0].drips.len())) { break }
+                    v.push(move o)
+                    like.push(move e)
+                }
+                if v.len() > 0 { a.wets[w].pool.again(v, like) } else { for q in s.paths { a.wets[w].pool.stroke(drawn_line(q, s.brush), s.brush, s.sc, s.ran) } }
+                for k in at..at + (if v.len() > 0 { v.len() } else { 1u64 }) {
+                    a.wets[w].ids.push(ids[k])
+                    a.wets[w].vers.push(vers[k])
+                }
+                a.wets[w].fresh = true
+                // Nothing of it shows yet while a drawing opens: the interface gets its turn between the strokes.
+                if a.opening {
+                    Host.info(mut clock)
+                    budget = if clock.ms - began > 25.0 { 0 } else { 260 }
+                }
+            }
+            let far = false
+            let b_flow = a.brush.opacity
+            if mine {
+                if !a.wet_live {
+                    a.keep_snap(w)
+                    let side = a.doc.long()
+                    let size = a.brush.size
+                    let had = a.wets[w].pool.w > 0
+                    let cell = a.wets[w].pool.cell
+                    a.wets[w].pool.suit(size, side)
+                    if !had || a.wets[w].pool.cell != cell { a.wets[w].fresh = true }
+                    // Nothing has been laid yet, so there is nothing to put back.
+                    a.spots_on = true
+                    a.spots.clear()
+                    a.wet_live = true
+                    a.wet_i = w
+                    a.wet_n = 0
+                    a.wet_start = true
+                    a.wash.clear()
+                    a.wet_line.clear()
+                    a.wet_log.clear()
+                    a.wet_wait = if a.wets[w].ids.len() == 0 { 0 } else { SETTLE - a.wets[w].pool.left }
+                    a.wet_ran = 0
+                    due = 0
+                }
+                // The very start is laid anew every frame: when its water runs shows for good, so that stays in the frame. It is small.
+                far = away || a.pond_on && !a.ink.snapped && !a.wet_start
+                if far && (away || a.drops.len() > 0 || a.sym > 0) {
+                    let d = a.next_drip(true)
+                    d.due = due
+                    let last = a.wet_log.len() - 1
+                    a.wet_log[last].due = due
+                    if a.wets[w].seen.len() > 0 {
+                        let c = a.col
+                        let all = a.wets[w].grow_seen(d.lo, d.hi)
+                        let was_near = a.wets[w].near
+                        a.wets[w].near = [0, 0, 0, 0]
+                        a.wets[w].dab_on(d, c, b_flow)
+                        let m = a.wets[w].near
+                        a.show_seen(w, if all { [0u64, 0, a.wets[w].cw, a.wets[w].ch] } else { m })
+                        a.wets[w].near = both(was_near, m)
+                    }
+                    a.drops.push(move d)
+                } else { a.pour() }
+                a.wet_ran += due
+            }
+            if mine && far {
+                a.frames = 3
+                if !away {
+                    let wait = a.drops.len() > 0
+                    if !wait { a.send_water(w) }
+                    if !wait && due > 0 {
+                        a.drops.push(Drip { due: due })
+                        a.wet_log.push(Drip { due: due })
+                    }
+                    if a.drops.len() > 0 && (a.wets[w].pool.left > 0 || a.drops[a.drops.len() - 1].lines.len() > 0) { a.wet_send(w) } else { a.wet_settle() }
+                }
+                if a.wet_top != l { a.soil(l) }
+                a.wet_hot = w
+                if a.pop != .Layers { top = l }
+                for id in ids { a.water_row(SLOTS + id * ROWS + 1, w) }
+                a.water_row(2, w)
+                ids.clear()
+                vers.clear()
+                continue
+            }
+            // While strokes are still missing the water stands still, as it did between them; an empty page needs no picture of it yet.
+            let part = a.wets[w].ids.len() < ids.len() && !a.wet_live
+            if part && a.opening {
+                ids.clear()
+                vers.clear()
+                continue
+            }
+            // What is laid anew every frame would take the water that ran in between with it: it waits until that is over.
+            if mine && a.spots_on { due = 0 }
+            if a.wets[w].pool.left > 0 {
+                a.frames = 3
+                // Its picture first, then it moves on: that shows in the next frame. Water moves every other frame of a fast screen, so
+                // the two seldom come together; what the pen just laid is in the picture at once.
+                let go = a.pond_on && !mine && !part && !a.opening
+                if !go || a.wets[w].fresh || a.wets[w].owed { a.send_water(w) }
+                if go && due > 0 {
+                    a.drops = [Drip { due: due }]
+                    a.wet_send(w)
+                }
+                if !go && !part && due > 0 {
+                    if mine { a.wet_log.push(Drip { due: due }) }
+                    for _ in 0..due { a.wets[w].pool.tick() }
+                    a.wets[w].owed = true
+                }
+                if a.wet_top != l { a.soil(l) }
+            } else { if a.wets[w].fresh || a.wets[w].owed {
+                a.frames = 3
+                a.send_water(w)
+                if a.wet_top != l { a.soil(l) }
+            } }
+            if mine || (l == a.cur && (a.wets[w].away || a.wets[w].pool.left > 0)) { a.wet_hot = w }
+            // The top group of the layer in use is painted live, on top of the kept picture of everything under it.
+            if l == a.cur && k == n && w == a.wet_hot && a.pop != .Layers { top = l }
+            for id in ids { a.water_row(SLOTS + id * ROWS + 1, w) }
+            if mine { a.water_row(2, w) }
+            ids.clear()
+            vers.clear()
+        }
+    }
+    if top != a.wet_top {
+        // What was live becomes part of the kept picture, or the other way round.
+        if a.wet_top < a.doc.layers.len() { a.soil(a.wet_top) }
+        if top < a.doc.layers.len() { a.soil(top) }
+        a.wet_top = top
+    }
+}
+/// Tells the material where the pool lies and which picture is its own.
+fn App.water_row(mut a: App, at: u64, w: u64) {
+    let q = a.wets[w].cell
+    let g = GShape {
+        r0: a.wets[w].cx.to_f32(), g0: a.wets[w].cy.to_f32(), b0: q, a0: 1.0
+        r1: a.wets[w].cw.to_f32(), g1: a.wets[w].ch.to_f32(), mat: 16.0, follow: a.wets[w].slot.to_f32()
+        // Not used for drawing: the host sees by it that the water has moved.
+        seed: a.wets[w].rev.to_f32()
+    }
+    a.put_row(at, g)
+}
+/// The pool has grown: its picture so far goes to its new place. False when that is not all there is to it.
+fn Wet.moved_picture(mut t: Wet) -> bool {
+    let ow = t.w
+    let oh = t.h
+    let gw = t.pool.w
+    let gh = t.pool.h
+    if ow < 5 || oh < 5 || t.px.len() != ow * oh * 4 || t.x < t.pool.x || t.y < t.pool.y { return false }
+    let dx = (t.x - t.pool.x).to_u64()
+    let dy = (t.y - t.pool.y).to_u64()
+    if ow + dx > gw || oh + dy > gh { return false }
+    let n: Vec<u8> = Vec.filled(gw * gh * 4, 0)
+    for j in 0..oh {
+        let from = j * ow
+        let to = (j + dy) * gw + dx
+        // Dry cells take their colour from up to two cells away: with paint that near the old edge there is more to do.
+        for i in 0..ow { if (i < 2 || j < 2 || i + 2 >= ow || j + 2 >= oh) && t.pool.wet[to + i] > 0.0 { return false } }
+        for i in 0..ow * 4 { n[to * 4 + i] = t.px[from * 4 + i] }
+    }
+    t.px = move n
+    true
+}
+/// Brings the picture up to date; which part of it changed, nothing when x0 is not below x1.
+fn Wet.picture(mut t: Wet, pig: Pig) -> [u64; 4] {
+    let gw = t.pool.w
+    let gh = t.pool.h
+    if gw == 0 { return [0, 0, 0, 0] }
+    let moved = !t.fresh && (t.w != gw || t.h != gh || t.x != t.pool.x || t.y != t.pool.y) && t.moved_picture()
+    let all = t.fresh || !moved && (t.w != gw || t.h != gh) || t.px.len() != gw * gh * 4
+    if all { t.px = Vec.filled(gw * gh * 4, 0) }
+    t.w = gw
+    t.h = gh
+    t.x = t.pool.x
+    t.y = t.pool.y
+    t.cell = t.pool.cell
+    t.fresh = false
+    t.owed = false
+    let px = std.mem.replace(mut t.px, [])
+    let x0 = gw
+    let y0 = gh
+    let x1: u64 = 0
+    let y1: u64 = 0
+    // Dry cells take their colour from up to two cells away.
+    for j in 0..gh {
+        let from = if all { 0 } else { gw }
+        let to = if all { gw } else { 0 }
+        if !all { for k in (if j > 2 { j - 2 } else { 0 })..(if j + 3 < gh { j + 3 } else { gh }) {
+            from = std.num.min(from, t.pool.from[k])
+            to = std.num.max(to, t.pool.to[k])
+        } }
+        if from >= to { continue }
+        from = if from > 2 { from - 2 } else { 0 }
+        to = if to + 2 < gw { to + 2 } else { gw }
+        t.pool.pixel_row(pig, mut px, j, from, to)
+        x0 = std.num.min(x0, from)
+        x1 = std.num.max(x1, to)
+        if y0 == gh { y0 = j }
+        y1 = j + 1
+    }
+    if moved {
+        // The card has none of it at this size yet.
+        x0 = 0
+        y0 = 0
+        x1 = gw
+        y1 = gh
+    }
+    t.pool.from = Vec.filled(gh, gw)
+    t.pool.to = Vec.filled(gh, 0)
+    t.px = move px
+    [x0, y0, x1, y1]
+}
+fn App.send_water(mut a: App, w: u64) needs { Host } {
+    if a.pig.up.len() == 0 { a.pig = pig_table() }
+    let b = a.wets[w].picture(a.pig)
+    if a.wets[w].seen.len() > 0 {
+        let px = std.mem.replace(mut a.wets[w].px, [])
+        let on = a.wets[w].keep_seen(px, b)
+        a.wets[w].px = move px
+        a.show_seen(w, on)
+    } else { a.show_water(w, b) }
+}
+/// Gives the graphics card what changed of a picture.
+fn App.show_water(mut a: App, w: u64, box: [u64; 4]) needs { Host } {
+    let b = box
+    if a.wets[w].cx != a.wets[w].x || a.wets[w].cy != a.wets[w].y || a.wets[w].cw != a.wets[w].w || a.wets[w].ch != a.wets[w].h {
+        // It lies in another way than the last one: the card needs all of it.
+        b = [0, 0, a.wets[w].w, a.wets[w].h]
+        a.wets[w].cx = a.wets[w].x
+        a.wets[w].cy = a.wets[w].y
+        a.wets[w].cw = a.wets[w].w
+        a.wets[w].ch = a.wets[w].h
+    }
+    // Strokes whose water moved count as changed, or only the newest one would be drawn again.
+    a.wets[w].rev = (a.wets[w].rev + 1) % 65536
+    if b[2] > b[0] { let _ = Host.water(a.wets[w].slot.to_u32(), a.wets[w].w.to_u32(), a.wets[w].h.to_u32(), b[0].to_u32(), b[1].to_u32(), b[2].to_u32(), b[3].to_u32(), a.wets[w].px) }
+}
+/// The pool under the pen is on the other thread: whoever wants more than its last picture has to wait for it.
+pub fn App.wet_away(a: App) -> bool {
+    for t in a.wets { if t.away { return true } }
+    false
+}
+/// Begins with the picture of another pool, and marks the cells where this one is not the same. False when the two can't be compared.
+fn Wet.picture_from(mut t: Wet, o: Wet) -> bool {
+    let q: view Pool = o.pool
+    if o.px.len() != q.w * q.h * 4 || o.w != q.w || o.h != q.h || o.x != q.x || o.y != q.y || q.cell != t.pool.cell { return false }
+    let w = t.pool.w
+    let h = t.pool.h
+    // Nearly always they lie in the same place, and the picture is taken over as it is.
+    let whole = w == q.w && h == q.h && t.pool.x == q.x && t.pool.y == q.y
+    let px: Vec<u8> = if whole { o.px.clone() } else { Vec.filled(w * h * 4, 0) }
+    let from: Vec<u64> = Vec.filled(h, w)
+    let to: Vec<u64> = Vec.filled(h, 0)
+    for j in 0..h {
+        let y = t.pool.y - q.y + j.to_i64()
+        let in_ = y >= 0 && y < q.h.to_i64()
+        // Where the two lie over each other: blocks at a time, for nearly all of it is the same.
+        let a = cell_within(q.x - t.pool.x, w)
+        let b = cell_within(q.x + q.w.to_i64() - t.pool.x, w)
+        let inner = in_ && a < b
+        if !whole { for i in 0..w { if (!inner || i < a || i >= b) && t.pool.wet[j * w + i] > 0.0 {
+            from[j] = std.num.min(from[j], i)
+            to[j] = i + 1
+        } } }
+        if inner {
+            let k = j * w
+            let e = y.to_u64() * q.w + (t.pool.x - q.x + a.to_i64()).to_u64() - a
+            if !whole { for i in a * 4..b * 4 { px[k * 4 + i] = o.px[e * 4 + i] } }
+            let at = a
+            while at < b {
+                let end = std.num.min(at + 64, b)
+                if t.pool.wet[k + at..k + end] != q.wet[e + at..e + end] || t.pool.c[(k + at) * 4..(k + end) * 4] != q.c[(e + at) * 4..(e + end) * 4] {
+                    from[j] = std.num.min(from[j], at)
+                    to[j] = std.num.max(to[j], end)
+                }
+                at = end
+            }
+        }
+        // What that one has not painted yet itself.
+        if in_ {
+            let e = y.to_u64()
+            if q.from[e] < q.to[e] {
+                let a = cell_within(q.from[e].to_i64() + q.x - t.pool.x, w)
+                let b = cell_within(q.to[e].to_i64() + q.x - t.pool.x, w)
+                if a < b {
+                    from[j] = std.num.min(from[j], a)
+                    to[j] = std.num.max(to[j], b)
+                }
+            }
+        }
+    }
+    t.pool.from = move from
+    t.pool.to = move to
+    t.px = move px
+    t.seen = []
+    t.near = [0, 0, 0, 0]
+    t.w = w
+    t.h = h
+    t.x = t.pool.x
+    t.y = t.pool.y
+    t.cell = t.pool.cell
+    // The card has nothing of it yet: all of it goes there.
+    t.cw = 0
+    t.ch = 0
+    t.fresh = false
+    t.owed = true
+    true
+}
+/// A box around both; one that ends where it begins holds nothing.
+fn both(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    if a[2] <= a[0] { return b }
+    if b[2] <= b[0] { return a }
+    [std.num.min(a[0], b[0]), std.num.min(a[1], b[1]), std.num.max(a[2], b[2]), std.num.max(a[3], b[3])]
+}
+/// What is on the graphics card, kept for as long as the pool may be away: `b` of the picture is new. Tells what that is on the card.
+fn Wet.keep_seen(mut t: Wet, px: Vec<u8>, b: [u64; 4]) -> [u64; 4] {
+    let dx = t.x - t.cx
+    let dy = t.y - t.cy
+    if t.seen.len() == 0 || dx < 0 || dy < 0 || dx + t.w.to_i64() > t.cw.to_i64() || dy + t.h.to_i64() > t.ch.to_i64() {
+        t.seen = px.clone()
+        t.cx = t.x
+        t.cy = t.y
+        t.cw = t.w
+        t.ch = t.h
+        return [0, 0, t.w, t.h]
+    }
+    let u = dx.to_u64()
+    let v = dy.to_u64()
+    for j in b[1]..b[3] {
+        let from = j * t.w * 4
+        let to = ((j + v) * t.cw + u) * 4
+        for i in b[0] * 4..b[2] * 4 { t.seen[to + i] = px[from + i] }
+    }
+    if b[2] <= b[0] { [0, 0, 0, 0] } else { [b[0] + u, b[1] + v, b[2] + u, b[3] + v] }
+}
+/// The pen goes past the edge while the pool is away: the picture grows as the pool will. True when all of it has to go to the card.
+fn Wet.grow_seen(mut t: Wet, lo: P, hi: P) -> bool {
+    if t.seen.len() == 0 || t.cell <= 0.0 || lo.x > hi.x { return false }
+    let g = grid_for(t.cx, t.cy, t.cw, t.ch, t.cell, lo, hi, true)
+    if g[2] == 0 { return false }
+    let w = g[2].to_u64()
+    let h = g[3].to_u64()
+    let n: Vec<u8> = Vec.filled(w * h * 4, 0)
+    let u = (t.cx - g[0]).to_u64()
+    let v = (t.cy - g[1]).to_u64()
+    for j in 0..t.ch {
+        let from = j * t.cw * 4
+        let to = ((j + v) * w + u) * 4
+        for i in 0..t.cw * 4 { n[to + i] = t.seen[from + i] }
+    }
+    t.seen = move n
+    if t.near[2] > t.near[0] { t.near = [t.near[0] + u, t.near[1] + v, t.near[2] + u, t.near[3] + v] }
+    t.cx = g[0]
+    t.cy = g[1]
+    t.cw = w
+    t.ch = h
+    true
+}
+fn cell_within(k: i64, most: u64) -> u64 { if k < 0 { 0 } else { std.num.min(k.to_u64(), most) } }
+/// Fresh paint where the pen just was, in its own colour and strength, wherever there is less yet: until the pool comes back with the real thing.
+fn Wet.dab_on(mut t: Wet, d: Drip, c: Col, flow: f32) {
+    if t.cell <= 0.0 || t.seen.len() != t.cw * t.ch * 4 || t.cw == 0 { return }
+    let rgb: [u8; 3] = [byte(c.r), byte(c.g), byte(c.b)]
+    let slack = t.cell * 0.75
+    for r in d.lines { for k in (if d.start || r.len() < 2 { 0u64 } else { 1u64 })..r.len() {
+        let a = r[if k > 0 { k - 1 } else { 0 }]
+        let b = r[k]
+        let ab = b.p.sub(a.p)
+        let l2 = fmax(ab.dot(ab), 1.0e-9)
+        let big = fmax(a.h, b.h) + slack
+        let i0 = std.f32.floor((fmin(a.p.x, b.p.x) - big) / t.cell).to_i64() - t.cx
+        let i1 = std.f32.ceil((fmax(a.p.x, b.p.x) + big) / t.cell).to_i64() - t.cx
+        let j0 = std.f32.floor((fmin(a.p.y, b.p.y) - big) / t.cell).to_i64() - t.cy
+        let j1 = std.f32.ceil((fmax(a.p.y, b.p.y) + big) / t.cell).to_i64() - t.cy
+        for j in (if j0 > 0 { j0 } else { 0i64 })..(if j1 < t.ch.to_i64() { j1 } else { t.ch.to_i64() }) { for i in (if i0 > 0 { i0 } else { 0i64 })..(if i1 < t.cw.to_i64() { i1 } else { t.cw.to_i64() }) {
+            let p = pt(((t.cx + i).to_f32() + 0.5) * t.cell, ((t.cy + j).to_f32() + 0.5) * t.cell)
+            let f = clampf(p.sub(a.p).dot(ab) / l2, 0.0, 1.0)
+            if p.dist(a.p.mix(b.p, f)) > mixf(a.h, b.h, f) + slack { continue }
+            let e = (j.to_u64() * t.cw + i.to_u64()) * 4
+            let cover = byte(1.0 - std.f32.exp(0.0 - coat(mixf(a.f, b.f, f), flow)))
+            if t.seen[e + 3] >= cover { continue }
+            for m in 0..3u64 { t.seen[e + m] = rgb[m] }
+            t.seen[e + 3] = cover
+            t.near = both(t.near, [i.to_u64(), j.to_u64(), i.to_u64() + 1, j.to_u64() + 1])
+        } }
+    } }
+}
+/// Shows that much of what is kept.
+fn App.show_seen(mut a: App, w: u64, b: [u64; 4]) needs { Host } {
+    a.wets[w].rev = (a.wets[w].rev + 1) % 65536
+    if b[2] > b[0] { let _ = Host.water(a.wets[w].slot.to_u32(), a.wets[w].cw.to_u32(), a.wets[w].ch.to_u32(), b[0].to_u32(), b[1].to_u32(), b[2].to_u32(), b[3].to_u32(), a.wets[w].seen) }
+}
+/// Sends it there. What stays knows where the picture on the graphics card lies.
+fn App.wet_send(mut a: App, w: u64) {
+    // Counted over the whole of the app: a pool of a drawing that was closed must never be taken for one of the next.
+    a.trips += 1
+    a.wets[w].trip = a.trips
+    a.wets[w].away = true
+    if a.wet_live && a.wets[w].seen.len() == 0 && a.wets[w].px.len() > 0 {
+        let px = std.mem.replace(mut a.wets[w].px, [])
+        let _ = a.wets[w].keep_seen(px, [0, 0, 0, 0])
+        a.wets[w].px = move px
+    }
+    let t = Wet { slot: a.wets[w].slot, trip: a.wets[w].trip, fresh: a.wets[w].fresh, w: a.wets[w].w, h: a.wets[w].h, x: a.wets[w].x, y: a.wets[w].y, cell: a.wets[w].cell }
+    t.pool = std.mem.replace(mut a.wets[w].pool, Pool {})
+    t.px = std.mem.replace(mut a.wets[w].px, [])
+    let b = a.brush
+    a.ponds.push(Pond { t: move t, drops: std.mem.replace(mut a.drops, []), wash: std.mem.replace(mut a.wash, []), col: a.col, water: b.wet, flow: b.opacity, size: b.size })
+}
+/// The pool is back and something else is about to happen: what was waiting for it goes in now.
+pub fn App.wet_settle(mut a: App) {
+    if a.drops.len() == 0 { return }
+    let v = std.mem.replace(mut a.drops, [])
+    let w = a.wet_i
+    for i in 0..v.len() { a.wets[w].pool.take(mut a.wash, v[i], a.col, a.brush.wet, a.brush.opacity, a.brush.size) }
+}
+/// It is back. One that was given up meanwhile is not wanted any more.
+pub fn App.wet_back(mut a: App, move o: Pond) needs { Host } {
+    a.frames = 3
+    let b = o.box
+    let t = move o.t
+    for w in 0..a.wets.len() { if a.wets[w].away && a.wets[w].slot == t.slot && a.wets[w].trip == t.trip {
+        a.wets[w].away = false
+        a.wets[w].fresh = false
+        a.wets[w].w = t.w
+        a.wets[w].h = t.h
+        a.wets[w].x = t.x
+        a.wets[w].y = t.y
+        a.wets[w].cell = t.cell
+        a.wets[w].pool = std.mem.replace(mut t.pool, Pool {})
+        a.wets[w].px = std.mem.replace(mut t.px, [])
+        a.wash = std.mem.replace(mut o.wash, [])
+        if a.wets[w].seen.len() > 0 {
+            // The real picture, also where fresh paint stood in for it, and over that what the pen has laid since.
+            let n = a.wets[w].near
+            let u = a.wets[w].cx - a.wets[w].x
+            let v = a.wets[w].cy - a.wets[w].y
+            // That place in the picture that came back; past its edge there is nothing yet.
+            let old = if n[2] <= n[0] { [0u64, 0, 0, 0] } else { [cell_within(n[0].to_i64() + u, a.wets[w].w), cell_within(n[1].to_i64() + v, a.wets[w].h), cell_within(n[2].to_i64() + u, a.wets[w].w), cell_within(n[3].to_i64() + v, a.wets[w].h)] }
+            let px = std.mem.replace(mut a.wets[w].px, [])
+            let on = a.wets[w].keep_seen(px, both(b, old))
+            a.wets[w].px = move px
+            a.wets[w].near = [0, 0, 0, 0]
+            let c = a.col
+            let flow = a.brush.opacity
+            let all = false
+            for i in 0..a.drops.len() {
+                if a.wets[w].grow_seen(a.drops[i].lo, a.drops[i].hi) { all = true }
+                a.wets[w].dab_on(a.drops[i], c, flow)
+            }
+            let m = if all { [0u64, 0, a.wets[w].cw, a.wets[w].ch] } else { both(on, a.wets[w].near) }
+            a.show_seen(w, m)
+        } else { a.show_water(w, b) }
+        // A layer that is kept as one picture has to be made again with it.
+        if !a.wet_live { a.wets[w].owed = true }
+        return
+    } }
+}

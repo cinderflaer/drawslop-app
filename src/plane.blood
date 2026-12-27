@@ -1,0 +1,921 @@
+/// Exact boolean operations on outlines.
+///
+/// Every edge is put on a fine whole-number grid and split wherever another edge crosses or touches it, so what is
+/// left is a clean map: edges meet only at their ends and all side tests are exact. Counting how often each outline
+/// winds around the two sides of an edge then says whether the edge belongs to the result. Shared edges, holes,
+/// self-crossings and touching corners need no special care. Each edge remembers which curve it came from, so the
+/// result is made of pieces of the original curves instead of a refitted copy.
+namespace drawslop
+
+/// One straight piece between two grid points, always stored left to right (or bottom up). `da` and `db` count how
+/// many outlines of the first and second set run along it, minus those that run against it.
+@derive(Copy)
+priv struct Bit { ax: i64, ay: i64, bx: i64, by: i64, da: i64 = 0, db: i64 = 0, src: u64 = 0, t0: f32 = 0.0, t1: f32 = 1.0, old: bool = false }
+@derive(Copy)
+priv struct Notch { e: u64, k: f64, x: i64, y: i64 }
+/// A step of a finished ring: where it starts, and which stretch of which curve it follows.
+@derive(Copy)
+pub struct Step { p: P, src: u64, t0: f32, t1: f32 }
+/// One curve of the input: its two nodes. The handles between them are `a.o` and `b.i`.
+@derive(Copy)
+priv struct Bow { a: Anchor, b: Anchor, line: bool = false }
+/// Where the grid lies.
+@derive(Copy)
+priv struct Grid { x: f64, y: f64, k: f64, back: f64 }
+
+priv const GRID: f64 = 67108864.0
+priv const OUTER: i64 = 134217728
+
+@inline priv fn turn_of(ax: i64, ay: i64, bx: i64, by: i64, x: i64, y: i64) -> i64 { (bx - ax) * (y - ay) - (by - ay) * (x - ax) }
+@inline priv fn iabs(a: i64) -> i64 { if a < 0 { 0 - a } else { a } }
+priv fn Grid.over(lo: P, hi: P) -> Grid {
+    let e = fmax(fmax(hi.x - lo.x, hi.y - lo.y) * 0.5, 0.0001).to_f64()
+    Grid { x: (lo.x.to_f64() + hi.x.to_f64()) * 0.5, y: (lo.y.to_f64() + hi.y.to_f64()) * 0.5, k: GRID / e, back: e / GRID }
+}
+@inline priv fn grid_round(v: f64) -> i64 { if v < 0.0 { 0 - (0.5 - v).to_i64() } else { (v + 0.5).to_i64() } }
+@inline priv fn Grid.pt(g: Grid, x: i64, y: i64) -> P { pt((g.x + x.to_f64() * g.back).to_f32(), (g.y + y.to_f64() * g.back).to_f32()) }
+priv fn Grid.put(g: Grid, p: P, q: P, a: i64, b: i64, src: u64, t0: f32, t1: f32, mut out: Vec<Bit>) {
+    lay_bit(mut out, Bit { ax: grid_round((p.x.to_f64() - g.x) * g.k), ay: grid_round((p.y.to_f64() - g.y) * g.k), bx: grid_round((q.x.to_f64() - g.x) * g.k), by: grid_round((q.y.to_f64() - g.y) * g.k), da: a, db: b, src: src, t0: t0, t1: t1 })
+}
+/// Adds a piece, turned the standard way round. Pieces without length vanish.
+priv fn lay_bit(mut out: Vec<Bit>, e: Bit) {
+    if e.ax == e.bx && e.ay == e.by { return }
+    if e.ax < e.bx || (e.ax == e.bx && e.ay < e.by) { out.push(e) } else {
+        out.push(Bit { ax: e.bx, ay: e.by, bx: e.ax, by: e.ay, da: 0 - e.da, db: 0 - e.db, src: e.src, t0: e.t1, t1: e.t0 })
+    }
+}
+priv fn cmp_i(a: i64, b: i64) -> i64 { if a < b { -1 } else { if a > b { 1 } else { 0 } } }
+priv fn cmp_bit(a: Bit, b: Bit) -> i64 {
+    let x = cmp_i(a.ax, b.ax)
+    if x != 0 { return x }
+    let y = cmp_i(a.ay, b.ay)
+    if y != 0 { return y }
+    let z = cmp_i(a.bx, b.bx)
+    if z != 0 { z } else { cmp_i(a.by, b.by) }
+}
+priv fn order_of(c: i64) -> Ordering { if c < 0 { Ordering.Less } else { if c > 0 { Ordering.Greater } else { Ordering.Equal } } }
+/// Pieces from left to right. Equal ones stay in their order.
+priv fn sort_bits(es: Vec<Bit>) -> Vec<Bit> {
+    let n = es.len()
+    let key: Vec<u64> = Vec.with_capacity(n)
+    // Nothing on the grid lies further out than its own edge, so this never goes below zero.
+    for i in 0..n { key.push(((es[i].ax + OUTER).to_u64() << 32) | i) }
+    by_digits(mut key)
+    let out: Vec<Bit> = Vec.with_capacity(n)
+    for k in key { out.push(es[k & 4294967295]) }
+    let i: u64 = 0
+    while i < n {
+        let j = i + 1
+        while j < n && out[j].ax == out[i].ax { j += 1 }
+        if j - i > 40 {
+            let run = out.slice(i, j)
+            run.sort_by { x, y => order_of(cmp_bit(x, y)) }
+            for k in i..j { out[k] = run[k - i] }
+        } else { for k in i + 1..j {
+            let e = out[k]
+            let z = k
+            while z > i && cmp_bit(out[z - 1], e) > 0 {
+                out[z] = out[z - 1]
+                z -= 1
+            }
+            out[z] = e
+        } }
+        i = j
+    }
+    out
+}
+/// Sorts pieces from left to right and melts equal ones into one.
+priv fn melt_bits(first: Vec<Bit>) -> Vec<Bit> { melted(sort_bits(first)) }
+priv fn melted(es: Vec<Bit>) -> Vec<Bit> {
+    let out: Vec<Bit> = Vec.with_capacity(es.len())
+    let i: u64 = 0
+    while i < es.len() {
+        let e = es[i]
+        i += 1
+        while i < es.len() && cmp_bit(e, es[i]) == 0 {
+            e.da += es[i].da
+            e.db += es[i].db
+            if es[i].old { e.old = true }
+            i += 1
+        }
+        if e.da != 0 || e.db != 0 { out.push(e) }
+    }
+    out
+}
+/// Notes a cut where point (x, y) lies on, or a hair beside, the inside of piece `i`.
+priv fn touch_at(mut cuts: Vec<Notch>, e: Bit, i: u64, x: i64, y: i64, side: i64) -> bool {
+    let dx = (e.bx - e.ax).to_f64()
+    let dy = (e.by - e.ay).to_f64()
+    let l2 = dx * dx + dy * dy
+    let s = side.to_f64()
+    if s * s > l2 * 0.5625 { return false }
+    let k = ((x - e.ax).to_f64() * dx + (y - e.ay).to_f64() * dy) / l2
+    if k <= 0.0 || k >= 1.0 || (x == e.ax && y == e.ay) || (x == e.bx && y == e.by) { return false }
+    cuts.push(Notch { e: i, k: k, x: x, y: y })
+    true
+}
+/// Level strips over all pieces, each with those that pass through it, in their order: a piece only has to look at what lies beside it.
+priv struct Strips { lo: i64 = 0, high: i64 = 1, n: u64 = 1, from: Vec<u32> = [], list: Vec<u32> = [] }
+@inline priv fn Strips.of(s: Strips, y: i64) -> u64 { ((y - s.lo) / s.high).to_u64() }
+@inline priv fn Strips.first(s: Strips, e: Bit) -> u64 { s.of(if e.ay < e.by { e.ay } else { e.by }) }
+@inline priv fn Strips.last(s: Strips, e: Bit) -> u64 { s.of(if e.ay < e.by { e.by } else { e.ay }) }
+priv fn strips_of(es: Vec<Bit>) -> Strips {
+    let n = es.len()
+    if n == 0 { return Strips { from: [0, 0] } }
+    let lo = es[0].ay
+    let hi = lo
+    let sum: i64 = 0
+    for e in es {
+        let u = if e.ay < e.by { e.ay } else { e.by }
+        let v = if e.ay < e.by { e.by } else { e.ay }
+        if u < lo { lo = u }
+        if v > hi { hi = v }
+        sum += v - u
+    }
+    // As high as a piece is on average, so that most are in one or two.
+    let most = n.to_i64() / 4 + 1
+    let high = (hi - lo) / (if most > 8192 { 8192 } else { most }) + 1
+    let mean = sum / n.to_i64() + 1
+    if high < mean { high = mean }
+    let s = Strips { lo: lo, high: high, n: ((hi - lo) / high).to_u64() + 1 }
+    s.from = Vec.filled(s.n + 1, 0)
+    for e in es { for k in s.first(e)..=s.last(e) { s.from[k + 1] += 1 } }
+    for k in 0..s.n { s.from[k + 1] += s.from[k] }
+    s.list = Vec.filled(s.from[s.n].to_u64(), 0)
+    let at = s.from.clone()
+    for i in 0..n { for k in s.first(es[i])..=s.last(es[i]) {
+        s.list[at[k].to_u64()] = i.to_u32()
+        at[k] += 1
+    } }
+    s
+}
+/// Notes where two pieces cross or touch.
+priv fn cross_bits(mut cuts: Vec<Notch>, a: Bit, i: u64, b: Bit, j: u64) {
+    let s0 = turn_of(a.ax, a.ay, a.bx, a.by, b.ax, b.ay)
+    let s1 = turn_of(a.ax, a.ay, a.bx, a.by, b.bx, b.by)
+    let s2 = turn_of(b.ax, b.ay, b.bx, b.by, a.ax, a.ay)
+    let s3 = turn_of(b.ax, b.ay, b.bx, b.by, a.bx, a.by)
+    let hit = touch_at(mut cuts, a, i, b.ax, b.ay, s0)
+    if touch_at(mut cuts, a, i, b.bx, b.by, s1) { hit = true }
+    if touch_at(mut cuts, b, j, a.ax, a.ay, s2) { hit = true }
+    if touch_at(mut cuts, b, j, a.bx, a.by, s3) { hit = true }
+    if hit || s0 == 0 || s1 == 0 || s2 == 0 || s3 == 0 || (s0 > 0) == (s1 > 0) || (s2 > 0) == (s3 > 0) { return }
+    let k = s2.to_f64() / (s2.to_f64() - s3.to_f64())
+    let x = a.ax + grid_round((a.bx - a.ax).to_f64() * k)
+    let y = a.ay + grid_round((a.by - a.ay).to_f64() * k)
+    cuts.push(Notch { e: i, k: k, x: x, y: y })
+    cuts.push(Notch { e: j, k: s0.to_f64() / (s0.to_f64() - s1.to_f64()), x: x, y: y })
+}
+/// Two sorted runs as one.
+priv fn laid_together(a: Vec<Bit>, b: Vec<Bit>) -> Vec<Bit> {
+    let out: Vec<Bit> = Vec.with_capacity(a.len() + b.len())
+    let i: u64 = 0
+    for e in b {
+        while i < a.len() && cmp_bit(a[i], e) <= 0 {
+            out.push(a[i])
+            i += 1
+        }
+        out.push(e)
+    }
+    while i < a.len() {
+        out.push(a[i])
+        i += 1
+    }
+    out
+}
+/// Splits pieces until they only meet at their ends.
+priv fn settle_bits(move first: Vec<Bit>) -> Vec<Bit> {
+    let es = melt_bits(first)
+    let near: Vec<u32> = []
+    for _ in 0..12u64 {
+        let cuts: Vec<Notch> = []
+        let n = es.len()
+        let st = strips_of(es)
+        // Of each strip, the first piece that still comes after the one in hand.
+        let at = st.from.clone()
+        for i in 0..n {
+            let a = es[i]
+            let lo = if a.ay < a.by { a.ay } else { a.by }
+            let hi = if a.ay < a.by { a.by } else { a.ay }
+            let u = st.of(lo)
+            let v = st.of(hi)
+            near.clear()
+            for s in u..=v {
+                let c = at[s].to_u64()
+                let end = st.from[s + 1].to_u64()
+                while c < end && st.list[c].to_u64() <= i { c += 1 }
+                at[s] = c.to_u32()
+                while c < end {
+                    let j = st.list[c].to_u64()
+                    let b = es[j]
+                    if b.ax > a.bx { break }
+                    c += 1
+                    // Two that were whole before and did not meet then don't meet now.
+                    if a.old && b.old || (b.ay > hi && b.by > hi) || (b.ay < lo && b.by < lo) { continue }
+                    if u == v { cross_bits(mut cuts, a, i, b, j) } else {
+                        // Once for each pair, and in their own order.
+                        let w = st.first(b)
+                        if s == (if w > u { w } else { u }) { near.push(j.to_u32()) }
+                    }
+                }
+            }
+            if near.len() > 1 { near.sort_by { x, y => if x < y { Ordering.Less } else { if x > y { Ordering.Greater } else { Ordering.Equal } } } }
+            for j in near { cross_bits(mut cuts, a, i, es[j.to_u64()], j.to_u64()) }
+        }
+        if cuts.len() == 0 { break }
+        cuts.sort_by { x, y => if x.e != y.e { if x.e < y.e { Ordering.Less } else { Ordering.Greater } } else { if x.k < y.k { Ordering.Less } else { if x.k > y.k { Ordering.Greater } else { Ordering.Equal } } } }
+        // What was not cut is in order already: only the new pieces are sorted, then the two are laid together.
+        let kept: Vec<Bit> = Vec.with_capacity(n)
+        let next: Vec<Bit> = []
+        let c: u64 = 0
+        for i in 0..n {
+            let e = es[i]
+            e.old = c >= cuts.len() || cuts[c].e != i
+            if e.old {
+                kept.push(e)
+                continue
+            }
+            let x = e.ax
+            let y = e.ay
+            let t = e.t0
+            while c < cuts.len() && cuts[c].e == i {
+                let q = cuts[c]
+                let u = e.t0 + (e.t1 - e.t0) * q.k.to_f32()
+                c += 1
+                if q.x == x && q.y == y { continue }
+                lay_bit(mut next, Bit { ax: x, ay: y, bx: q.x, by: q.y, t0: t, t1: u, ..e })
+                x = q.x
+                y = q.y
+                t = u
+            }
+            lay_bit(mut next, Bit { ax: x, ay: y, t0: t, ..e })
+        }
+        es = melted(laid_together(kept, sort_bits(next)))
+    }
+    es
+}
+/// For a test: whether what lies under points all over the map is counted as if every piece was looked at.
+fn counts_right(es: Vec<Bit>) -> bool {
+    let bad: u64 = 0
+    let n = es.len()
+    let u = passing(es)
+    let x: i64 = 0
+    while x < 14000 {
+        u.move_to(es, x + 1, x + 1)
+        for k in 0..9i64 {
+            let y = k * 900 + 201
+            if y < 2 * u.st.lo || (y - 2 * u.st.lo) / (2 * u.st.high) >= u.st.n.to_i64() { continue }
+            let a: i64 = 0
+            let b: i64 = 0
+            for e in es { if e.ax != e.bx && e.ax * 2 <= x && e.bx * 2 > x && (e.bx - e.ax) * (y - 2 * e.ay) - (e.by - e.ay) * (x - 2 * e.ax) > 0 {
+                a += e.da
+                b += e.db
+            } }
+            let w = u.below(es, x, y, x + 1, n)
+            if w.0 != a || w.1 != b { bad += 1 }
+        }
+        x += 97
+    }
+    bad == 0
+}
+@inline priv fn within(op: BoolOp, even: bool, a: i64, b: i64) -> bool {
+    let p = if even { iabs(a) % 2 == 1 } else { a != 0 }
+    let q = if even { iabs(b) % 2 == 1 } else { b != 0 }
+    match op {
+        .Unite => p || q
+        .Intersect => p && q
+        .Subtract => p && !q
+        .Exclude => p != q
+    }
+}
+/// The pieces that pass a place, kept up to date while that place moves to the right. `sum` holds those that lie wholly below a strip.
+priv struct Passing { st: Strips = Strips {}, many: Vec<u32> = [], held: Vec<u32> = [], sum: Vec<(i64, i64)> = [], ends: Vec<u32> = [], over: u64 = 0, add: u64 = 0 }
+priv fn passing(es: Vec<Bit>) -> Passing {
+    let p = Passing { st: strips_of(es) }
+    let key: Vec<u64> = Vec.with_capacity(es.len())
+    for i in 0..es.len() { if es[i].ax != es[i].bx { key.push(((es[i].bx + OUTER).to_u64() << 32) | i) } }
+    by_digits(mut key)
+    for k in key { p.ends.push((k & 4294967295).to_u32()) }
+    p.held = Vec.filled(p.st.list.len(), 0)
+    p.restart()
+    p
+}
+priv fn Passing.restart(mut p: Passing) {
+    p.many = Vec.filled(p.st.n, 0)
+    p.sum = Vec.filled(p.st.n + 1, (0, 0))
+    p.over = 0
+    p.add = 0
+}
+@inline priv fn low_bit(i: u64) -> u64 { i & ((i ^ 18446744073709551615) + 1) }
+priv fn Passing.count(mut p: Passing, k: u64, a: i64, b: i64) {
+    let i = k + 1
+    while i <= p.st.n {
+        p.sum[i] = (p.sum[i].0 + a, p.sum[i].1 + b)
+        i += low_bit(i)
+    }
+}
+/// Takes in the pieces that start before `from` (in halves), and lets go of those that end before `to`.
+priv fn Passing.move_to(mut p: Passing, es: Vec<Bit>, from: i64, to: i64) {
+    while p.add < es.len() && es[p.add].ax * 2 < from {
+        let e = es[p.add]
+        if e.ax != e.bx {
+            let last = p.st.last(e)
+            for k in p.st.first(e)..=last {
+                p.held[(p.st.from[k] + p.many[k]).to_u64()] = p.add.to_u32()
+                p.many[k] += 1
+            }
+            p.count(last, e.da, e.db)
+        }
+        p.add += 1
+    }
+    while p.over < p.ends.len() && es[p.ends[p.over].to_u64()].bx * 2 < to {
+        let e = es[p.ends[p.over].to_u64()]
+        p.count(p.st.last(e), 0 - e.da, 0 - e.db)
+        p.over += 1
+    }
+}
+/// What winds around (x, y), both in halves, counted from the pieces below it.
+priv fn Passing.below(mut p: Passing, es: Vec<Bit>, x: i64, y: i64, to: i64, own: u64) -> (i64, i64) {
+    let k = ((y - 2 * p.st.lo) / (2 * p.st.high)).to_u64()
+    let a: i64 = 0
+    let b: i64 = 0
+    let i = k
+    while i > 0 {
+        a += p.sum[i].0
+        b += p.sum[i].1
+        i -= low_bit(i)
+    }
+    let c = p.st.from[k].to_u64()
+    let j: u64 = 0
+    while j < p.many[k].to_u64() {
+        let z = p.held[c + j].to_u64()
+        let e = es[z]
+        if e.bx * 2 < to {
+            p.many[k] -= 1
+            p.held[c + j] = p.held[c + p.many[k].to_u64()]
+            continue
+        }
+        if z != own && (e.bx - e.ax) * (y - 2 * e.ay) - (e.by - e.ay) * (x - 2 * e.ax) > 0 {
+            a += e.da
+            b += e.db
+        }
+        j += 1
+    }
+    (a, b)
+}
+/// Keeps the pieces that separate inside from outside, each with the inside on its left.
+priv fn edge_borders(es: Vec<Bit>, op: BoolOp, even: bool) -> Vec<Bit> {
+    let out: Vec<Bit> = []
+    let ask: Vec<u64> = Vec.with_capacity(es.len())
+    let n = es.len()
+    if n == 0 { return out }
+    for i in 0..n { if es[i].ax != es[i].bx { ask.push(((es[i].ax + es[i].bx + 2 * OUTER).to_u64() << 32) | i) } }
+    by_digits(mut ask)
+    let live = passing(es)
+    for s in ask {
+        let i = s & 4294967295
+        let e = es[i]
+        let q = e.ax + e.bx
+        live.move_to(es, q + 1, q + 1)
+        let w = live.below(es, q, e.ay + e.by, q + 1, i)
+        side_out(mut out, e, w.0 + e.da, w.1 + e.db, op, even)
+    }
+    // Upright pieces: the paint just left of one is the sum of the slanted pieces that pass there below its middle.
+    live.restart()
+    for i in 0..n {
+        let v = es[i]
+        if v.ax != v.bx { continue }
+        live.move_to(es, v.ax * 2, v.ax * 2)
+        let w = live.below(es, v.ax * 2, v.ay + v.by, v.ax * 2, n)
+        side_out(mut out, v, w.0, w.1, op, even)
+    }
+    out
+}
+priv fn side_out(mut out: Vec<Bit>, e: Bit, a: i64, b: i64, op: BoolOp, even: bool) {
+    let left = within(op, even, a, b)
+    let right = within(op, even, a - e.da, b - e.db)
+    if left == right { return }
+    if left { out.push(e) } else { out.push(Bit { ax: e.bx, ay: e.by, bx: e.ax, by: e.ay, da: e.da, db: e.db, src: e.src, t0: e.t1, t1: e.t0 }) }
+}
+/// How far clockwise from `b` a direction lies, in quarters; equal quarters need a cross product.
+priv fn sweep(bx: i64, by: i64, x: i64, y: i64) -> i64 {
+    let c = bx * y - by * x
+    if c < 0 { return 0 }
+    if c > 0 { return 2 }
+    if bx * x + by * y < 0 { 1 } else { 3 }
+}
+/// Links border pieces into rings. Where several meet, the ring hugs its own inside, so corners that touch stay apart.
+priv fn link_bits(first: Vec<Bit>, g: Grid) -> Vec<Vec<Step>> {
+    let es = sort_bits(first)
+    let out: Vec<Vec<Step>> = []
+    let n = es.len()
+    let used: Vec<bool> = Vec.filled(n, false)
+    for i in 0..n {
+        if used[i] { continue }
+        let ring: Vec<Step> = []
+        let at = i
+        let area2: f64 = 0.0
+        let run: f64 = 0.0
+        while true {
+            used[at] = true
+            let e = es[at]
+            ring.push(Step { p: g.pt(e.ax, e.ay), src: e.src, t0: e.t0, t1: e.t1 })
+            area2 += (e.ax - es[i].ax).to_f64() * (e.by - es[i].ay).to_f64() - (e.ay - es[i].ay).to_f64() * (e.bx - es[i].ax).to_f64()
+            run += std.f64.sqrt((e.bx - e.ax).to_f64() * (e.bx - e.ax).to_f64() + (e.by - e.ay).to_f64() * (e.by - e.ay).to_f64())
+            let lo: u64 = 0
+            let hi = n
+            while lo < hi {
+                let m = (lo + hi) / 2
+                if es[m].ax < e.bx || (es[m].ax == e.bx && es[m].ay < e.by) { lo = m + 1 } else { hi = m }
+            }
+            let bx = e.ax - e.bx
+            let by = e.ay - e.by
+            let best = n
+            while lo < n && es[lo].ax == e.bx && es[lo].ay == e.by {
+                if !used[lo] {
+                    if best == n { best = lo } else {
+                        let px = es[best].bx - es[best].ax
+                        let py = es[best].by - es[best].ay
+                        let qx = es[lo].bx - es[lo].ax
+                        let qy = es[lo].by - es[lo].ay
+                        let p = sweep(bx, by, px, py)
+                        let q = sweep(bx, by, qx, qy)
+                        if q < p || (q == p && qx * py - qy * px < 0) { best = lo }
+                    }
+                }
+                lo += 1
+            }
+            if best == n { break }
+            at = best
+        }
+        // Slivers thinner than anyone can see are left-overs of edges that nearly coincide.
+        let wide = std.f64.abs(area2) / fmax(run.to_f32(), 1.0).to_f64() * g.back
+        let far = std.f64.abs(g.x) + std.f64.abs(g.y) + g.back * GRID
+        if ring.len() > 2 && wide > 0.0002 + far * 0.0000005 { out.push(move ring) }
+    }
+    out
+}
+priv fn points_of(rs: Vec<Vec<Step>>) -> Vec<Vec<P>> {
+    let out: Vec<Vec<P>> = []
+    for r in rs {
+        let v: Vec<P> = []
+        for s in r { v.push(s.p) }
+        out.push(move v)
+    }
+    out
+}
+priv fn rings_grid(a: Vec<Vec<P>>, b: Vec<Vec<P>>) -> Grid {
+    let u = bounds(a)
+    let v = bounds(b)
+    Grid.over(pt(fmin(u.0.x, v.0.x), fmin(u.0.y, v.0.y)), pt(fmax(u.1.x, v.1.x), fmax(u.1.y, v.1.y)))
+}
+priv fn lay_rings(mut es: Vec<Bit>, rs: Vec<Vec<P>>, g: Grid, a: i64, b: i64) {
+    for r in rs {
+        let n = r.len()
+        if n < 3 { continue }
+        for i in 0..n { g.put(r[i], r[if i + 1 < n { i + 1 } else { 0 }], a, b, 0, 0.0, 1.0, mut es) }
+    }
+}
+/// Joins, cuts or intersects two sets of rings. Within a set, rings inside rings are holes.
+pub fn combine(a: Vec<Vec<P>>, b: Vec<Vec<P>>, op: BoolOp) -> Vec<Vec<P>> {
+    let g = rings_grid(a, b)
+    let es: Vec<Bit> = []
+    lay_rings(mut es, a, g, 1, 0)
+    lay_rings(mut es, b, g, 0, 1)
+    points_of(link_bits(edge_borders(settle_bits(move es), op, true), g))
+}
+/// Merges rings that overlap themselves or each other into clean, hole-aware outlines.
+pub fn resolve(rs: Vec<Vec<P>>) -> Vec<Vec<P>> { resolve_part(rs, rings_grid(rs, []), 3000) }
+/// A long scribble with a wide brush is thousands of pieces on top of each other. Its halves are merged first, so what lies inside
+/// is gone before everything meets; all at once took minutes. `most`: with no more points than this they are merged all at once.
+priv fn resolve_part(rs: Vec<Vec<P>>, g: Grid, most: u64) -> Vec<Vec<P>> {
+    let m: u64 = 0
+    for r in rs { m += r.len() }
+    let es: Vec<Bit> = []
+    if m > most && rs.len() > 1 {
+        let half: Vec<Vec<P>> = []
+        let n = rs.len()
+        for i in 0..n {
+            half.push(rs[i].clone())
+            if i + 1 == n / 2 || i + 1 == n {
+                lay_rings(mut es, resolve_part(half, g, most), g, 1, 0)
+                half.clear()
+            }
+        }
+    } else {
+        lay_rings(mut es, rs, g, 1, 0)
+    }
+    points_of(link_bits(edge_borders(settle_bits(move es), .Unite, false), g))
+}
+
+// ---- The same on curves
+priv fn lay_paths(mut es: Vec<Bit>, mut bows: Vec<Bow>, ps: Vec<Path>, g: Grid, tol: f32, a: i64, b: i64) {
+    for q in ps {
+        let n = q.a.len()
+        if n < 2 { continue }
+        for k in 0..n {
+            let u = q.a[k]
+            let v = q.a[if k + 1 < n { k + 1 } else { 0 }]
+            let id = bows.len()
+            if (k + 1 == n && !q.closed) || (u.o.dist(u.p) < 0.0001 && v.i.dist(v.p) < 0.0001) {
+                bows.push(Bow { a: u, b: v, line: true })
+                g.put(u.p, v.p, a, b, id, 0.0, 1.0, mut es)
+                continue
+            }
+            bows.push(Bow { a: u, b: v })
+            let m = flat_steps(u.p, u.o, v.i, v.p, tol)
+            // An even number of steps never flattens a loop onto itself.
+            if m < 4 { m = 4 }
+            let from = u.p
+            for j in 1..=m {
+                let t = j.to_f32() / m.to_f32()
+                let to = if j == m { v.p } else { cubic(u.p, u.o, v.i, v.p, t) }
+                g.put(from, to, a, b, id, (j - 1).to_f32() / m.to_f32(), t, mut es)
+                from = to
+            }
+        }
+    }
+}
+@inline priv fn Bow.at(c: Bow, t: f32) -> P { if c.line { c.a.p.mix(c.b.p, t) } else { cubic(c.a.p, c.a.o, c.b.i, c.b.p, t) } }
+@inline priv fn Bow.dir(c: Bow, t: f32) -> P { if c.line { c.b.p.sub(c.a.p) } else { slope(c.a.p, c.a.o, c.b.i, c.b.p, t) } }
+/// The exact meeting point of two curves, from a close guess.
+priv fn meet(c: Bow, d: Bow, t0: f32, u0: f32, near: f32) -> Option<(f32, f32)> {
+    let t = t0
+    let u = u0
+    let was = c.at(t0)
+    for _ in 0..8u64 {
+        let e = d.at(u).sub(c.at(t))
+        let a = c.dir(t)
+        let b = d.dir(u)
+        let det = b.cross(a)
+        if std.f32.abs(det) < a.len() * b.len() * 0.001 + 0.0000001 { return .None }
+        t = clampf(t + b.cross(e) / det, 0.0, 1.0)
+        u = clampf(u + a.cross(e) / det, 0.0, 1.0)
+    }
+    if c.at(t).dist(d.at(u)) > near * 0.1 || c.at(t).dist(was) > near * 8.0 { return .None }
+    .Some((t, u))
+}
+/// Turns rings back into nodes and handles: every stretch becomes the matching piece of its own curve.
+priv fn rebow(rs: Vec<Vec<Step>>, bows: Vec<Bow>, tol: f32) -> Vec<Path> {
+    let out: Vec<Path> = []
+    for r in rs {
+        let n = r.len()
+        // Neighbouring steps of one curve are one stretch.
+        let first: u64 = 0
+        for k in 0..n {
+            let l = r[(k + n - 1) % n]
+            if l.src != r[k].src || std.f32.abs(l.t1 - r[k].t0) > 0.0001 {
+                first = k
+                break
+            }
+        }
+        let v: Vec<Step> = []
+        for j in 0..n {
+            let s = r[(first + j) % n]
+            if v.len() > 0 {
+                let z = v.len() - 1
+                if v[z].src == s.src && std.f32.abs(v[z].t1 - s.t0) < 0.0001 && (s.t1 > s.t0) == (v[z].t1 > v[z].t0) {
+                    v[z].t1 = s.t1
+                    continue
+                }
+            }
+            v.push(s)
+        }
+        // Crumbs left where three edges met almost in one point.
+        let w: Vec<Step> = []
+        for k in 0..v.len() {
+            let to = v[(k + 1) % v.len()].p
+            if v[k].p.dist(to) < tol * 0.25 && std.f32.abs(v[k].t1 - v[k].t0) < 0.2 && v.len() > 2 { continue }
+            w.push(v[k])
+        }
+        let m = w.len()
+        if m < 2 { continue }
+        // Where two different curves meet, move both ends to the true crossing.
+        let at: Vec<P> = []
+        for k in 0..m {
+            let z = (k + m - 1) % m
+            let c = bows[w[z].src]
+            let d = bows[w[k].src]
+            let a = c.at(w[z].t1)
+            let b = d.at(w[k].t0)
+            let whole = (w[z].t1 == 0.0 || w[z].t1 == 1.0) && (w[k].t0 == 0.0 || w[k].t0 == 1.0) && a.dist(b) < 0.0001
+            if !whole && w[z].src != w[k].src {
+                if meet(c, d, w[z].t1, w[k].t0, tol) is .Some(q) {
+                    w[z].t1 = q.0
+                    w[k].t0 = q.1
+                    a = c.at(q.0)
+                    b = d.at(q.1)
+                }
+            }
+            at.push(a.mix(b, 0.5))
+        }
+        let q = Path { closed: true }
+        for k in 0..m {
+            let z = (k + m - 1) % m
+            let c = bows[w[z].src]
+            let d = bows[w[k].src]
+            let p = at[k]
+            let back = c.dir(w[z].t1).mul((w[z].t1 - w[z].t0) / 3.0)
+            let ahead = d.dir(w[k].t0).mul((w[k].t1 - w[k].t0) / 3.0)
+            let e = Anchor { p: p, i: if c.line { p } else { p.sub(back) }, o: if d.line { p } else { p.add(ahead) }, w: mixf(d.a.w, d.b.w, w[k].t0), f: mix_force(d.a.f, d.b.f, w[k].t0), t: d.a.t.mix(d.b.t, w[k].t0), v: mixf(d.a.v, d.b.v, w[k].t0), smooth: false }
+            if c.line && d.line {
+                // Two straight pieces in one line need no node between them.
+                let l = at[z]
+                let h = at[(k + 1) % m]
+                if m > 3 && seg_dist(p, l, h) < tol * 0.05 && p.sub(l).dot(h.sub(p)) > 0.0 { continue }
+            } else {
+                let s = e.p.sub(e.i).unit()
+                e.smooth = s.dot(e.o.sub(e.p).unit()) > 0.9998
+            }
+            q.a.push(e)
+        }
+        if q.a.len() > 1 { out.push(move q) }
+    }
+    out
+}
+priv fn hull(ps: Vec<Path>) -> (P, P) {
+    let v: Vec<P> = []
+    for q in ps { for e in q.a {
+        v.push(e.p)
+        v.push(e.i)
+        v.push(e.o)
+    } }
+    bounds([move v])
+}
+/// Booleans on whole paths. Untouched nodes and handles stay exactly as they were.
+/// `even`: rings inside rings are holes; otherwise everything a path winds around counts as inside.
+pub fn combine_paths(a: Vec<Path>, b: Vec<Path>, op: BoolOp, even: bool) -> Vec<Path> {
+    let u = hull(a)
+    let v = hull(b)
+    let lo = pt(fmin(u.0.x, v.0.x), fmin(u.0.y, v.0.y))
+    let hi = pt(fmax(u.1.x, v.1.x), fmax(u.1.y, v.1.y))
+    if lo.x > hi.x { return [] }
+    let g = Grid.over(lo, hi)
+    let tol = clampf(fmax(hi.x - lo.x, hi.y - lo.y) * 0.00004, 0.00002, 0.02)
+    let es: Vec<Bit> = []
+    let bows: Vec<Bow> = []
+    lay_paths(mut es, mut bows, a, g, tol, 1, 0)
+    lay_paths(mut es, mut bows, b, g, tol, 0, 1)
+    rebow(link_bits(edge_borders(settle_bits(move es), op, even), g), bows, tol)
+}
+
+// ---- Strokes as solid shapes
+priv fn solid_tri(mut out: Vec<Vec<P>>, a: P, b: P, c: P) {
+    let s = b.sub(a).cross(c.sub(a))
+    if s > 0.0 { out.push([a, b, c]) } else { if s < 0.0 { out.push([a, c, b]) } }
+}
+priv fn solid_cap(mut out: Vec<Vec<P>>, r: R, h: f32, d: P, full: bool) {
+    let n: u64 = clampf(std.f32.ceil(std.f32.sqrt(h) * 6.0), 6.0, 48.0).to_u64()
+    if full { n *= 2 }
+    let side = d.perp()
+    let v: Vec<P> = []
+    for k in 0..=n {
+        if full && k == n { break }
+        let g = k.to_f32() / n.to_f32() * (if full { 6.2831853 } else { 3.1415927 })
+        v.push(r.p.add(side.mul((if k == n { -1.0 } else { std.f32.cos(g) }) * h)).add(d.mul((if k == n { 0.0 } else { std.f32.sin(g) }) * h)))
+    }
+    if area(v) < 0.0 { v.reverse() }
+    out.push(move v)
+}
+/// The pieces a plain stroke is drawn with, all turned the same way; they overlap and share edges.
+/// `more` widens the stroke on each side. Follows `ribbon` in tess.blood.
+pub fn stroke_pieces(q: Path, b: Brush, more: f32, tol: f32, steps: u64) -> Vec<Vec<P>> {
+    let out: Vec<Vec<P>> = []
+    let r = drawn_run(q, b, tol, steps)
+    let n = r.len()
+    if n == 0 { return out }
+    for k in 0..n { r[k].h += more }
+    if n == 1 {
+        solid_cap(mut out, r[0], b.size * 0.5 * q.a[0].w + more, pt(1.0, 0.0), true)
+        return out
+    }
+    let flat = b.round < 0.6 && more == 0.0
+    if !q.closed && !flat {
+        solid_cap(mut out, r[0], r[0].h, r[0].d.mul(-1.0), false)
+        solid_cap(mut out, r[n - 1], r[n - 1].h, r[n - 1].d, false)
+    }
+    for k in 0..(if q.closed { n } else { n - 1 }) {
+        let a = r[k]
+        let c = r[(k + 1) % n]
+        let run = c.p.sub(a.p).unit()
+        if run.len() < 0.5 { continue }
+        let sc = c.d.dot(run) < 0.86
+        let na = (if a.d.dot(run) < 0.86 { run } else { a.d }).perp().mul(a.h)
+        let nc = (if sc { run } else { c.d }).perp().mul(c.h)
+        if sc && !flat { solid_cap(mut out, c, c.h, c.d, true) }
+        solid_tri(mut out, a.p.add(na), a.p.sub(na), c.p.add(nc))
+        solid_tri(mut out, a.p.sub(na), c.p.sub(nc), c.p.add(nc))
+    }
+    out
+}
+/// What a stroke covers, as clean outlines with holes. Strokes that cross or touch themselves are one shape.
+pub fn solid_stroke(s: Shape) -> Vec<Vec<P>> { solid_within(s, clampf(s.brush.size * 0.001, 0.0005, 0.012), 6) }
+/// The same, off by at most `tol`, with at least so many steps between two nodes. A page that is only looked at needs less than one that is worked on.
+pub fn solid_within(s: Shape, tol: f32, steps: u64) -> Vec<Vec<P>> {
+    let all: Vec<Vec<P>> = []
+    for q in s.paths { for r in stroke_pieces(q, s.brush, 0.0, tol, steps) { all.push(r.clone()) } }
+    // A wide brush lays its pieces on top of each other: merged a few at a time, most of them are gone before they meet the rest.
+    // Side by side, as in a thin line, that would only be more work.
+    hairless(resolve_part(all, rings_grid(all, []), if thick_with(all) > 8.0 { 20 } else { 3000 }), hair_of(s.brush))
+}
+/// How many of these pieces lie over any place, going by their boxes, looked at sixty-four in a row.
+fn thick_with(all: Vec<Vec<P>>) -> f32 {
+    let sum: f32 = 0.0
+    let k: u64 = 0
+    while k < all.len() {
+        let to = if k + 64 < all.len() { k + 64 } else { all.len() }
+        let part: f32 = 0.0
+        let lo = pt(1.0e30, 1.0e30)
+        let hi = pt(-1.0e30, -1.0e30)
+        for i in k..to {
+            let u = pt(1.0e30, 1.0e30)
+            let v = pt(-1.0e30, -1.0e30)
+            for p in all[i] {
+                u = pt(fmin(u.x, p.x), fmin(u.y, p.y))
+                v = pt(fmax(v.x, p.x), fmax(v.y, p.y))
+            }
+            if v.x < u.x { continue }
+            part += (v.x - u.x) * (v.y - u.y)
+            lo = pt(fmin(lo.x, u.x), fmin(lo.y, u.y))
+            hi = pt(fmax(hi.x, v.x), fmax(hi.y, v.y))
+        }
+        if hi.x > lo.x { sum += part / fmax((hi.x - lo.x) * (hi.y - lo.y), 0.000001) * (to - k).to_f32() }
+        k = to
+    }
+    sum / fmax(all.len().to_f32(), 1.0)
+}
+/// How narrow a slit may be to count as none: a sixth of a dot at the closest look.
+fn hair_of(b: Brush) -> f32 { clampf(b.size * 0.0001, 0.0002, 0.0025) }
+/// Whether the way from u to p comes straight back in going on to v.
+@inline fn is_hair(u: P, p: P, v: P, thin: f32) -> bool { p.sub(u).dot(v.sub(p)) < 0.0 && (seg_dist(v, u, p) < thin || seg_dist(u, p, v) < thin) }
+/// Outlines without slits that have no width. Where edges nearly coincide, a border can run into the paint and back along itself.
+fn hairless(rs: Vec<Vec<P>>, thin: f32) -> Vec<Vec<P>> {
+    let out: Vec<Vec<P>> = []
+    for r in rs {
+        let n = r.len()
+        let any = false
+        for k in 0..n {
+            let p = r[k]
+            let v = r[(k + 1) % n]
+            // Its tip is often two corners on one spot.
+            if is_hair(r[(k + n - 1) % n], p, v, thin) || p.dist(v) < thin && is_hair(r[(k + n - 1) % n], p, r[(k + 2) % n], thin) { any = true }
+        }
+        if !any || n < 4 {
+            out.push(r.clone())
+            continue
+        }
+        // From the corner furthest to the left on: that is never inside.
+        let from: u64 = 0
+        for k in 1..n { if r[k].x < r[from].x { from = k } }
+        let q: Vec<P> = [r[from]]
+        for k in 1..=n {
+            let v = r[(from + k) % n]
+            while true {
+                let m = q.len()
+                if m > 1 && q[m - 1].dist(v) >= thin && is_hair(q[m - 2], q[m - 1], v, thin) { q.truncate(m - 1) } else { break }
+            }
+            if q[q.len() - 1].dist(v) >= thin { q.push(v) }
+        }
+        // The first one came round again.
+        if q.len() > 1 && q[q.len() - 1].dist(q[0]) < thin { q.truncate(q.len() - 1) }
+        if q.len() > 2 { out.push(move q) }
+    }
+    out
+}
+/// All pieces at once, however they lie: what it was, for a test to compare with.
+fn solid_at_once(s: Shape) -> Vec<Vec<P>> {
+    let all: Vec<Vec<P>> = []
+    for q in s.paths { for r in stroke_pieces(q, s.brush, 0.0, clampf(s.brush.size * 0.001, 0.0005, 0.012), 6) { all.push(r.clone()) } }
+    hairless(resolve(all), hair_of(s.brush))
+}
+/// The same as curves with nodes.
+pub fn solid_paths(s: Shape) -> Vec<Path> {
+    let tol = clampf(s.brush.size * 0.004, 0.003, 0.25)
+    let out: Vec<Path> = []
+    for r in solid_stroke(s) {
+        let q = ring_path(r, tol)
+        if q.a.len() > 1 { out.push(move q) }
+    }
+    out
+}
+
+// ---- Round corners
+/// Where a corner opens to: the direction of its middle and the sine of half its angle. `.None` for smooth nodes and loose ends.
+pub fn corner_open(q: Path, k: u64) -> Option<(P, f32)> {
+    let n = q.a.len()
+    if n < 3 || k >= n || (!q.closed && (k == 0 || k + 1 == n)) { return .None }
+    let e = q.a[k]
+    let u = corner_dir(q, (k + n - 1) % n, true)
+    let v = corner_dir(q, k, false)
+    if u.len() < 0.5 || v.len() < 0.5 { return .None }
+    let c = u.dot(v)
+    // Nearly straight, or folded back on itself.
+    if c < -0.996 || c > 0.9998 || e.p.dist(q.a[(k + 1) % n].p) < 0.0001 { return .None }
+    .Some((u.add(v).unit(), std.f32.sqrt(clampf((1.0 - c) * 0.5, 0.0, 1.0))))
+}
+/// Direction from an end of segment `k` into the segment.
+priv fn corner_dir(q: Path, k: u64, end: bool) -> P {
+    let a = q.a[k]
+    let b = q.a[(k + 1) % q.a.len()]
+    if end { cubic(a.p, a.o, b.i, b.p, 0.99).sub(b.p).unit() } else { cubic(a.p, a.o, b.i, b.p, 0.01).sub(a.p).unit() }
+}
+/// Rounds the picked corners to radius `r`, as far as their sides allow.
+pub fn round_corners(q: Path, pick: Vec<bool>, r: f32) -> Path {
+    let n = q.a.len()
+    let m = q.segs()
+    if r <= 0.0 || m == 0 { return q.clone() }
+    let cut: Vec<f32> = Vec.filled(n, 0.0)
+    let sin: Vec<f32> = Vec.filled(n, 0.0)
+    let len: Vec<f32> = []
+    for k in 0..m {
+        let l: f32 = 0.0
+        let a = q.a[k]
+        let b = q.a[(k + 1) % n]
+        for j in 0..32u64 { l += cubic(a.p, a.o, b.i, b.p, j.to_f32() / 32.0).dist(cubic(a.p, a.o, b.i, b.p, (j + 1).to_f32() / 32.0)) }
+        len.push(l)
+    }
+    for k in 0..n {
+        if !pick[k] { continue }
+        if corner_open(q, k) is .Some(c) {
+            // The arc starts this far from the corner on both sides.
+            let d = r * std.f32.sqrt(fmax(1.0 - c.1 * c.1, 0.0)) / fmax(c.1, 0.001)
+            let l = (k + n - 1) % n
+            let h = (k + 1) % n
+            let before = len[if q.closed { l } else { k - 1 }] * (if pick[l] && corner_open(q, l).is_some() { 0.5 } else { 1.0 })
+            let after = len[k] * (if pick[h] && corner_open(q, h).is_some() { 0.5 } else { 1.0 })
+            cut[k] = fmin(d, fmin(before, after) * 0.999)
+            sin[k] = c.1
+        }
+    }
+    let out = Path { closed: q.closed, ws: q.ws.clone(), fs: q.fs.clone(), whole: q.whole.clone() }
+    for k in 0..n {
+        let e = q.a[k]
+        let l = (k + n - 1) % n
+        let has_in = q.closed || k > 0
+        let has_out = q.closed || k + 1 < n
+        let i = e.i
+        let o = e.o
+        let pi = e.p
+        let po = e.p
+        let di = pt(0.0, 0.0)
+        let dout = pt(0.0, 0.0)
+        if has_in {
+            let u = q.a[l]
+            let t0 = place_at(u, e, cut[l], len[l])
+            let t1 = 1.0 - place_at(turned(e), turned(u), cut[k], len[l])
+            let c = piece(u.p, u.o, e.i, e.p, t0, t1)
+            if cut[l] > 0.0 || cut[k] > 0.0 {
+                let flat = u.o.dist(u.p) + e.i.dist(e.p) < 0.0001
+                i = if flat { c.3 } else { c.2 }
+                pi = c.3
+                di = if flat { e.p.sub(u.p).unit() } else { slope(u.p, u.o, e.i, e.p, t1).unit() }
+            }
+        }
+        if has_out {
+            let v = q.a[(k + 1) % n]
+            let t0 = place_at(e, v, cut[k], len[k])
+            let t1 = 1.0 - place_at(turned(v), turned(e), cut[(k + 1) % n], len[k])
+            let c = piece(e.p, e.o, v.i, v.p, t0, t1)
+            if cut[(k + 1) % n] > 0.0 || cut[k] > 0.0 {
+                let flat = e.o.dist(e.p) + v.i.dist(v.p) < 0.0001
+                o = if flat { c.0 } else { c.1 }
+                po = c.0
+                dout = if flat { v.p.sub(e.p).unit() } else { slope(e.p, e.o, v.i, v.p, t0).unit() }
+            }
+        }
+        if cut[k] == 0.0 {
+            out.a.push(Anchor { i: i, o: o, ..e })
+            continue
+        }
+        // One curve for the arc: exact to a few thousandths of its radius.
+        let real = cut[k] * sin[k] / fmax(std.f32.sqrt(fmax(1.0 - sin[k] * sin[k], 0.0)), 0.001)
+        let bend = std.f32.acos(clampf(di.dot(dout), -1.0, 1.0))
+        let h = 1.3333333 * std.f32.tan(bend * 0.25) * real
+        out.a.push(Anchor { p: pi, i: i, o: pi.add(di.mul(h)), smooth: true, ..e })
+        out.a.push(Anchor { p: po, i: po.sub(dout.mul(h)), o: o, smooth: true, ..e })
+    }
+    out
+}
+priv fn turned(e: Anchor) -> Anchor { Anchor { i: e.o, o: e.i, ..e } }
+/// The part of a segment that lies `d` along it.
+priv fn place_at(a: Anchor, b: Anchor, d: f32, len: f32) -> f32 {
+    if d <= 0.0 { return 0.0 }
+    let l: f32 = 0.0
+    let was = a.p
+    let n = 128.0f32
+    for j in 1..=128u64 {
+        let q = cubic(a.p, a.o, b.i, b.p, j.to_f32() / n)
+        let e = q.dist(was)
+        if l + e >= d { return (j.to_f32() - 1.0 + (d - l) / fmax(e, 0.0000001)) / n }
+        l += e
+        was = q
+    }
+    1.0
+}
+/// Any number of shapes as one, in a single pass: hundreds of strokes at once are no trouble.
+pub fn unite_all(sets: Vec<Vec<Path>>) -> Vec<Path> {
+    let all: Vec<Path> = []
+    // Each set by itself first, so that its holes run the other way round.
+    for v in sets { for q in combine_paths(v, [], .Unite, true) { all.push(q.clone()) } }
+    combine_paths(all, [], .Unite, false)
+}

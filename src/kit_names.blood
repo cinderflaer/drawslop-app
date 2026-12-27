@@ -1,0 +1,4 @@
+/// What the two kits are called on the screen.
+namespace drawslop
+
+pub fn kit_shown(name: str) -> str { name.clone() }

@@ -1,0 +1,95 @@
+namespace drawslop
+
+fn disc_at(x: f32, y: f32, r: f32) -> Shape { Shape { fill: true, stroke: false, paths: [ellipse_path(pt(x, y), r, r)] } }
+fn masked() -> App needs { Host, std.tasks.Tasks } {
+    // Two lines under a disc, and one far off.
+    let a = ruled([100.0, 120.0, 300.0])
+    a.doc.layers[0].items.push(a.alloc(disc_at(100.0, 110.0, 40.0)))
+    let v = a.doc.layers[0].items.clone()
+    a.sel = [v[0], v[1]]
+    a.group_sel()
+    // A hair on it is not what is meant.
+    a.doc.layers[0].items.push(a.alloc(beam(85.0)))
+    a.undo.clear()
+    a.tie_ask()
+    push_at(mut a, 100.0, 85.0)
+    let k = a.doc.layers[0].items.len()
+    let hair: u64 = 0
+    for i in a.doc.layers[0].items { if a.pool[i].sh.stroke && a.pool[i].lo.y < 80.0 { hair = i } }
+    assert k == 5 && a.pool[hair].sh.gives.len() == 0
+    for z in 0..2u64 { if z == 0 { a.doc.layers[0].items.retain { i => i != hair } } else { for u in mut a.undo { u.layers[0].items.retain { i => i != hair } } } }
+    a
+}
+test "a group shows only inside the shape that is tapped, on top of it, as one step" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = masked()
+        let v = a.doc.layers[0].items.clone()
+        assert a.undo.len() == 1 && !a.tying && v.len() == 4 && a.sel == [v[2], v[3]] && a.doc.layers[0].groups[0].items == a.sel && sound(a)
+        assert hits(a, v[2], pt(100.0, 100.0), 0.0) && !hits(a, v[2], pt(20.0, 100.0), 0.0) && !hits(a, v[3], pt(180.0, 120.0), 0.0)
+        assert a.is_tied()
+        a.do_undo()
+        assert !a.is_tied() && a.doc.layers[0].groups[0].items.len() == 2
+        for i in a.doc.layers[0].items { assert a.pool[i].sh.tied == 0 && a.pool[i].sh.area.len() == 0 }
+        a.do_redo()
+        a.sel = [a.doc.layers[0].items[2]]
+        a.untie()
+        assert hits(a, a.sel[0], pt(20.0, 100.0), 0.0)
+    }
+}
+test "a mask follows the shape and what it holds, and a hole that was rubbed out stays" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = masked()
+        a.tie_step()
+        // The shape moves: the lines stay, other parts of them show.
+        let keep = a.sel.clone()
+        a.sel = [a.doc.layers[0].items[1]]
+        assert a.pool[a.sel[0]].sh.fill
+        a.map_sel(Mat.shift(60.0, 0.0))
+        a.tie_step()
+        let v = a.doc.layers[0].items.clone()
+        assert v[2] != keep[0] && !hits(a, v[2], pt(70.0, 100.0), 0.0) && hits(a, v[2], pt(185.0, 100.0), 0.0) && sound(a)
+        // A line moves: the mask stays with the shape.
+        a.sel = [v[2]]
+        a.map_sel(Mat.shift(0.0, 10.0))
+        a.tie_step()
+        let i = a.sel[0]
+        assert hits(a, i, pt(185.0, 110.0), 0.0) && !hits(a, i, pt(100.0, 110.0), 0.0)
+        a.tool = .Eraser
+        a.erase_how = 0
+        a.eraser = 10.0
+        wipe_by(mut a, pt(160.0, 60.0), pt(160.0, 160.0))
+        a.tie_step()
+        let j = a.sel[0]
+        assert !hits(a, j, pt(160.0, 110.0), 0.0) && hits(a, j, pt(185.0, 110.0), 0.0)
+        a.untie()
+        assert !hits(a, a.sel[0], pt(160.0, 110.0), 0.0) && hits(a, a.sel[0], pt(100.0, 110.0), 0.0)
+        // From a file it goes on.
+        a.do_undo()
+        let b = App { w: 1200.0, h: 800.0 }
+        assert b.load_text(a.encode(true))
+        b.tie_step()
+        b.sel = [b.doc.layers[0].items[1]]
+        b.map_sel(Mat.shift(-60.0, 0.0))
+        b.tie_step()
+        assert hits(b, b.doc.layers[0].items[3], pt(70.0, 120.0), 0.0) && !hits(b, b.doc.layers[0].items[3], pt(185.0, 120.0), 0.0)
+    }
+}
+test "copies of a mask with what it holds are a mask of their own" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = masked()
+        let v = a.doc.layers[0].items.clone()
+        a.sel = [v[1], v[2], v[3]]
+        a.copy_sel()
+        a.paste_sel()
+        let w = a.doc.layers[0].items.slice(4, 7)
+        assert a.pool[w[1]].sh.tied != a.pool[v[2]].sh.tied && a.pool[w[0]].sh.gives == [a.pool[w[1]].sh.tied]
+        a.sel = [v[1]]
+        a.copy_sel()
+        a.paste_sel()
+        assert a.pool[a.sel[0]].sh.gives.len() == 0
+        // Not in a circle.
+        a.sel = [v[1]]
+        a.tie_to([v[2], v[3]])
+        assert a.pool[a.doc.layers[0].items[1]].sh.tied == 0
+    }
+}

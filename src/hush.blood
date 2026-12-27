@@ -1,0 +1,149 @@
+/// Grain under other paint. What nobody can see through the paint on top of it need not be written: there a stroke is as strong as it is on average
+/// around that place, and the closer it comes to the open, the nearer it has to stay to what it really is.
+namespace drawslop
+
+/// By how much of 255 the finished picture may differ for it: in the open, and under paint that hides nearly all.
+const HUSH: f32 = 1.5
+const DEEP: f32 = 5.0
+/// The mean of `r` to every side of each pixel, in whole numbers, row by row from the top; outside there is nothing. It keeps one sum for each
+/// column and no more: a stroke can be as large as the page, and three of them are worked on at once.
+struct Softened { r: u64 = 0, y: u64 = 0, cols: Vec<u32> = [], row: Vec<u8> = [] }
+fn softened(a: Vec<u8>, w: u64, h: u64, r: u64) -> Softened {
+    let o = Softened { r: r, cols: Vec.filled(w, 0), row: Vec.filled(w, 0) }
+    for y in 0..(if r < h { r } else { h }) { for x in 0..w { o.cols[x] += a[y * w + x].to_u32() } }
+    o
+}
+/// Works out the next row.
+fn Softened.next(mut o: Softened, a: Vec<u8>, w: u64, h: u64) {
+    let r = o.r
+    let y = o.y
+    let all = ((r * 2 + 1) * (r * 2 + 1)).to_u32()
+    if y + r < h { for x in 0..w { o.cols[x] += a[(y + r) * w + x].to_u32() } }
+    if y > r { for x in 0..w { o.cols[x] -= a[(y - r - 1) * w + x].to_u32() } }
+    let sum: u32 = 0
+    for x in 0..(if r < w { r } else { w }) { sum += o.cols[x] }
+    for x in 0..w {
+        if x + r < w { sum += o.cols[x + r] }
+        if x > r { sum -= o.cols[x - r - 1] }
+        o.row[x] = ((sum + all / 2) / all).to_u8()
+    }
+    o.y += 1
+}
+/// How far each of the 255 shares that can show lets a pixel go.
+fn given(room: f32, deep: f32) -> Vec<f32> {
+    let give: Vec<f32> = [255.0]
+    for k in 1..256u64 { give.push((deep + (room - deep) * k.to_f32() / 255.0) * 255.0 / k.to_f32()) }
+    give
+}
+/// The strengths `a` of a painted piece, calmed where little of it shows. `see`: for each pixel how much of it does, 255 for all.
+/// Nothing when all of it lies open.
+fn hushed(a: Vec<u8>, w: u64, h: u64, see: Vec<u8>, room: f32, deep: f32) -> Vec<u8> {
+    let n = w * h
+    if see.len() != n || n == 0 { return [] }
+    let low: u8 = 255
+    let all: u64 = 0
+    let some: u64 = 0
+    for i in 0..n {
+        if see[i] < low { low = see[i] }
+        if a[i] > 0 {
+            all += a[i].to_u64()
+            some += 1
+        }
+    }
+    if all == 0 || low > 200 { return [] }
+    // What the stroke is like as a whole, for where nothing shows but that it is there.
+    let whole = std.f32.round((all.to_f64() / some.to_f64()).to_f32())
+    let soft = softened(a, w, h, 8)
+    let wide = softened(a, w, h, 28)
+    let give = given(room, deep)
+    let out = a.clone()
+    for y in 0..h {
+        soft.next(a, w, h)
+        wide.next(a, w, h)
+        for x in 0..w {
+            let i = y * w + x
+            let d = give[see[i].to_u64()]
+            let was = a[i].to_f32()
+            // Its own edge and full paint stay what they are as long as they can be seen.
+            if d < 8.0 && (a[i] == 0 || a[i] == 255) || d < 1.6 { continue }
+            let near = soft.row[x].to_f32()
+            let far = wide.row[x].to_f32()
+            let to = if d < 14.0 { near } else { if d < 60.0 { if far > whole * 0.5 { far } else { near } } else { if near > whole * 0.4 { whole } else { if a[i] == 0 { 0.0 } else { near } } } }
+            out[i] = clampf(std.f32.round(clampf(to, was - d, was + d)), 0.0, 255.0).to_u8()
+        }
+    }
+    out
+}
+/// The same for a piece in several colours, which get as strong as it does.
+fn hush(mut s: Shot, see: Vec<u8>, room: f32, deep: f32) {
+    let n = s.w * s.h
+    let a: Vec<u8> = Vec.filled(n, 0)
+    for i in 0..n { a[i] = s.px[i * 4 + 3] }
+    let now = hushed(a, s.w, s.h, see, room, deep)
+    if now.len() == 0 { return }
+    let (r, g, b, all) = (0.0f64, 0.0f64, 0.0f64, 0.0f64)
+    for i in 0..n { if a[i] > 0 {
+        r += s.px[i * 4].to_f64()
+        g += s.px[i * 4 + 1].to_f64()
+        b += s.px[i * 4 + 2].to_f64()
+        all += a[i].to_f64()
+    } }
+    let mean: [f32; 3] = [(r / all).to_f32(), (g / all).to_f32(), (b / all).to_f32()]
+    let give = given(room, deep)
+    for i in 0..n {
+        let d = give[see[i].to_u64()]
+        let was = a[i].to_f32()
+        let v = now[i].to_f32()
+        // Where hardly anything shows it has one colour, so no border between two is written;
+        // not where its own colour is so different that it would be seen.
+        let one = d > 60.0 && v > 0.0
+        if one {
+            for j in 0..3u64 { if std.f32.abs(mean[j] * v - s.px[i * 4 + j].to_f32()) > d { one = false } }
+        }
+        if one {
+            for j in 0..3u64 { s.px[i * 4 + j] = clampf(std.f32.round(mean[j] * v), 0.0, v).to_u8() }
+            s.px[i * 4 + 3] = now[i]
+            continue
+        }
+        if v == was { continue }
+        // What is added has the colour of the whole. Faint paint made stronger as it is would show its rounding: one of 255 in red is bright red.
+        for j in 0..3u64 {
+            let c = s.px[i * 4 + j].to_f32()
+            s.px[i * 4 + j] = clampf(std.f32.round(if v > was { c + mean[j] * (v - was) } else { c * v / was }), 0.0, v).to_u8()
+        }
+        s.px[i * 4 + 3] = now[i]
+    }
+}
+/// A speck inside a stroke differs from what is around it by one strength only: it may be so much larger than a loose one at its edge before it is missed.
+const INNER: f32 = 4.0
+/// How much further an outline may stray where nothing shows, in parts of what it may in the open.
+const LOOSE: f32 = 2.5
+/// Where next to nothing shows it is only there to close the shape.
+fn loose_at(see: u8) -> f32 { 1.0 + LOOSE * (1.0 - see.to_f32() / 255.0) + (if see < 10 { 5.0 } else { 0.0 }) }
+/// Leaves out the rings nobody would miss: in the open one goes under `least` square pixels, and where a third shows, under three times that.
+/// Specks and holes go alike, so on average it stays as strong as it was. The less shows of the others, the more loosely they may be followed.
+fn without_faint(r: Rings, see: Vec<u8>, w: u64, h: u64, least: f32) -> Rings {
+    if see.len() != w * h || w == 0 || h == 0 { return r.clone() }
+    let o = Rings {}
+    let from: u64 = 0
+    for end in r.ends {
+        let sum: f64 = 0.0
+        let most: u8 = 0
+        for i in from..end {
+            let p = r.p[i]
+            let q = r.p[if i + 1 < end { i + 1 } else { from }]
+            sum += (p.x * q.y - p.y * q.x).to_f64()
+            let c = see[clampf(p.y, 0.0, (h - 1).to_f32()).to_u64() * w + clampf(p.x, 0.0, (w - 1).to_f32()).to_u64()]
+            if c > most { most = c }
+        }
+        if (std.f64.abs(sum) * 0.5).to_f32() * most.to_f32() >= least * 255.0 {
+            for i in from..end {
+                o.p.push(r.p[i])
+                o.loose.push(loose_at(see[clampf(r.p[i].y, 0.0, (h - 1).to_f32()).to_u64() * w + clampf(r.p[i].x, 0.0, (w - 1).to_f32()).to_u64()]))
+            }
+            o.ends.push(o.p.len())
+        }
+        from = end
+    }
+    o
+}

@@ -1,0 +1,63 @@
+namespace drawslop
+
+fn two_layers() -> App needs { Host } {
+    let a = App {}
+    a.doc = Doc { w: 400.0, h: 400.0 }
+    a.new_layer("Under")
+    a.new_layer("Over")
+    for y in [50.0f32, 90.0f32] {
+        let i = a.alloc(beam(y))
+        a.doc.layers[0].items.push(i)
+        a.sel.push(i)
+    }
+    a.undo.clear()
+    a.cur = 0
+    a
+}
+test "a selection moves to another layer in place and in order, and one undo brings it back" {
+    provide { Host, std.sys.Host } {
+        let a = two_layers()
+        let ids = a.doc.layers[0].items.clone()
+        a.sel_to(1)
+        assert a.doc.layers[0].items.len() == 0 && a.doc.layers[1].items == ids && a.cur == 1 && a.sel == ids
+        a.do_undo()
+        assert a.doc.layers[0].items == ids && a.doc.layers[1].items.len() == 0
+    }
+}
+test "cut here and paste on another layer keeps everything where it was" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = two_layers()
+        a.cut_sel()
+        assert a.doc.layers[0].items.len() == 0 && a.clips.len() == 2
+        a.cur = 1
+        a.paste_sel()
+        assert a.doc.layers[1].items.len() == 2 && a.sel.len() == 2
+        let s = a.pool[a.doc.layers[1].items[0]].sh.clone()
+        assert s.paths[0].a[0].p.dist(pt(10.0, 50.0)) < 0.001 && s.brush.size == 20.0
+        // A second paste on the same layer lies beside the first.
+        a.paste_sel()
+        let z = a.pool[a.doc.layers[1].items[2]].sh.clone()
+        assert a.doc.layers[1].items.len() == 4 && z.paths[0].a[0].p.dist(pt(10.0, 50.0)) > 1.0
+    }
+}
+test "a selection moves to a new layer and one undo takes both back" {
+    provide { Host, std.sys.Host } {
+        let a = two_layers()
+        a.sel_to_new()
+        assert a.doc.layers.len() == 3 && a.doc.layers[a.cur].items.len() == 2
+        a.do_undo()
+        assert a.doc.layers.len() == 2 && a.doc.layers[0].items.len() == 2
+    }
+}
+test "nothing goes to a locked layer" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = two_layers()
+        a.doc.layers[1].locked = true
+        a.sel_to(1)
+        assert a.doc.layers[0].items.len() == 2
+        a.copy_sel()
+        a.cur = 1
+        a.paste_sel()
+        assert a.doc.layers[1].items.len() == 0
+    }
+}

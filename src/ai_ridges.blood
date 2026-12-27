@@ -1,0 +1,168 @@
+/// The ridges of wet oil for Illustrator. In the app light catches the furrows the bristles leave, some thirty side by side: far more than the bands of
+/// colour a stroke can have along it (ai_smear.blood). So they are a stroke of their own in the look of the same line, on top of those: an art brush
+/// that is nothing but shade, see-through where the paint is even, and one that is nothing but light. All strokes with one kind of oil share them.
+/// Light makes paint that much brighter in its own colour, which white over it would not: a grey does so when it dodges.
+namespace drawslop
+
+/// Off until it has been seen in Illustrator.
+pub const RIDGES: bool = false
+const RIDGE_POINTS: u64 = 1300
+/// How long the piece is it is made of, in widths of the brush.
+const RIDGE_LONG: f32 = 7.0
+/// Where the light comes from, as in the shader.
+const LIGHT: P = P { x: -0.5608, y: -0.8279 }
+
+/// Whether a brush leaves ridges that show.
+pub fn ridged(b: Brush) -> bool { b.mode == MODE_OIL && b.look.amount > 0.04 && b.size > 0.5 }
+/// How strongly light catches the ridges of a stroke: most when it runs across the light, not at all along it. 1 is as in the artwork.
+pub fn ridge_light(r: Vec<R>) -> f32 {
+    let sum: f32 = 0.0
+    let all: f32 = 0.0
+    for i in 1..r.len() {
+        let l = r[i].s - r[i - 1].s
+        sum += std.f32.abs(r[i].d.cross(LIGHT)) * l
+        all += l
+    }
+    if all > 0.0 { clampf(sum / all, 0.0, 1.0) } else { 1.0 }
+}
+/// How much darker (first) and lighter (second) than its own grey every spot of a painted sample is, as strengths of black and white over it.
+pub fn light_and_shade(z: Shot, grey: f32) -> (Vec<u8>, Vec<u8>) {
+    let dark: Vec<u8> = []
+    let pale: Vec<u8> = []
+    for i in 0..z.w * z.h {
+        let a = z.px[i * 4 + 3].to_f32()
+        let c = if a > 200.0 { z.px[i * 4].to_f32() / a } else { grey }
+        dark.push(clampf((1.0 - c / grey) * 255.0, 0.0, 255.0).to_u8())
+        pale.push(clampf((c - grey) / (1.0 - grey) * 255.0, 0.0, 255.0).to_u8())
+    }
+    (dark, pale)
+}
+/// The two brushes of the ridges, shade and light. It paints a stroke across the light in one even grey, and keeps what is not that grey. Without bits where nothing is.
+fn App.ridge_kind(mut a: App, name: str, b: Brush) -> Vec<AiKind> needs { Host } {
+    let size = b.size
+    let long = size * RIDGE_LONG
+    let d = LIGHT.perp()
+    let line = Path { a: [Anchor { f: 0.8, ..corner_at(P {}) }, Anchor { f: 0.8, ..corner_at(d.mul(long)) }] }
+    let px = clampf(120.0 / fmax(size, 0.01), 0.05, 40.0)
+    let grey: f32 = 0.5
+    let s = Shape { paths: [line], brush: Brush { taper_in: 0.0, taper_out: 0.0, opacity: 1.0, press_op: 0.0, load: 1.0, ..b }, seed: 0.37, sc: Col { r: grey, g: grey, b: grey } }
+    let far = long + size
+    let .Some(z) = a.sample(s, pt(0.0 - far, 0.0 - far), pt(far, far), px) else { return [] }
+    if z.w == 0 || z.h == 0 { return [] }
+    // Laid straight: along the line from left to right.
+    let w = (long * z.k).to_u64()
+    let h = (size * z.k).to_u64()
+    if w < 8 || h < 8 { return [] }
+    let flat = Shot { px: Vec.filled(w * h * 4, 0), w: w, h: h, k: z.k }
+    for y in 0..h { for x in 0..w {
+        let p = d.mul((x.to_f32() + 0.5) / z.k).add(d.perp().mul((y.to_f32() + 0.5) / z.k - size * 0.5))
+        let u = clampf((p.x - z.x) * z.k, 0.0, (z.w - 1).to_f32()).to_u64()
+        let v = clampf((p.y - z.y) * z.k, 0.0, (z.h - 1).to_f32()).to_u64()
+        for c in 0..4u64 { flat.px[(y * w + x) * 4 + c] = z.px[(v * z.w + u) * 4 + c] }
+    } }
+    let v = light_and_shade(flat, grey)
+    let out: Vec<AiKind> = []
+    for i in 0..2u64 {
+        let k = AiKind { name: if i == 0 { "$name, ridges in the shade" } else { "$name, ridges in the light" }, key: "ridges $i $name", how: LIVE_ART, b: b, own: true, long: long, half: size * 0.5 }
+        let m = if i == 0 { v.0.clone() } else { v.1.clone() }
+        // Faint tones are told apart better when they fill the whole scale.
+        let top: f32 = 0.0
+        for e in m { top = fmax(top, e.to_f32()) }
+        if top > 5.0 {
+            for q in 0..m.len() { m[q] = clampf(m[q].to_f32() / top * 255.0, 0.0, 255.0).to_u8() }
+            let bits = trace_in(m, w, h, flat.k, pt(0.0, 0.0 - size * 0.5), RIDGE_POINTS, 4)
+            let gain = lost_relief(m, bits, long * size)
+            let left: f32 = 1.0
+            for e in bits {
+                left = left * (1.0 - e.op)
+                k.bits.push(AiBit { q: e.q.clone(), op: 1.0, c: ridge_grey(clampf((1.0 - left) * top / 255.0 * gain, 0.0, 0.7), i == 1) })
+            }
+        }
+        k.tall = fmax(tall_of(k.bits), size * 0.5)
+        out.push(move k)
+    }
+    out
+}
+/// How much stronger outlines have to be to show as much relief as the picture they were made from, whose finest ridges they left out. `whole`: how large
+/// that picture is, in their units.
+fn lost_relief(m: Vec<u8>, bits: Vec<AiBit>, whole: f32) -> f32 {
+    let was: f32 = 0.0
+    for e in m { was += (e.to_f32() / 255.0) * (e.to_f32() / 255.0) / m.len().to_f32() }
+    let now: f32 = 0.0
+    let left: f32 = 1.0
+    for b in bits {
+        let sum: f32 = 0.0
+        for q in b.q {
+            let ring: Vec<P> = []
+            for c in q.a { ring.push(c.p) }
+            sum += area(ring)
+        }
+        let before = 1.0 - left
+        left = left * (1.0 - b.op)
+        now += ((1.0 - left) * (1.0 - left) - before * before) * std.f32.abs(sum) / fmax(whole, 0.001)
+    }
+    if now > 0.0 { clampf(std.f32.sqrt(was / now), 1.0, 2.0) } else { 1.0 }
+}
+/// The grey that makes paint darker by this part, when it multiplies, or lighter by it when it dodges. Outlines lie within one another, so each is whole.
+pub fn ridge_grey(much: f32, light: bool) -> Col {
+    let g = if light { much / (1.0 + much) } else { 1.0 - much }
+    Col { r: g, g: g, b: g }
+}
+fn same_relief(x: Look, y: Look) -> bool { x.scale == y.scale && x.amount == y.amount && x.soft == y.soft && x.rough == y.rough }
+/// Makes the ridges for the next kind of oil; false when all have them.
+fn App.ridge_step(mut a: App, mut j: StrokeJob) -> bool needs { Host } {
+    while j.ridge_at < j.kinds.len() {
+        let i = j.ridge_at
+        j.ridge_at += 1
+        if !ridged(j.kinds[i].b) { continue }
+        let some = false
+        for l in j.layers { for id in a.doc.layers[l].items { if (j.of.lookup(id) ?? 9999999) == i && j.smears.contains(id) { some = true } } }
+        if !some { continue }
+        // The same relief is the same brush, at any size.
+        let same: Option<u64> = .None
+        for q in 0..i { if j.ridges.lookup(q) is .Some(n) { if same.is_none() && same_relief(j.kinds[q].b.look, j.kinds[i].b.look) { same = .Some(n) } } }
+        if same is .Some(n) {
+            j.ridges.insert(i, n)
+            continue
+        }
+        let v = a.ridge_kind(j.kinds[i].name, j.kinds[i].b)
+        if v.len() == 2 { j.ridges.insert(i, j.kinds.len()) }
+        for k in v {
+            j.kinds.push(k.clone())
+            // It is made already.
+            j.at += 1
+            j.wides.push(1.0)
+            j.longs.push(1.0)
+            j.used.push(1)
+        }
+        return true
+    }
+    false
+}
+/// Ridges as the topmost stroke of a look, that multiplies with the paint below it, or dodges. `wide`: how wide the line is at its widest, stops: its widths, parts of that.
+fn AiFile.put_ridges(mut w: AiFile, mut t: std.bytes.Bytes, k: AiKind, wide: f32, stops: Vec<(f32, f32)>, op: f32, light: bool) {
+    if k.bits.len() == 0 { return }
+    t.push_str("$PART_OPENS/BasicFilter :\n(Adobe ${AI_TOOLS[k.how]} Brush Tool) 1 0 /Filter ,\n1 /Visible ,\n${AI_TITLES[k.how]}2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n/StrokeStyle : 0 R\n")
+    ai_col(mut t, 0.0, 0.0, 0.0, true)
+    ai_state(mut t, 0, 1.0, false)
+    t.push_str("0 J 0 j ")
+    put_fine(mut t, (wide * 0.5 / fmax(k.half, 0.001)).to_f64())
+    let n = ai_text_of(k.name)
+    t.push_str("w 10 M []0 d\n0 XR\n1 0 Xd\n/Def ; \n (StrokeStyle) ,\n/GObjRef : ($n) (Adobe ${AI_TOOLS[k.how]} Brush Tool) /PluginObject ; (Brush) ,\n($n) /UnicodeString (DisplayString) ,\n")
+    put_keys(mut t, k, w.k, false, 0.0, 1.0)
+    let ws = sound_stops(stops)
+    if ws.len() > 1 {
+        let at: Vec<f32> = []
+        let v: Vec<f32> = []
+        for z in ws {
+            at.push(z.0)
+            v.push(z.1)
+        }
+        t.push_str("/Dictionary : /NotRecorded ,\n")
+        put_reals(mut t, at, "BSVariableWidthTValuesArray")
+        put_reals(mut t, v, "BSCenteredWidthsArray")
+        t.push_str("2 /Int (BSWidthSource) ,\n1 /Int (BSAdvStrokeDictionaryVersion) ,\n; (kAIBeautifulStrokesParamsDictKey) ,\n")
+    }
+    t.push_str("; /Dict ;\n /Part ,\n")
+    part_mixes(mut t, op.to_f64(), if light { 6 } else { 1 })
+}

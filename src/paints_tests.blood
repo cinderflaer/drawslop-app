@@ -1,0 +1,90 @@
+/// Colours at hand: recent ones, palettes, what the second colour does, and brushes that bring colours along.
+namespace drawslop
+
+priv fn rag(c: u32, x: f32) -> Shape { Shape { fill: true, stroke: false, fc: rgb(c), paths: [poly_path([pt(x, 0.0), pt(x + 10.0, 0.0), pt(x + 10.0, 10.0), pt(x, 10.0)])] } }
+priv fn striped() -> App needs { std.tasks.Tasks } {
+    let a = App {}
+    a.presets = presets()
+    assert a.colour_brush([rag(0xc8352b, 0.0), rag(0x36a573, 10.0), rag(0xf6b042, 20.0)], "Stripes")
+    a
+}
+test "recent colours are the last ones painted with, each once" {
+    let a = App {}
+    for i in 0..20u64 { a.used(Col { r: i.to_f32() / 20.0 }) }
+    assert a.pal.k.recent.len() == 16 && a.pal.k.recent[0].r > 0.94
+    a.used(Col { r: 0.5, a: 0.4 })
+    assert a.pal.k.recent.len() == 16 && a.pal.k.recent[0].r == 0.5 && a.pal.k.recent[0].a == 1.0
+    a.used_by(Shape { wipe: true, sc: rgb(0x123456) })
+    a.used_by(Shape { sc: rgb(0x123456), brush: Brush { mode: MODE_DAB, dab: Dab { tool: 3 } } })
+    assert a.pal.k.recent[0].r == 0.5
+}
+test "the second colour is only there for what uses it" {
+    let a = App {}
+    assert a.second_use().0.is_empty()
+    a.brush.look.mat = 7
+    assert a.second_use().0 == "End colour"
+    a.tool = .Eraser
+    assert a.second_use().0.is_empty()
+    a.tool = .Shape
+    assert a.second_use().0.is_empty()
+    a.shape_stroke = true
+    assert a.second_use().0 == "Outline"
+    assert brush_two(Brush { mode: MODE_STAMP, col_jit: 0.5 }, []) == 3 && brush_two(Brush { mode: MODE_DAB }, []) == 0
+}
+test "a brush shows its colours, and one of them can be another" {
+    let a = provide { std.tasks.PoolTasks } { striped() }
+    let t = a.art[a.brush.tip - 6].clone()
+    let k = kin_of(t)
+    assert k.heads.len() == 3 && k.heads.contains(rgb(0x36a573).pack())
+    let i: u64 = 0
+    while k.heads[i] != rgb(0x36a573).pack() { i += 1 }
+    t.swap = swap_with(k, [], i, rgb(0x0000ff))
+    let v = inked(t, a.brush, t.cols)
+    assert v.contains(rgb(0x0000ff).pack()) && !v.contains(rgb(0x36a573).pack()) && v.contains(rgb(0xc8352b).pack())
+    // The first colours are still known, so there is a way back.
+    assert swap_with(k, t.swap, i, rgb(0x36a573)).len() == 0
+}
+test "a brush in my colour leans on the colour of the stroke" {
+    let a = provide { std.tasks.PoolTasks } { striped() }
+    let t = a.art[a.brush.tip - 6].clone()
+    let b = Brush { mine: true, ..a.brush }
+    for c in inked(t, b.dyed(rgb(0x0000ff)), t.cols) {
+        let q = unpacked(c)
+        assert q.b >= q.r && q.b >= q.g
+    }
+    assert a.brush.dyed(rgb(0x0000ff)).dye == 0
+    assert takes_colour(b, a.art) && !takes_colour(a.brush, a.art)
+}
+test "more colours than fit are grouped, and none is lost" {
+    let t = Art {}
+    for i in 0..60u64 { t.cols.push(rgb((i * 4 + 1).to_u32()).pack()) }
+    let k = kin_of(t)
+    assert k.heads.len() == 16 && k.all.len() == 60 && k.to.len() == 60
+}
+test "changed colours travel with the drawing and the brush" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = provide { std.tasks.PoolTasks } { striped() }
+        a.font = Vec.filled(380, Glyph {})
+        a.sync_dirty()
+        a.reset()
+        let at = a.brush.tip - 6
+        a.art[at].swap = [rgb(0x36a573).pack(), rgb(0x0000ff).pack()]
+        a.art[at].key = 0
+        a.art[at] = ready_art(a.art[at].clone())
+        let _ = a.add(Shape { paths: [poly_path([pt(0.0, 0.0), pt(200.0, 0.0)])], brush: Brush { mine: true, ..a.brush } })
+        let b = App {}
+        b.sync_dirty()
+        assert b.load_text(a.encode(true))
+        let q = b.pool[b.doc.layers[0].items[0]].sh.brush
+        assert q.mine && q.own && q.dye == 0 && b.art[q.tip - 6].swap.len() == 2
+        let flat = std.bytes.Bytes.new()
+        put_own(mut flat, Shape { brush: Brush { mine: false, ..q }, ..b.pool[b.doc.layers[0].items[0]].sh.clone() }, b.art)
+        assert (flat.to_str() ?? "").contains("rgb(0,0,255)") && !(flat.to_str() ?? "").contains("rgb(54,165,115)")
+    }
+}
+test "older brushes and artwork know nothing of changed colours" {
+    let b = (try std.json.decode<Brush>("{\"own\":true}")).ok() ?? Brush {}
+    assert b.own && !b.mine
+    let t = (try std.json.decode<Art>("{\"cols\":[1]}")).ok() ?? Art {}
+    assert t.cols.len() == 1 && t.swap.len() == 0
+}

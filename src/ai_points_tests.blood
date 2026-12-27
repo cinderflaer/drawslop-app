@@ -1,0 +1,55 @@
+namespace drawslop
+
+priv fn a_disc(at: P, r: f32, n: u64) -> Path {
+    let v: Vec<P> = []
+    for i in 0..n { v.push(at.add(pt(std.f32.cos(i.to_f32() / n.to_f32() * 6.2832) * r, std.f32.sin(i.to_f32() / n.to_f32() * 6.2832) * r))) }
+    poly_path(v)
+}
+priv fn specks_paint(v: Vec<AiBit>) -> f32 {
+    let sum: f32 = 0.0
+    for b in v { for q in b.q {
+        let r: Vec<P> = []
+        for a in q.a { r.push(a.p) }
+        sum += area(r)
+    } }
+    sum
+}
+test "a brush of specks holds to the points Illustrator takes, with as much paint" {
+    let q: Vec<Path> = []
+    for i in 0..500u64 { q.push(a_disc(pt((i % 25).to_f32() * 3.0, (i / 25).to_f32() * 3.0), 0.3 + (i % 7).to_f32() * 0.15, 12)) }
+    let v: Vec<AiBit> = [AiBit { q: q[0..250].to_vec(), op: 0.5 }, AiBit { q: q[250..500].to_vec(), op: 0.9 }]
+    assert anchors_of(v) == 6000
+    let o = held_to(v, ART_POINTS)
+    assert anchors_of(o) <= ART_POINTS && anchors_of(o) > ART_POINTS - 20 && o.len() == 2 && o[0].op == 0.5
+    assert std.f32.abs(specks_paint(o) / specks_paint(v) - 1.0) < 0.01
+    // The largest keep their shape, and every speck is where it was.
+    let large: u64 = 0
+    for i in 0..250u64 {
+        if o[0].q[i].a.len() == 12 { large += 1 }
+        assert std.f32.abs(o[0].q[i].a[0].p.x - v[0].q[i].a[0].p.x) < 0.5
+    }
+    assert large > 20
+}
+test "a brush within the limit stays as it is, one far over it loses only its smallest specks" {
+    let few: Vec<AiBit> = [AiBit { q: [a_disc(P {}, 5.0, 40)], op: 1.0 }]
+    assert held_to(few, ART_POINTS)[0].q[0].a.len() == 40
+    let q: Vec<Path> = [a_disc(pt(50.0, 50.0), 20.0, 60)]
+    for i in 0..400u64 { q.push(a_disc(pt(i.to_f32(), 0.0), 0.2, 8)) }
+    let v: Vec<AiBit> = [AiBit { q: q }]
+    let o = held_to(v, 900)
+    assert anchors_of(o) <= 900 && o[0].q[0].a.len() == 60 && o[0].q.len() > 250
+    assert specks_paint(o) / specks_paint(v) > 0.95
+}
+test "one heavy outline is never taken apart" {
+    let v: Vec<AiBit> = [AiBit { q: [a_disc(P {}, 30.0, 5000)] }]
+    assert held_to(v, ART_POINTS)[0].q[0].a.len() == 5000
+}
+test "a hole stays a hole when it gets fewer points" {
+    let ring = a_disc(P {}, 2.0, 20)
+    let hole: Vec<P> = []
+    for i in 0..20u64 { hole.push(ring.a[19 - i].p.mul(0.5)) }
+    let z = as_speck(poly_path(hole), 5)
+    let r: Vec<P> = []
+    for a in z.a { r.push(a.p) }
+    assert z.a.len() == 5 && area(r) < 0.0
+}

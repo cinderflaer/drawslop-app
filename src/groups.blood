@@ -1,0 +1,781 @@
+/// Groups of strokes. One tap takes the whole group, a double tap goes into it. A group is a list of shape numbers in its layer and its members lie
+/// next to each other there, so painting knows nothing of groups.
+///
+/// A hidden group is not in the list of its layer at all: one empty shape, the gap, keeps its place. So nothing that paints, exports or looks for
+/// strokes has to ask whether something is hidden. In a file its members are back in the layer: an older version of the app shows them.
+namespace drawslop
+
+/// id is its own in the whole drawing. gap: the shape that keeps the place of a hidden group.
+@derive(std.Json)
+pub struct Group { id: u64 = 0, name: str = "", hide: bool = false, lock: bool = false, gap: u64 = 0, items: Vec<u64> = [] }
+
+/// A shape with nothing in it.
+pub fn is_gap(s: Shape) -> bool { !s.fill && !s.stroke && s.paths.len() == 0 && s.tex.is_empty() && s.burn.len() == 0 }
+
+// ---- Finding groups
+/// The group a shape is in: its place in the list of the layer.
+pub fn Layer.group_with(l: Layer, id: u64) -> Option<u64> {
+    for g in 0..l.groups.len() { if l.groups[g].items.contains(id) { return .Some(g) } }
+    .None
+}
+/// Layer and place of the group with this number.
+pub fn App.group_at(a: App, id: u64) -> Option<(u64, u64)> {
+    for l in 0..a.doc.layers.len() { for g in 0..a.doc.layers[l].groups.len() { if a.doc.layers[l].groups[g].id == id { return .Some((l, g)) } } }
+    .None
+}
+/// The group with this number that can be worked in: there, shown and not locked.
+fn App.inside_of(a: App) -> Option<(u64, u64)> {
+    let .Some(id) = a.within else { return .None }
+    let .Some(q) = a.group_at(id) else { return .None }
+    let l: view Layer = a.doc.layers[q.0]
+    if l.groups[q.1].hide || l.groups[q.1].lock || !l.visible || l.ghost || l.locked { return .None }
+    .Some(q)
+}
+/// Shapes of a layer that stay as they are: those of locked groups.
+pub fn App.fixed(a: App, l: u64) -> Vec<u64> {
+    let v: Vec<u64> = []
+    for g in a.doc.layers[l].groups { if g.lock && !g.hide { v.append_copy(g.items) } }
+    v
+}
+/// Everything on a layer that can be selected.
+pub fn App.free_items(a: App, l: u64) -> Vec<u64> {
+    let no = a.fixed(l)
+    for g in a.doc.layers[l].groups { if g.hide { no.push(g.gap) } }
+    let v = a.doc.layers[l].items.clone()
+    if no.len() > 0 {
+        let shut = a.ticked(no)
+        v.retain { i => !shut[i] }
+    }
+    v
+}
+/// What a tap on a shape takes: its whole group, unless that is the one being worked in.
+pub fn App.taken_with(a: App, id: u64) -> Vec<u64> {
+    let .Some(l) = a.layer_of(id) else { return [id] }
+    let .Some(g) = a.doc.layers[l].group_with(id) else { return [id] }
+    if a.within == .Some(a.doc.layers[l].groups[g].id) { return [id] }
+    a.doc.layers[l].groups[g].items.clone()
+}
+/// The groups that are selected as a whole.
+pub fn App.sel_groups(a: App) -> Vec<(u64, u64)> {
+    let v: Vec<(u64, u64)> = []
+    if a.sel.len() == 0 { return v }
+    let on = a.ticked(a.sel)
+    for l in 0..a.doc.layers.len() { for g in 0..a.doc.layers[l].groups.len() {
+        if a.doc.layers[l].groups[g].hide { continue }
+        let all = true
+        for i in a.doc.layers[l].groups[g].items { if !on[i] {
+            all = false
+            break
+        } }
+        // A copied layer may still share its shapes: only the one they count for.
+        if all && a.layer_of(a.doc.layers[l].groups[g].items[0]) == .Some(l) { v.push((l, g)) }
+    } }
+    v
+}
+/// The one group that is selected, with nothing else.
+pub fn App.sel_group(a: App) -> Option<(u64, u64)> {
+    let v = a.sel_groups()
+    if v.len() == 1 && a.doc.layers[v[0].0].groups[v[0].1].items.len() == a.sel.len() { .Some(v[0]) } else { .None }
+}
+fn App.new_group_id(a: App) -> u64 {
+    let n: u64 = 0
+    for l in a.doc.layers { for g in l.groups { if g.id > n { n = g.id } } }
+    n + 1
+}
+/// "Group 1", or the first number that is free.
+fn App.new_group_name(a: App) -> str {
+    let n: u64 = 1
+    while true {
+        let s = "Group $n"
+        let had = false
+        for l in a.doc.layers { for g in l.groups { if g.name == s { had = true } } }
+        if !had { return s }
+        n += 1
+    }
+    "Group"
+}
+/// A copy of a group is a group of its own. One with a name of its own keeps that, a plain one gets the next number.
+fn App.copy_name(a: App, s: str) -> str {
+    if !s.starts_with("Group ") { return s.clone() }
+    if s.len() < 7 { return a.new_group_name() }
+    for i in 6..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return s.clone() } }
+    a.new_group_name()
+}
+
+// ---- Keeping the lists right
+/// Members of groups take the place of what they came from. Called by swap_in.
+pub fn Layer.follow(mut l: Layer, id: u64, by: Vec<u64>) {
+    let gone = false
+    for g in mut l.groups {
+        if g.hide && g.gap == id && by.len() == 1 { g.gap = by[0] }
+        if !g.items.contains(id) { continue }
+        let out: Vec<u64> = []
+        for q in g.items { if q == id { out.append_copy(by) } else { out.push(q) } }
+        g.items = move out
+        if g.items.len() == 0 { gone = true }
+    }
+    if gone { l.groups.retain { g => g.items.len() > 0 } }
+}
+/// Members lie next to each other: where they don't, they go to the topmost one.
+pub fn Layer.knit(mut l: Layer) {
+    if l.groups.len() == 0 { return }
+    // Which group was the last to claim a shape, by its number: groups times shapes is all this may cost.
+    let top: u64 = 0
+    for i in l.items { if i > top { top = i } }
+    let mark = Vec.filled(top + 1, 0u32)
+    for k in 0..l.groups.len() {
+        if l.groups[k].hide { continue }
+        let me = (k + 1).to_u32()
+        for i in l.groups[k].items { if i <= top { mark[i] = me } }
+        let mine: Vec<u64> = []
+        let first: u64 = 0
+        let last: u64 = 0
+        for i in 0..l.items.len() { if mark[l.items[i]] == me {
+            if mine.len() == 0 { first = i }
+            last = i
+            mine.push(l.items[i])
+        } }
+        if mine.len() > 0 && last - first + 1 != mine.len() {
+            let out: Vec<u64> = []
+            for i in 0..l.items.len() {
+                if i == last { out.append_copy(mine) } else { if mark[l.items[i]] != me { out.push(l.items[i]) } }
+            }
+            l.items = move out
+        }
+        l.groups[k].items = move mine
+    }
+    l.groups.retain { g => g.items.len() > 0 }
+}
+/// Puts a new shape at a place in a layer. In the middle of a group it belongs to that group.
+pub fn App.insert_at(mut a: App, l: u64, k: u64, id: u64) {
+    if k > 0 && k < a.doc.layers[l].items.len() {
+        let below = a.doc.layers[l].items[k - 1]
+        let above = a.doc.layers[l].items[k]
+        for g in mut a.doc.layers[l].groups { if !g.hide && g.items.contains(below) && g.items.contains(above) {
+            let out: Vec<u64> = []
+            for q in g.items {
+                if q == above { out.push(id) }
+                out.push(q)
+            }
+            g.items = move out
+        } }
+    }
+    a.doc.layers[l].items.insert(k, id) ?? ()
+}
+/// What the groups among these shapes are, by the places of their members in the list: to give copies of the shapes the same groups.
+pub fn App.groups_among(a: App, ids: Vec<u64>) -> Vec<Group> {
+    let v: Vec<Group> = []
+    let on = a.ticked(ids)
+    for l in 0..a.doc.layers.len() { for g in a.doc.layers[l].groups {
+        if g.hide || a.layer_of(g.items[0]) != .Some(l) { continue }
+        let at: Vec<u64> = []
+        // Most groups have nothing to do with it.
+        let some = false
+        for i in g.items { if on[i] { some = true } }
+        if !some { continue }
+        let mine = a.ticked(g.items)
+        for i in 0..ids.len() { if mine[ids[i]] { at.push(i) } }
+        if at.len() == g.items.len() { v.push(Group { name: g.name.clone(), lock: false, items: move at, id: g.id }) }
+    } }
+    v
+}
+/// Makes such groups on a layer, for the shapes in `ids`. `own`: the same groups in another place, not copies.
+pub fn App.regroup(mut a: App, l: u64, from: Vec<Group>, ids: Vec<u64>, own: bool) {
+    for g in from {
+        let v: Vec<u64> = []
+        for k in g.items { if k < ids.len() { v.push(ids[k]) } }
+        if v.len() == 0 { continue }
+        let made = Group { id: if own { g.id } else { a.new_group_id() }, name: if own { g.name.clone() } else { a.copy_name(g.name) }, items: move v }
+        a.doc.layers[l].groups.push(move made)
+    }
+}
+/// Copies of members, made while working in their group, stay in it: right above the rest.
+fn App.keep_in_group(mut a: App, made: Vec<u64>) {
+    let .Some(q) = a.inside_of() else { return }
+    let l = q.0
+    let last = a.doc.layers[l].groups[q.1].items[a.doc.layers[l].groups[q.1].items.len() - 1]
+    let out: Vec<u64> = []
+    for i in a.doc.layers[l].items {
+        if made.contains(i) { continue }
+        out.push(i)
+        if i == last { for k in made { if a.doc.layers[l].items.contains(k) { out.push(k) } } }
+    }
+    a.doc.layers[l].items = move out
+    a.doc.layers[l].groups[q.1].items.append_copy(made)
+    a.soil(l)
+}
+/// The groups of a layer for a copy of that layer.
+pub fn App.groups_again(mut a: App, l: u64, from: Vec<Group>) {
+    for g in from {
+        let id = a.new_group_id()
+        let name = a.copy_name(g.name)
+        a.doc.layers[l].groups.push(Group { id: id, name: move name, ..g.clone() })
+    }
+}
+/// Hidden members of a layer that is moved as a whole.
+pub fn App.map_hidden(mut a: App, l: u64, m: Mat) needs { Host } {
+    for g in 0..a.doc.layers[l].groups.len() {
+        if !a.doc.layers[l].groups[g].hide { continue }
+        let v: Vec<u64> = []
+        for i in a.doc.layers[l].groups[g].items.clone() {
+            let s = a.pool[i].sh.clone()
+            s.map(m)
+            v.push(a.alloc(move s))
+        }
+        a.doc.layers[l].groups[g].items = move v
+    }
+}
+
+// ---- In a file
+/// The layer as a file has it: hidden members are in the list.
+pub fn Layer.filed(l: Layer) -> Layer {
+    let q = l.clone()
+    for g in mut q.groups {
+        if !g.hide { continue }
+        let out: Vec<u64> = []
+        for i in q.items { if i == g.gap { out.append_copy(g.items) } else { out.push(i) } }
+        q.items = move out
+        g.gap = 0
+    }
+    q
+}
+/// After opening a file: groups that don't add up are put right, and hidden members go out of the list.
+pub fn App.unfile_groups(mut a: App) needs { Host } {
+    let seen: Vec<u64> = []
+    for l in 0..a.doc.layers.len() {
+        let had: Vec<bool> = Vec.filled(a.pool.len(), false)
+        for k in 0..a.doc.layers[l].groups.len() {
+            let v = a.doc.layers[l].groups[k].items.clone()
+            v.retain { i => i >= had.len() || !had[i] }
+            for i in v { if i < had.len() { had[i] = true } }
+            a.doc.layers[l].groups[k].items = move v
+            let id = a.doc.layers[l].groups[k].id
+            if id == 0 || seen.contains(id) {
+                id = a.new_group_id()
+                a.doc.layers[l].groups[k].id = id
+            }
+            seen.push(id)
+        }
+        // Only what is on the layer counts; members that lie apart come together.
+        let away: Vec<u64> = []
+        for g in mut a.doc.layers[l].groups { if g.hide {
+            g.hide = false
+            away.push(g.id)
+        } }
+        a.doc.layers[l].knit()
+        for id in away { if a.group_at(id) is .Some(q) { a.put_away(q.0, q.1) } }
+    }
+}
+
+// ---- Grouping
+/// Which shapes would look different the other way round: worked out when asked, and kept. Along a stroke no more than some sixty places are looked at,
+/// and where that leaves doubt they count as touching.
+struct Clash { of: Map<u64, u64> = Map.new(), lines: Vec<Vec<Vec<P>>> = [], wide: Vec<f32> = [], known: Map<u64, bool> = Map.new() }
+fn Clash.line(mut c: Clash, a: App, id: u64) -> u64 {
+    if c.of.lookup(id) is .Some(k) { return k }
+    let all: u64 = 0
+    let v: Vec<Vec<P>> = []
+    let gap: f32 = 0.0
+    let fs: Vec<Vec<S>> = []
+    for q in a.pool[id].sh.paths {
+        let f = flatten(q, 1.0, 1)
+        all += f.len()
+        fs.push(move f)
+    }
+    let skip = all / 64 + 1
+    for f in fs {
+        let o: Vec<P> = []
+        let k: u64 = 0
+        while k < f.len() {
+            if o.len() > 0 && skip > 1 { gap = fmax(gap, o[o.len() - 1].dist(f[k].p) * 0.5) }
+            o.push(f[k].p)
+            k = if k + skip < f.len() { k + skip } else { if k + 1 < f.len() { f.len() - 1 } else { f.len() } }
+        }
+        v.push(move o)
+    }
+    c.lines.push(move v)
+    c.wide.push(a.reach(id) + gap)
+    c.of.insert(id, c.lines.len() - 1)
+    c.lines.len() - 1
+}
+/// Paint that only covers, in one colour.
+fn flat_ink(s: Shape) -> Option<u32> {
+    if s.wipe || s.atop || s.burn.len() > 0 || !s.tex.is_empty() || s.fill == s.stroke || s.fill && (s.flook.mat != 0 || s.grad.kind > 0) { return .None }
+    if s.fill { return if s.fc.a > 0.995 { .Some(s.fc.pack()) } else { .None } }
+    let b = s.brush
+    if s.sc.a < 0.995 || b.opacity < 0.995 || b.mode == MODE_WATER || b.mode == MODE_OIL || b.look.mat != 0 || b.mode == MODE_DAB && (b.dab.tool != 0 || b.dab.blend != 0) || b.mode == MODE_PATTERN || b.mode == MODE_ART || b.mode == MODE_STAMP { return .None }
+    .Some(s.sc.pack())
+}
+fn Clash.of_two(mut c: Clash, a: App, i: u64, j: u64) -> bool {
+    if !a.boxes_meet(i, j) { return false }
+    let key = if i < j { i * 4294967296 + j } else { j * 4294967296 + i }
+    if c.known.lookup(key) is .Some(v) { return v }
+    // The same ink over itself is the same picture, and so are two erasers.
+    let out = !(rubs_out(a.pool[i].sh) && rubs_out(a.pool[j].sh))
+    if out { if flat_ink(a.pool[i].sh) is .Some(p) { if flat_ink(a.pool[j].sh) == .Some(p) { out = false } } }
+    if out && !a.pool[i].sh.fill && !a.pool[j].sh.fill && a.pool[i].sh.stroke && a.pool[j].sh.stroke {
+        let u = c.line(a, i)
+        let v = c.line(a, j)
+        let far = c.wide[u] + c.wide[v]
+        out = false
+        for p in c.lines[u] { for q in c.lines[v] { for k in 0..p.len() {
+            if out { break }
+            for z in 0..q.len() { if line_gap(p[if k > 0 { k - 1 } else { 0 }], p[k], q[if z > 0 { z - 1 } else { 0 }], q[z]) < far {
+                out = true
+                break
+            } }
+        } } }
+    }
+    c.known.insert(key, out)
+    out
+}
+/// The order of a layer with these shapes next to each other, and how many pairs of overlapping paint would look different by it. As Illustrator does,
+/// they go to the topmost one and what lay between goes under them; but where that would show and going over them would not, it goes over them.
+pub fn App.gathered(a: App, items: Vec<u64>, ids: Vec<u64>, groups: Vec<Group>) -> (Vec<u64>, u64) {
+    let lo = items.len()
+    let hi: u64 = 0
+    let mine: Vec<u64> = []
+    let picked = a.ticked(ids)
+    let is_mine: Vec<bool> = []
+    for i in 0..items.len() {
+        let on = picked[items[i]]
+        is_mine.push(on)
+        if !on { continue }
+        if lo == items.len() { lo = i }
+        hi = i
+        mine.push(items[i])
+    }
+    if mine.len() == 0 { return (items.clone(), 0) }
+    // Everything else in pieces that stay together, with where each begins and ends.
+    let units: Vec<Vec<u64>> = []
+    let ends: Vec<(u64, u64)> = []
+    // The group of every shape, by its place in the list plus one.
+    let done: Vec<bool> = Vec.filled(a.pool.len(), false)
+    let of: Vec<u32> = Vec.filled(a.pool.len(), 0u32)
+    for k in 0..groups.len() { for i in groups[k].items { of[i] = (k + 1).to_u32() } }
+    let parts: Vec<Vec<u64>> = Vec.filled(groups.len(), [])
+    for i in 0..items.len() { if of[items[i]] > 0 && !is_mine[i] { parts[of[items[i]].to_u64() - 1].push(i) } }
+    for i in 0..items.len() {
+        let id = items[i]
+        if is_mine[i] || done[id] { continue }
+        let v: Vec<u64> = [id]
+        let last = i
+        if of[id] > 0 { for k in parts[of[id].to_u64() - 1] { if k > i {
+            v.push(items[k])
+            done[items[k]] = true
+            last = k
+        } } }
+        units.push(move v)
+        ends.push((i, last))
+    }
+    let n = units.len()
+    let c = Clash {}
+    let net = a.net_of(items)
+    let near: Vec<u64> = []
+    // Where each lies, and in which of those pieces.
+    let spot: Vec<u32> = Vec.filled(a.pool.len(), 0u32)
+    for i in 0..items.len() { spot[items[i]] = i.to_u32() }
+    let unit: Vec<u32> = Vec.filled(items.len(), 0u32)
+    for u in 0..n { for q in units[u] { unit[spot[q].to_u64()] = u.to_u32() } }
+    let best: Vec<u64> = []
+    let least: u64 = 1000000000
+    for way in 0..4u64 {
+        let up: Vec<bool> = Vec.filled(n, false)
+        for u in 0..n {
+            if ends[u].1 < lo { continue }
+            if ends[u].0 > hi {
+                up[u] = true
+                continue
+            }
+            if way == 0 { continue }
+            if way == 3 {
+                up[u] = true
+                continue
+            }
+            // 1: over them as soon as it covers something that comes along. 2: to the side where it covers, or is covered by, the least.
+            let over: u64 = 0
+            let under: u64 = 0
+            for q in units[u] {
+                let me = spot[q].to_u64()
+                net.around(me, 0, mut near)
+                for k in near {
+                    if k < lo || k > hi || !is_mine[k] { continue }
+                    let past = me >= lo && me < k
+                    if (way == 2 || !past && over == 0) && c.of_two(a, items[k], q) { if past { under += 1 } else { over += 1 } }
+                }
+                for k in near {
+                    if is_mine[k] { continue }
+                    let z = unit[k].to_u64()
+                    if z < u && up[z] && ends[z].0 <= hi && (way == 2 || over == 0) && c.of_two(a, items[k], q) { over += 1 }
+                }
+            }
+            up[u] = if way == 1 { over > 0 } else { over > under }
+        }
+        let out: Vec<u64> = []
+        for u in 0..n { if !up[u] { out.append_copy(units[u]) } }
+        out.append_copy(mine)
+        for u in 0..n { if up[u] { out.append_copy(units[u]) } }
+        let k = a.upsets_by(mut c, mut net, items, out)
+        if k < least {
+            least = k
+            best = move out
+        }
+        if least == 0 { break }
+    }
+    (best, least)
+}
+fn App.upsets(a: App, from: Vec<u64>, to: Vec<u64>) -> u64 {
+    let c = Clash {}
+    let net = a.net_of(from)
+    a.upsets_by(mut c, mut net, from, to)
+}
+/// How much differs between two orders of the same shapes: overlapping ones that change places, and wet strokes that share their water in one and not in the other.
+/// `net`: laid over the first of them.
+fn App.upsets_by(a: App, mut c: Clash, mut net: Net, from: Vec<u64>, to: Vec<u64>) -> u64 {
+    let lo: u64 = 0
+    while lo < from.len() && from[lo] == to[lo] { lo += 1 }
+    if lo == from.len() { return 0 }
+    let hi = from.len()
+    while hi > lo && from[hi - 1] == to[hi - 1] { hi -= 1 }
+    let at: Map<u64, u64> = Map.new()
+    for i in lo..hi { at.insert(to[i], i) }
+    let n: u64 = 0
+    let place: Vec<u64> = []
+    for i in lo..hi { place.push(at.lookup(from[i]) ?? 0) }
+    let near: Vec<u64> = []
+    for i in lo..hi {
+        net.around(i, i + 1, mut near)
+        for j in near { if j < hi && place[j - lo] < place[i - lo] && c.of_two(a, from[i], from[j]) { n += 1 } }
+    }
+    // Strokes one after another in live water run into each other.
+    let r = a.pools(from)
+    let q = a.pools(to)
+    let new: Map<u64, u64> = Map.new()
+    for i in 0..to.len() { if q[i] > 0 { new.insert(to[i], q[i]) } }
+    for i in 0..from.len() {
+        if r[i] == 0 { continue }
+        net.around(i, i + 1, mut near)
+        for j in near {
+            if r[j] == 0 { continue }
+            if (r[i] == r[j]) != ((new.lookup(from[i]) ?? 0) == (new.lookup(from[j]) ?? 0)) { n += 1 }
+        }
+    }
+    n
+}
+/// For every shape the number of its pool of water, 0 without water.
+fn App.pools(a: App, v: Vec<u64>) -> Vec<u64> {
+    let o: Vec<u64> = []
+    let n: u64 = 1
+    for i in v {
+        if is_wet(a.pool[i].sh) { o.push(n) } else {
+            n += 1
+            o.push(0)
+        }
+    }
+    o
+}
+/// Whether paint can come to this layer from another one, or leave it, and still look the same.
+fn App.like_paper(a: App, l: u64) -> bool {
+    let k: view Layer = a.doc.layers[l]
+    k.blend == 0 && k.opacity > 0.999 && !k.clip && k.grain == 0 && !k.locked && !(l + 1 < a.doc.layers.len() && a.doc.layers[l + 1].clip)
+}
+/// What is selected becomes one group, on the layer of the topmost shape.
+pub fn App.group_sel(mut a: App) {
+    let ids = a.sel_in_order()
+    if ids.len() < 2 { return a.say("Select two or more lines first") }
+    if a.sel_group().is_some() { return a.say("This is one group already") }
+    let l = a.layer_of(ids[ids.len() - 1]) ?? a.cur
+    let far: Vec<u64> = []
+    let from: Vec<u64> = []
+    let picked = a.ticked(ids)
+    let here = a.ticked(a.doc.layers[l].items)
+    for i in ids { if !here[i] {
+        far.push(i)
+        let k = a.layer_of(i) ?? l
+        if !from.contains(k) { from.push(k) }
+    } }
+    if far.len() > 0 {
+        from.push(l)
+        for k in from { if !a.like_paper(k) { return a.say("A group lies on one layer, and ${a.doc.layers[k].name} has a look of its own. Move them to one layer first") } }
+    }
+    // How it will lie, before anything is changed.
+    let items: Vec<u64> = []
+    let more = far.clone()
+    for i in a.doc.layers[l].items {
+        if picked[i] {
+            items.append_copy(more)
+            more.clear()
+        }
+        items.push(i)
+    }
+    let left = a.doc.layers[l].groups.clone()
+    for g in mut left { if !g.hide { g.items.retain { i => !picked[i] } } }
+    left.retain { g => g.items.len() > 0 }
+    let q = a.gathered(items, ids, left)
+    let lost = q.1
+    if far.len() > 0 {
+        let c = Clash {}
+        // What lies over them in their own layer, in those between, and in this one up to where they go.
+        for i in far {
+            let k = a.layer_of(i) ?? l
+            let over = false
+            for z in k..=l {
+                if !a.doc.layers[z].visible { continue }
+                for o in a.doc.layers[z].items {
+                    if z == l && picked[o] { break }
+                    if over && !picked[o] && c.of_two(a, i, o) { lost += 1 }
+                    if o == i { over = true }
+                }
+            }
+        }
+    }
+    // Said once; a second tap means it.
+    if lost > 0 && a.now - a.warned > 6000.0 {
+        a.warned = a.now
+        return a.say("Other paint lies in between, so this would look different. Tap again to group")
+    }
+    a.warned = -100000.0
+    a.mark()
+    a.swap_all(far, Vec.filled(far.len(), []))
+    // They leave the groups they were in.
+    if !same_ids(q.0, a.doc.layers[l].items) {
+        a.doc.layers[l].items = q.0.clone()
+        a.soil(l)
+    }
+    a.doc.layers[l].groups = move left
+    let name = a.new_group_name()
+    let id = a.new_group_id()
+    a.doc.layers[l].groups.push(Group { id: id, name: name.clone(), items: ids.clone() })
+    a.within = .None
+    a.cur = l
+    a.nodes.clear()
+    a.sel = ids.clone()
+    a.nav_new = true
+    a.say(if from.len() > 0 { "$name, on ${a.doc.layers[l].name}" } else { "$name. Double tap it to change one line" })
+}
+/// Takes the selected groups apart. What was in them stays selected, and nothing moves.
+pub fn App.ungroup_sel(mut a: App) {
+    let v = a.sel_groups()
+    if v.len() == 0 { return a.say("Select a group first") }
+    a.mark()
+    let ids: Vec<u64> = []
+    for q in v { ids.push(a.doc.layers[q.0].groups[q.1].id) }
+    for l in mut a.doc.layers { l.groups.retain { g => !ids.contains(g.id) } }
+    a.within = .None
+    a.say(if ids.len() == 1 { "Ungrouped" } else { "${ids.len()} groups taken apart" })
+}
+/// Takes the members out of the list of their layer; the gap stays in their place.
+fn App.put_away(mut a: App, l: u64, g: u64) needs { Host } {
+    let gap = a.alloc(Shape { stroke: false })
+    let mine = a.ticked(a.doc.layers[l].groups[g].items)
+    let out: Vec<u64> = []
+    let put = false
+    for i in a.doc.layers[l].items {
+        if !mine[i] {
+            out.push(i)
+            continue
+        }
+        if !put { out.push(gap) }
+        put = true
+    }
+    a.doc.layers[l].items = move out
+    a.doc.layers[l].groups[g].hide = true
+    a.doc.layers[l].groups[g].gap = gap
+    a.sel.retain { i => !mine[i] }
+    a.soil(l)
+    a.nav_new = true
+}
+fn App.take_out(mut a: App, l: u64, g: u64) {
+    let mine = a.doc.layers[l].groups[g].items.clone()
+    let gap = a.doc.layers[l].groups[g].gap
+    let out: Vec<u64> = []
+    for i in a.doc.layers[l].items { if i == gap { out.append_copy(mine) } else { out.push(i) } }
+    a.doc.layers[l].items = move out
+    a.doc.layers[l].groups[g].hide = false
+    a.doc.layers[l].groups[g].gap = 0
+    a.soil(l)
+    a.nav_new = true
+}
+/// Shows or hides a group.
+pub fn App.hide_group(mut a: App, id: u64, on: bool) needs { Host } {
+    let .Some(q) = a.group_at(id) else { return }
+    if a.doc.layers[q.0].groups[q.1].hide == on { return }
+    a.mark()
+    if on { a.put_away(q.0, q.1) } else { a.take_out(q.0, q.1) }
+    a.nodes.clear()
+    if a.within == .Some(id) { a.within = .None }
+}
+/// Locks a group, or lets go of it.
+pub fn App.lock_group(mut a: App, id: u64, on: bool) {
+    let .Some(q) = a.group_at(id) else { return }
+    if a.doc.layers[q.0].groups[q.1].lock == on { return }
+    a.mark()
+    a.doc.layers[q.0].groups[q.1].lock = on
+    if !on { return }
+    let mine = a.ticked(a.doc.layers[q.0].groups[q.1].items)
+    a.sel.retain { i => !mine[i] }
+    a.nodes.clear()
+    if a.within == .Some(id) { a.within = .None }
+}
+/// Shows every hidden group, or unlocks every locked one, in one step.
+fn App.free_all(mut a: App, hidden: bool) {
+    a.mark()
+    for l in 0..a.doc.layers.len() { for g in 0..a.doc.layers[l].groups.len() {
+        if hidden && a.doc.layers[l].groups[g].hide { a.take_out(l, g) }
+        if !hidden { a.doc.layers[l].groups[g].lock = false }
+    } }
+}
+/// How many groups are hidden, and how many are locked.
+fn App.put_by(a: App) -> (u64, u64) {
+    let n = (0u64, 0u64)
+    for l in a.doc.layers { for g in l.groups {
+        if g.hide { n.0 += 1 } else { if g.lock { n.1 += 1 } }
+    } }
+    n
+}
+/// Goes into a group with one of its members selected.
+pub fn App.go_inside(mut a: App, id: u64) -> bool {
+    let .Some(l) = a.layer_of(id) else { return false }
+    let .Some(g) = a.doc.layers[l].group_with(id) else { return false }
+    if a.within == .Some(a.doc.layers[l].groups[g].id) { return false }
+    a.within = .Some(a.doc.layers[l].groups[g].id)
+    a.sel = [id]
+    a.say("In ${a.doc.layers[l].groups[g].name}. Tap outside it to leave")
+    true
+}
+/// Steps back out, with the whole group selected.
+pub fn App.step_out(mut a: App) -> bool {
+    let q = a.inside_of()
+    a.within = .None
+    let .Some(p) = q else { return false }
+    a.sel = a.doc.layers[p.0].groups[p.1].items.clone()
+    true
+}
+/// Whether something that rubs out with a brush would go over a locked group. What such a stroke takes away can't be kept from one group,
+/// so the stroke is not made.
+pub fn App.over_locked(a: App, s: Shape) -> bool {
+    let no = a.fixed(a.cur)
+    if no.len() == 0 { return false }
+    let r = s.brush.size * 0.5
+    for q in s.paths {
+        let f = flatten(q, 0.5, 2)
+        for k in 0..f.len() {
+            let from = f[if k > 0 { k - 1 } else { 0 }].p
+            let m = std.f32.ceil(from.dist(f[k].p) / fmax(r * 0.7, 0.5)).to_u64() + 1
+            for z in 1..=m {
+                let p = from.mix(f[k].p, z.to_f32() / m.to_f32())
+                for i in no { if hits(a, i, p, r * f[k].w) { return true } }
+            }
+        }
+    }
+    false
+}
+
+// ---- On the screen
+/// The name of the group above the selection, a button to give it another one.
+pub fn App.group_tag(mut a: App) {
+    if a.tool != .Select || a.sel.len() == 0 || a.bending() || a.drag != .None && a.drag != .Ui && a.drag != .Bend { return }
+    let in_it = a.inside_of()
+    let .Some(q) = if in_it.is_some() { in_it } else { a.sel_group() } else { return }
+    let id = a.doc.layers[q.0].groups[q.1].id
+    let name = a.doc.layers[q.0].groups[q.1].name.clone()
+    let d = a.dpi
+    let c = a.theme().on
+    let m = a.view()
+    let lo = pt(1.0e9, 1.0e9)
+    let hi = pt(-1.0e9, -1.0e9)
+    let box = (pt(1.0e9, 1.0e9), pt(-1.0e9, -1.0e9))
+    for i in a.doc.layers[q.0].groups[q.1].items {
+        box.0 = pt(fmin(box.0.x, a.pool[i].lo.x), fmin(box.0.y, a.pool[i].lo.y))
+        box.1 = pt(fmax(box.1.x, a.pool[i].hi.x), fmax(box.1.y, a.pool[i].hi.y))
+    }
+    for p in [box.0, pt(box.1.x, box.0.y), box.1, pt(box.0.x, box.1.y)] {
+        let e = m.apply(p)
+        lo = pt(fmin(lo.x, e.x), fmin(lo.y, e.y))
+        hi = pt(fmax(hi.x, e.x), fmax(hi.y, e.y))
+    }
+    if in_it.is_some() {
+        // The group around what is being changed, in dashes.
+        let v: [P; 4] = [m.apply(box.0), m.apply(pt(box.1.x, box.0.y)), m.apply(box.1), m.apply(pt(box.0.x, box.1.y))]
+        for k in 0..4u64 {
+            let p = v[k]
+            let e = v[(k + 1) % 4]
+            let n = clampf(p.dist(e) / (9.0 * d), 1.0, 160.0).to_u64()
+            for i in 0..n { a.line(p.mix(e, i.to_f32() / n.to_f32()), p.mix(e, (i.to_f32() + 0.55) / n.to_f32()), 1.2 * d, c.fade(0.7)) }
+        }
+    }
+    let s = a.fitted(1, if in_it.is_some() { "In $name" } else { name }, 180.0 * d)
+    let w = a.text_w(1, s) + 44.0 * d
+    let h = 28.0 * d
+    // Above the left corner, clear of the handles, and always on the screen.
+    let top = m.apply(pt((box.0.x + box.1.x) * 0.5, box.0.y))
+    let left = if in_it.is_none() && a.rot == 0.0 { fmin(lo.x, top.x - 16.0 * d - w) } else { lo.x }
+    let x = clampf(left, 70.0 * d, fmax(a.w - w - 70.0 * d, 70.0 * d))
+    let y = clampf(lo.y - h - 18.0 * d, a.top() + 8.0 * d, a.h - a.bar_tall - h - 12.0 * d)
+    a.zone(x, y - 8.0 * d, w, h + 16.0 * d)
+    a.box(x, y, w, h, 14.0 * d, c)
+    a.text(1, x + 12.0 * d, y + h * 0.5, s, rgb(0xffffff))
+    a.icon(I_NAME, x + w - 18.0 * d, y + h * 0.5, 14.0 * d, rgb(0xffffff).fade(0.9))
+    let hit = a.tap(9107, x, y - 8.0 * d, w, h + 16.0 * d)
+    a.reads(9107, name)
+    if hit { a.name_it(4, id) }
+}
+/// The buttons for groups in the row above the selection bar: how many there are.
+pub fn App.group_words(a: App) -> Vec<(u64, str)> {
+    let mask: (u64, str) = if a.is_tied() { (9110, "Remove mask") } else { (9109, if a.tying { "Tap the shape" } else { "Mask inside" }) }
+    let own: (u64, str) = (3830, "Gradient")
+    if a.sel_group().is_some() { [(9102, "Ungroup"), (9103, "Hide"), (9104, "Lock"), mask, own] } else { [(9101, "Group"), mask, own] }
+}
+pub fn App.group_do(mut a: App, id: u64) needs { Host, std.tasks.Tasks } {
+    let one = a.sel_group()
+    match id {
+        9101 => a.group_sel()
+        9102 => a.ungroup_sel()
+        9103 => if one is .Some(q) {
+            a.hide_group(a.doc.layers[q.0].groups[q.1].id, true)
+            a.say("Hidden. Show it again below, with nothing selected")
+        }
+        9104 => if one is .Some(q) {
+            a.lock_group(a.doc.layers[q.0].groups[q.1].id, true)
+            a.say("Locked. Unlock it below, with nothing selected")
+        }
+        9105 => a.free_all(true)
+        9106 => a.free_all(false)
+        9109 => a.tie_ask()
+        9110 => a.untie()
+        3830 => a.grad_open()
+        _ => {}
+    }
+}
+
+// ---- In exports
+/// The name of a group for an SVG, as Illustrator writes and reads it. An id occurs once in a file.
+pub fn App.group_tag_svg(a: App, l: u64, g: u64) -> str {
+    let id = id_of(a.doc.layers[l].groups[g].name)
+    let me = a.doc.layers[l].groups[g].id
+    let twin = id.is_empty() || id == "Canvas" || id == "Base" || id == "Clip"
+    for k in a.doc.layers {
+        if id_of(k.name) == id { twin = true }
+        for z in k.groups { if z.id < me && id_of(z.name) == id { twin = true } }
+    }
+    if twin { id = if id.is_empty() { "Group-$me" } else { "$id-g$me" } }
+    let name = a.doc.layers[l].groups[g].name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+    "id=\"$id\" data-name=\"$name\" inkscape:label=\"$name\""
+}
+/// Begins and ends groups while the shapes of a layer are written one by one: `open` is the group that is open, 0 for none.
+pub fn App.group_turn(a: App, mut o: std.bytes.Bytes, mut open: u64, l: u64, ids: Vec<u64>) {
+    let now: u64 = 0
+    if ids.len() > 0 { if a.doc.layers[l].group_with(ids[0]) is .Some(g) {
+        let all = true
+        for i in ids { if !a.doc.layers[l].groups[g].items.contains(i) { all = false } }
+        if all { now = a.doc.layers[l].groups[g].id }
+    } }
+    if now == open { return }
+    if open > 0 { o.push_str("</g>\n") }
+    open = now
+    if now > 0 { if a.group_at(now) is .Some(q) { o.push_str("<g ${a.group_tag_svg(q.0, q.1)}>\n") } }
+}
+pub fn App.is_fixed(a: App, id: u64) -> bool {
+    for l in a.doc.layers { for g in l.groups { if g.lock && !g.hide && g.items.contains(id) { return true } } }
+    false
+}

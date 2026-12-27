@@ -1,0 +1,34 @@
+/// Edges of strokes made of many dabs. Every dab ends in one dot of half covered edge, so that it looks smooth; where dabs lie over each
+/// other those halves add up to a full dot, and the stroke comes out about half a dot too wide on either side: a line that is a quarter
+/// too heavy at 100% and gets thinner as one zooms in. A tip of solid ink covers a spot as much as its best dab there does, no more:
+/// the shader is told so with a build below nothing.
+namespace drawslop
+
+/// Tips that are full inside and end in a sharp edge: Hard round, Rough ink, Spatter, Square, Ink drop. The others have weaker parts, which are
+/// meant to fill up dab by dab.
+fn solid_tip(tip: u64) -> bool { tip == 1 || tip == 3 || tip == 10 || tip == 22 || tip == 23 }
+/// False gives back the old look: the sum of all dabs. See sides() in native/shaders.hlsl.h for what is the best.
+const BEST_DAB: bool = true
+pub fn Brush.best_dab(b: Brush) -> bool { BEST_DAB && b.solid_dabs() }
+/// Whether all dabs of a brush are of full strength, so that laying one over another can only thicken its edge.
+pub fn Brush.solid_dabs(b: Brush) -> bool {
+    let d = b.dab
+    let t = d.main
+    if d.ps is .Some(_) { return false }
+    let full = t.flow >= 0.999 && t.flow_jit == 0.0 && d.p_flow == 0.0 && d.t_flow == 0.0 && b.lead <= 0.0
+    let dry = t.grain == 0 && d.wet == 0.0 && d.burnt == 0.0 && d.gran == 0.0 && d.relief == 0.0
+    full && dry && d.dual == 0 && (d.tool == 0 || d.tool == 3) && solid_tip(t.tip)
+}
+
+/// Issue 174. Photoshop's hard texture modes put a step on the tip, at 100%. On the finer tip of a closer look more paint passes it, and a pencil grows
+/// darker as one zooms in. With this on the dabs keep the look of 100% above it, and that is broken into fine specks when the stroke is laid: see
+/// specked() in native/shaders.hlsl.h. Up to 100%, under a smudge and in traced exports nothing changes. Off: the old look.
+const FINE_SPECKS: bool = true
+/// How strong the specks are, 0 for none.
+pub fn Brush.fine_specks(b: Brush) -> f32 { if FINE_SPECKS { b.specks_due() } else { 0.0 } }
+/// Only brushes whose grain is such a step have them, and those of little flow weaker ones, for their strokes are an even grey.
+fn Brush.specks_due(b: Brush) -> f32 {
+    let .Some(p) = b.dab.ps else { return 0.0 }
+    let paints = b.dab.tool != 1 && b.dab.tool != 2
+    if p.each && b.dab.main.grain > 0 && paints && p.tmode >= 7 { fmax(std.f32.pow(fmin(b.dab.main.flow * 1.25, 1.0), 1.5), 0.01) } else { 0.0 }
+}

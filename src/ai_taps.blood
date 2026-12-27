@@ -1,0 +1,55 @@
+/// How strong a tap of the pen is. A tap has hardly any line, so what lies along its middle says little about it, least of all with the grain of paper
+/// in it: a light touch of a wide pencil leaves a few specks, and its print without the paper is a large even patch. What does tell is all the paint
+/// together: the print is made as see-through as gives it just that much. The paper then lets through what fits with that, so the specks are back.
+namespace drawslop
+
+/// How large a solid patch would hold as much paint as this artwork does.
+fn art_ink(v: Vec<AiBit>) -> f32 {
+    let sum: f32 = 0.0
+    // Pieces lie in each other: under the next one there is that much less left to cover.
+    let left: f32 = 1.0
+    for b in v {
+        let s: f32 = 0.0
+        for r in rings(Shape { paths: b.q.clone() }, 0.05) { s += area(r) }
+        sum += std.f32.abs(s) * b.op * left
+        left = left * (1.0 - b.op)
+    }
+    sum
+}
+/// How strong each tap has to be of the ones that share a print, and how much stronger the print itself: `need` is how much paint each left, held
+/// against what the print has at the size it is used. A tap can be made weaker than its print, but not stronger.
+fn tap_share(need: Vec<f32>) -> f32 { if need.len() == 0 { 1.0 } else { clampf(rank_at(need, 0.9), 1.0, 6.0) } }
+
+/// Gives every tap as much paint as it has in the app.
+fn App.settle_taps(a: App, mut j: StrokeJob) {
+    for i in 0..j.kinds.len() {
+        let k = j.kinds[i].clone()
+        if !k.dot || k.marks || k.how != LIVE_SCATTER || k.bits.len() == 0 { continue }
+        let has = art_ink(k.bits)
+        if has <= 0.0 { continue }
+        let ids: Vec<u64> = []
+        let need: Vec<f32> = []
+        for q in j.mixed {
+            if (j.of.lookup(q.1) ?? 9999) != i || ids.contains(q.1) { continue }
+            let .Some(ink) = j.ink.lookup(q.1) else { continue }
+            // As large as it is drawn, see pen_of; each of its paths is a print.
+            let room: f32 = 0.0
+            for p in a.pool[q.1].sh.paths {
+                let hi: f32 = 0.0
+                for e in paint_run(p, a.pool[q.1].sh.brush) { hi = fmax(hi, e.h) }
+                let f = hi / fmax(k.half, 0.001)
+                room += f * f
+            }
+            if room <= 0.0 { continue }
+            ids.push(q.1)
+            need.push(ink / (has * room))
+        }
+        let g = tap_share(need)
+        if g > 1.02 {
+            j.kinds[i].stronger(g)
+            // Laid down twice over is not twice as much paint where it is nearly solid already.
+            g = art_ink(j.kinds[i].bits) / has
+        }
+        for n in 0..ids.len() { j.strong.insert(ids[n], clampf(need[n] / fmax(g, 0.001), 0.0, 1.0)) }
+    }
+}

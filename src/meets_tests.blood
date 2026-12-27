@@ -1,0 +1,656 @@
+namespace drawslop
+
+// ---- As it was done before: every shape with every other.
+fn gathered_slow(a: App, items: Vec<u64>, ids: Vec<u64>, groups: Vec<Group>) -> (Vec<u64>, u64) {
+    let lo = items.len()
+    let hi: u64 = 0
+    let mine: Vec<u64> = []
+    let picked = a.ticked(ids)
+    let is_mine: Vec<bool> = []
+    for i in 0..items.len() {
+        let on = picked[items[i]]
+        is_mine.push(on)
+        if !on { continue }
+        if lo == items.len() { lo = i }
+        hi = i
+        mine.push(items[i])
+    }
+    if mine.len() == 0 { return (items.clone(), 0) }
+    // Everything else in pieces that stay together, with where each begins and ends.
+    let units: Vec<Vec<u64>> = []
+    let ends: Vec<(u64, u64)> = []
+    // The group of every shape, by its place in the list plus one.
+    let done: Vec<bool> = Vec.filled(a.pool.len(), false)
+    let of: Vec<u32> = Vec.filled(a.pool.len(), 0u32)
+    for k in 0..groups.len() { for i in groups[k].items { of[i] = (k + 1).to_u32() } }
+    let parts: Vec<Vec<u64>> = Vec.filled(groups.len(), [])
+    for i in 0..items.len() { if of[items[i]] > 0 && !is_mine[i] { parts[of[items[i]].to_u64() - 1].push(i) } }
+    for i in 0..items.len() {
+        let id = items[i]
+        if is_mine[i] || done[id] { continue }
+        let v: Vec<u64> = [id]
+        let last = i
+        if of[id] > 0 { for k in parts[of[id].to_u64() - 1] { if k > i {
+            v.push(items[k])
+            done[items[k]] = true
+            last = k
+        } } }
+        units.push(move v)
+        ends.push((i, last))
+    }
+    let n = units.len()
+    let c = Clash {}
+    let best: Vec<u64> = []
+    let least: u64 = 1000000000
+    for way in 0..4u64 {
+        let up: Vec<bool> = Vec.filled(n, false)
+        for u in 0..n {
+            if ends[u].1 < lo { continue }
+            if ends[u].0 > hi {
+                up[u] = true
+                continue
+            }
+            if way == 0 { continue }
+            if way == 3 {
+                up[u] = true
+                continue
+            }
+            // 1: over them as soon as it covers something that comes along. 2: to the side where it covers, or is covered by, the least.
+            let over: u64 = 0
+            let under: u64 = 0
+            for q in units[u] {
+                let past = false
+                for k in lo..=hi {
+                    if items[k] == q { past = true }
+                    if is_mine[k] && (way == 2 || !past && over == 0) && c.of_two(a, items[k], q) { if past { under += 1 } else { over += 1 } }
+                }
+            }
+            for z in 0..u { if up[z] && ends[z].0 <= hi { for p in units[z] { for q in units[u] { if (way == 2 || over == 0) && c.of_two(a, p, q) { over += 1 } } } } }
+            up[u] = if way == 1 { over > 0 } else { over > under }
+        }
+        let out: Vec<u64> = []
+        for u in 0..n { if !up[u] { out.append_copy(units[u]) } }
+        out.append_copy(mine)
+        for u in 0..n { if up[u] { out.append_copy(units[u]) } }
+        let k = upsets_slow(a, mut c, items, out)
+        if k < least {
+            least = k
+            best = move out
+        }
+        if least == 0 { break }
+    }
+    (best, least)
+}
+fn upsets_slow(a: App, mut c: Clash, from: Vec<u64>, to: Vec<u64>) -> u64 {
+    let lo: u64 = 0
+    while lo < from.len() && from[lo] == to[lo] { lo += 1 }
+    if lo == from.len() { return 0 }
+    let hi = from.len()
+    while hi > lo && from[hi - 1] == to[hi - 1] { hi -= 1 }
+    let at: Map<u64, u64> = Map.new()
+    for i in lo..hi { at.insert(to[i], i) }
+    let n: u64 = 0
+    let place: Vec<u64> = []
+    for i in lo..hi { place.push(at.lookup(from[i]) ?? 0) }
+    for i in lo..hi { for j in i + 1..hi { if place[j - lo] < place[i - lo] && c.of_two(a, from[i], from[j]) { n += 1 } } }
+    // Strokes one after another in live water run into each other.
+    let r = a.pools(from)
+    let q = a.pools(to)
+    let new: Map<u64, u64> = Map.new()
+    for i in 0..to.len() { if q[i] > 0 { new.insert(to[i], q[i]) } }
+    for i in 0..from.len() {
+        if r[i] == 0 { continue }
+        for j in i + 1..from.len() {
+            if r[j] == 0 || !a.boxes_meet(from[i], from[j]) { continue }
+            if (r[i] == r[j]) != ((new.lookup(from[i]) ?? 0) == (new.lookup(from[j]) ?? 0)) { n += 1 }
+        }
+    }
+    n
+}
+
+@overflow(wrap) fn dice(mut s: u64, n: u64) -> u64 {
+    s = s * 6364136223846793005 + 1442695040888963407
+    (s >> 33) % n
+}
+/// Lines, fills and wet strokes all over each other in a few colours, some very large, some without size, partly in groups.
+fn heap_of(seed: u64, n: u64) -> App needs { Host } {
+    let a = App { w: 1200.0, h: 800.0 }
+    a.doc = Doc { w: 900.0, h: 900.0 }
+    a.new_layer("One")
+    let s = seed * 977 + 5
+    for i in 0..n {
+        let p = pt(dice(mut s, 900).to_f32(), dice(mut s, 900).to_f32())
+        let far = if dice(mut s, 9) == 0 { 700u64 } else { 120u64 }
+        let q = p.add(pt(dice(mut s, far).to_f32(), dice(mut s, far).to_f32()))
+        let c = Col { r: dice(mut s, 3).to_f32() * 0.4 }
+        let e = Shape { paths: [Path { a: [corner_at(p), corner_at(q)] }], brush: Brush { size: 6.0 }, sc: c, fc: c }
+        let kind = dice(mut s, 12)
+        if kind < 2 {
+            e.fill = true
+            e.stroke = false
+            e.paths = [poly_path([p, pt(q.x, p.y), q])]
+        }
+        if kind == 2 || seed % 4 == 3 && kind < 7 { e.brush.mode = MODE_WATER }
+        if kind == 11 { e = Shape { stroke: false } }
+        a.doc.layers[0].items.push(a.alloc(move e))
+    }
+    a
+}
+test "the net finds just the shapes whose boxes meet" (seed: u64) {
+    provide { Host } {
+        let a = heap_of(seed, 40 + seed * 30)
+        let ids = a.doc.layers[0].items.clone()
+        let net = a.net_of(ids)
+        let v: Vec<u64> = []
+        for i in 0..ids.len() {
+            net.around(i, i / 2, mut v)
+            v.sort()
+            let w: Vec<u64> = []
+            for j in i / 2..ids.len() { if j != i && a.boxes_meet(ids[i], ids[j]) { w.push(j) } }
+            assert v == w
+        }
+        assert a.net_of([]).n == 0
+    }
+}
+test "a group lies where it would have, whatever lies over it" (seed: u64) {
+    provide { Host } {
+        let turns = [0u64, 0u64]
+        for more in 0..6u64 {
+            let a = heap_of(seed * 6 + more, 50)
+            let items = a.doc.layers[0].items.clone()
+            let s = seed + more * 31
+            let ids: Vec<u64> = []
+            let few = 2 + dice(mut s, 9)
+            let from = dice(mut s, 25)
+            for k in from..50 { if dice(mut s, few) == 0 { ids.push(items[k]) } }
+            let mine = a.ticked(ids)
+            let gs: Vec<Group> = []
+            let k: u64 = 0
+            while k < 50 {
+                let v: Vec<u64> = []
+                for z in k..k + 2 + dice(mut s, 5) { if z < 50 && !mine[items[z]] { v.push(items[z]) } }
+                if v.len() > 1 && dice(mut s, 2) == 0 { gs.push(Group { id: k + 1, items: move v }) }
+                k += 7
+            }
+            let p = a.gathered(items, ids, gs)
+            let q = gathered_slow(a, items, ids, gs)
+            assert p.0 == q.0 && p.1 == q.1
+            turns[if p.1 > 0 { 1 } else { 0 }] += 1
+        }
+        assert turns[0] + turns[1] == 6
+    }
+}
+test "every place on the graphics card is handed out once, and comes back whole" (seed: u64) {
+    let r = Rooms {}
+    let s = seed + 3
+    let end: u64 = 100
+    let out: Vec<(u64, u64)> = []
+    for turn in 0..900u64 {
+        if turn % 300 == 299 { r.tidy_up(mut end) }
+        if out.len() > 0 && dice(mut s, 5) < 2 {
+            let q = out.remove(dice(mut s, out.len())) ?? (0, 0)
+            r.give(q.0, q.1)
+            continue
+        }
+        let n = 1 + dice(mut s, if turn % 3 == 0 { 9000 } else { 60 })
+        if r.take(n, n + n / 4) is .Some(q) {
+            assert q.1 >= n && q.0 + q.1 <= end
+            out.push(q)
+        } else {
+            out.push((end, n + n / 4))
+            end += n + n / 4
+        }
+    }
+    let all = out.clone()
+    for b in r.bins { all.append_copy(b) }
+    all.sort_by { p, q => if p.0 < q.0 { Ordering.Less } else { Ordering.Greater } }
+    let at: u64 = 100
+    for q in all {
+        assert q.0 == at
+        at = q.0 + q.1
+    }
+    assert at == end
+    for q in out { r.give(q.0, q.1) }
+    r.tidy_up(mut end)
+    assert end == 100
+    for b in r.bins { assert b.len() == 0 }
+}
+test "many copies, cuts and new places are what one by one gives" (seed: u64) {
+    provide { Host, std.tasks.PoolTasks } {
+        let a = throng(seed)
+        for l in a.doc.layers { for i in l.items { if (i * 3 + seed) % 5 < 3 && !is_gap(a.pool[i].sh) { a.sel.push(i) } } }
+        // Each only once, as in a real selection.
+        let had: Vec<bool> = Vec.filled(a.pool.len(), false)
+        let v: Vec<u64> = []
+        for i in a.sel { if !had[i] {
+            had[i] = true
+            v.push(i)
+        } }
+        a.sel = move v
+        let b = a.clone()
+        a.delete_sel()
+        b.mark()
+        for i in b.sel.clone() { b.swap_in(i, []) }
+        b.sel.clear()
+        assert told(a) == told(b)
+        a.do_undo()
+        b.do_undo()
+        for i in 0..had.len() { if had[i] {
+            a.sel.push(i)
+            b.sel.push(i)
+        } }
+        a.edit_sel()
+        b.mark()
+        let w: Vec<u64> = []
+        for i in b.sel.clone() {
+            let n = b.alloc(b.pool[i].sh.clone())
+            b.swap_in(i, [n])
+            w.push(n)
+        }
+        b.sel = move w
+        assert told(a) == told(b)
+        // A copy lies on the layer of the first one.
+        let was = a.doc.layers[a.cur].items.len()
+        let on = 0u64
+        for i in a.sel { if a.layer_of(i) == .Some(a.cur) { on += 1 } }
+        a.duplicate_sel()
+        assert a.doc.layers[a.cur].items.len() == was + on && a.sel.len() == b.sel.len()
+    }
+}
+/// All that the graphics card is told about these.
+fn as_drawn(a: App) -> str {
+    let o = told(a)
+    for i in a.sel {
+        let e: view Ent = a.pool[i]
+        o.push(" ${e.lo.x} ${e.lo.y} ${e.hi.x} ${e.hi.y} ${e.segs.len()} ${if e.bare { 1u64 } else { 0u64 }} ${if e.mask.is_some() { 1u64 } else { 0u64 }}")
+        for g in e.segs { o.push(" ${g.start} ${g.count} ${g.row} ${g.cost}") }
+        for k in SLOTS + i * ROWS..SLOTS + (i + 1) * ROWS { o.push(" ${a.table[k].r0} ${a.table[k].g0} ${a.table[k].b0} ${a.table[k].mat} ${a.table[k].scale}") }
+    }
+    o
+}
+test "strokes changed right after they were made anew come out the same, worked out once" (seed: u64) {
+    provide { Host, std.tasks.PoolTasks } {
+        let a = heap_of(seed, 60)
+        for i in a.doc.layers[0].items { if i % 3 != 1 { a.sel.push(i) } }
+        a.pool[a.sel[2]].sh.area = [[pt(0.0, 0.0), pt(900.0, 0.0), pt(900.0, 900.0)]]
+        a.rebuild(a.sel[2])
+        let b = a.clone()
+        let m = Mat.turn_at(pt(300.0, 300.0), 0.3)
+        a.map_sel(m)
+        b.edit_sel()
+        for i in b.sel.clone() { b.pool[i].sh.map(m) }
+        b.refresh_sel()
+        assert as_drawn(a) == as_drawn(b)
+        assert a.end <= b.end
+        // Left over: the next frame works them out.
+        a.edit_sel_soon()
+        b.edit_sel()
+        for i in a.sel { assert a.pool[i].bare && a.pool[i].lo.x == b.pool[i].lo.x }
+        a.fill_bare()
+        assert as_drawn(a) == as_drawn(b) && a.raw.len() == 0
+        // Another colour as the very first change.
+        a.do_undo()
+        b.do_undo()
+        a.sel = a.doc.layers[0].items.clone()
+        b.sel = a.sel.clone()
+        a.same = Same { on: true, c: a.pool[0].sh.sc }
+        let was = a.same.c
+        a.change_same(rgb(0xcc2211), was)
+        b.edit_sel()
+        for i in b.sel.clone() {
+            let h = has_colour(b.pool[i].sh, was)
+            if h.0 { b.pool[i].sh.fc = Col { a: b.pool[i].sh.fc.a, ..rgb(0xcc2211) } }
+            if h.1 { b.pool[i].sh.sc = Col { a: b.pool[i].sh.sc.a, ..rgb(0xcc2211) } }
+        }
+        b.refresh_sel()
+        assert as_drawn(a) == as_drawn(b)
+    }
+}
+test "a plain SVG written on every core is the same to the letter" (seed: u64) {
+    provide { Host, std.tasks.PoolTasks } {
+        let a = heap_of(seed, 70)
+        let v = a.doc.layers[0].items.clone()
+        a.doc.layers[0].groups = [Group { id: 1, name: "Leaf", items: v.slice(9, 20) }]
+        let o = std.bytes.Bytes.new()
+        let set = ExportSet {}
+        let z = a.export_area(set)
+        let w = z.w.to_u64()
+        let h = z.h.to_u64()
+        o.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\"$SVG_NAMES viewBox=\"${whole_or(z.x)} ${whole_or(z.y)} $w $h\" width=\"$w\" height=\"$h\">\n<g ${a.layer_tag(0)} opacity=\"${a.doc.layers[0].opacity}\">\n")
+        let open: u64 = 0
+        for i in v {
+            if is_gap(a.pool[i].sh) { continue }
+            a.group_turn(mut o, mut open, 0, [i])
+            put_shape(mut o, a.pool[i].sh)
+        }
+        a.group_turn(mut o, mut open, 0, [])
+        o.push_str("</g>\n</svg>\n")
+        assert a.svg_flat(set) == (o.to_str() ?? "")
+    }
+}
+test "removing masks from a mixed selection is what one by one gives" (seed: u64) {
+    provide { Host, std.tasks.PoolTasks } {
+        let a = throng(seed)
+        let had: Vec<bool> = Vec.filled(a.pool.len(), false)
+        for l in a.doc.layers { for i in l.items { if (i * 5 + seed) % 7 < 5 && !had[i] {
+            had[i] = true
+            a.sel.push(i)
+        } } }
+        for i in a.sel { if (i + seed) % 3 > 0 {
+            a.pool[i].sh.tied = 1 + i % 2
+            a.pool[i].sh.area = [[pt(0.0, 0.0), pt(900.0, 0.0), pt(900.0, 900.0)]]
+            if i % 4 == 0 { a.pool[i].sh.own = [[pt(0.0, 0.0), pt(90.0, 0.0), pt(90.0, 900.0)]] }
+            a.rebuild(i)
+        } }
+        let b = a.clone()
+        a.untie()
+        b.mark()
+        let out: Vec<u64> = []
+        for i in b.sel.clone() {
+            if b.pool[i].sh.tied == 0 {
+                out.push(i)
+                continue
+            }
+            let s = b.pool[i].sh.clone()
+            s.area = s.own.clone()
+            s.bit = s.own_bit
+            s.own = []
+            s.tied = 0
+            let n = b.alloc(move s)
+            b.swap_in(i, [n])
+            out.push(n)
+        }
+        b.sel = move out
+        assert as_drawn(a) == as_drawn(b)
+    }
+}
+/// ring_path as it was, one point at a time.
+fn ring_slow(r: [P], tol: f32) -> Path {
+    let v: Vec<S> = []
+    let n = r.len()
+    let run: f32 = 0.0
+    for k in 0..n { run += r[k].dist(r[if k + 1 < n { k + 1 } else { 0 }]) }
+    let step = fmax(run / 200.0, tol * 8.0)
+    for k in 0..n {
+        let a = r[k]
+        let b = r[if k + 1 < n { k + 1 } else { 0 }]
+        let l = a.dist(b)
+        v.push(S { p: a })
+        let near = fmin(a.dist(r[if k > 0 { k - 1 } else { n - 1 }]), b.dist(r[(k + 2) % n]))
+        let m: u64 = if n > 8 && l < near * 4.0 { 1 } else { if l > step { std.f32.ceil(l / step).to_u64() + 1 } else { if l > tol * 8.0 { 2 } else { 1 } } }
+        for j in 1..m { v.push(S { p: a.mix(b, j.to_f32() / m.to_f32()) }) }
+    }
+    if n > 0 { v.push(S { p: r[0] }) }
+    fit(v, true, tol, 9.0)
+}
+test "outlines become the same curves, to the last bit" (seed: u64) {
+    let rs: Vec<Vec<P>> = [[], [pt(1.0, 1.0)], [pt(0.0, 0.0), pt(5.0, 0.0)], [pt(3.0, 3.0), pt(3.0, 3.0), pt(3.0, 3.0)]]
+    let s = seed + 11
+    for turn in 0..3u64 {
+        let q = Path {}
+        let p = pt(100.0, 100.0)
+        for _ in 0..4 + dice(mut s, 20) {
+            p = p.add(pt(dice(mut s, 60).to_f32() - 20.0, dice(mut s, 60).to_f32() - 30.0))
+            q.a.push(Anchor { w: 0.3 + dice(mut s, 10).to_f32() * 0.1, smooth: dice(mut s, 2) == 0, ..corner_at(p) })
+        }
+        for r in solid_stroke(Shape { paths: [move q], brush: Brush { size: 2.0 + turn.to_f32() * 9.0 } }) { rs.push(r.clone()) }
+    }
+    let n = 0u64
+    for r in rs { for tol in [0.008f32, 0.05, 0.3] {
+        let a = ring_path(r, tol)
+        let b = ring_slow(r, tol)
+        assert a.a.len() == b.a.len() && a.closed == b.closed
+        for i in 0..a.a.len() {
+            assert a.a[i].p.x == b.a[i].p.x && a.a[i].p.y == b.a[i].p.y && a.a[i].i.x == b.a[i].i.x && a.a[i].i.y == b.a[i].i.y && a.a[i].o.x == b.a[i].o.x && a.a[i].o.y == b.a[i].o.y && a.a[i].smooth == b.a[i].smooth
+            n += 1
+        }
+    } }
+    assert n > 100
+}
+/// The furthest any corner of the one outline lies from the edges of the other.
+fn apart_most(a: Vec<Vec<P>>, b: Vec<Vec<P>>) -> f32 {
+    let far: f32 = 0.0
+    for r in a { for p in r {
+        let d: f32 = 1.0e30
+        for q in b { for k in 0..q.len() { d = fmin(d, seg_dist(p, q[k], q[if k + 1 < q.len() { k + 1 } else { 0 }])) } }
+        far = fmax(far, d)
+    } }
+    far
+}
+test "a wide scribble merged a few pieces at a time has the same outline" (seed: u64) {
+    let s = seed + 71
+    let q = Path {}
+    let p = pt(300.0, 300.0)
+    for _ in 0..5 + seed {
+        p = p.add(pt(dice(mut s, 90).to_f32() - 40.0, dice(mut s, 90).to_f32() - 45.0))
+        let h = pt(dice(mut s, 30).to_f32() - 15.0, dice(mut s, 30).to_f32() - 15.0)
+        q.a.push(Anchor { p: p, i: p.sub(h), o: p.add(h), w: 0.5 + dice(mut s, 6).to_f32() * 0.1 })
+    }
+    let e = Shape { paths: [move q], brush: Brush { size: 90.0 } }
+    let a = solid_stroke(e)
+    let b = solid_at_once(e)
+    assert a.len() == b.len()
+    assert apart_most(a, b) < 0.001 && apart_most(b, a) < 0.001
+}
+test "slits without width go, narrow ones that are there stay" {
+    let box: Vec<P> = [pt(0.0, 0.0), pt(100.0, 0.0), pt(100.0, 100.0), pt(0.0, 100.0)]
+    assert hairless([box.clone()], 0.0025)[0].len() == 4
+    // Into the box and back, with one corner at the tip and with two, also in two steps, and also at the seam of the ring.
+    let tips: Vec<Vec<P>> = []
+    tips.push([pt(40.0, 60.0)])
+    tips.push([pt(40.0, 60.0), pt(40.00001, 60.0)])
+    tips.push([pt(45.0, 30.0), pt(40.0, 60.0), pt(45.0, 30.0)])
+    for tip in tips {
+        for turn in 0..9u64 {
+            let r: Vec<P> = [pt(0.0, 0.0), pt(50.0, 0.0)]
+            r.append_copy(tip)
+            r.append_copy([pt(50.0, 0.0), pt(100.0, 0.0), pt(100.0, 100.0), pt(0.0, 100.0)])
+            let v: Vec<P> = []
+            for k in 0..r.len() { v.push(r[(k + turn) % r.len()]) }
+            let q = hairless([v], 0.0025)
+            assert q.len() == 1 && q[0].len() >= 4 && q[0].len() <= 5
+            assert std.f32.abs(area(q[0]) - 10000.0) < 0.01 && apart_most(q, [box.clone()]) < 0.001
+        }
+    }
+    let thin: Vec<P> = [pt(0.0, 0.0), pt(50.0, 0.0), pt(50.005, 60.0), pt(50.01, 0.0), pt(100.0, 0.0), pt(100.0, 100.0), pt(0.0, 100.0)]
+    assert hairless([thin.clone()], 0.0025)[0].len() == thin.len()
+}
+test "a brush made of artwork on every core is the same brush" {
+    provide { Host, std.tasks.PoolTasks } {
+        let a = heap_of(3, 24)
+        let v: Vec<Shape> = []
+        for i in a.doc.layers[0].items { v.push(a.pool[i].sh.clone()) }
+        v[2].wipe = true
+        let inks = only_colours(v)
+        let bits = paintbits(v, 0.1)
+        assert inks.len() == bits.len() && many_colours(inks) == many_colours(bits)
+        for k in 0..bits.len() { assert inks[k].c.pack() == bits[k].c.pack() && inks[k].c.r == bits[k].c.r && inks[k].c.a == bits[k].c.a }
+        assert a.colour_brush(v, "x")
+        let all: Vec<Vec<P>> = []
+        for b in bits { for r in b.rs { all.push(r.clone()) } }
+        let e = bounds(all)
+        assert std.json.encode(a.art[a.art.len() - 1]) == std.json.encode(ready_art(colour_art(bits, e.0.mix(e.1, 0.5), e.1.x - e.0.x, e.1.y - e.0.y, "x")))
+        // In one colour: the plain way, with every part in its place.
+        let one: Vec<Shape> = []
+        for s in v { one.push(Shape { sc: v[0].sc, fc: v[0].sc, ..s.clone() }) }
+        assert !a.colour_brush(one, "y") && a.brush_from(one, MODE_STAMP, "y")
+        let n = 0u64
+        for s in one { for p in shape_part(s, pt(0.0, 0.0), 9.0) { if p.n.len() > 0 { n += 1 } } }
+        let made = a.tips[a.tips.len() - 1]
+        assert n > 3 && made.parts.len() == n
+        for k in 1..n { assert made.parts[k].n.len() > 0 }
+    }
+}
+test "simplifying many on every core gives each what it gets by itself" (seed: u64) {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = heap_of(seed, 30)
+        let s = seed + 5
+        for i in a.doc.layers[0].items.clone() { if a.pool[i].sh.paths.len() > 0 {
+            let p = pt(300.0, 300.0)
+            for z in 0..1 + i % 2 {
+                let q = Path { closed: i % 5 == 0 }
+                for _ in 0..12 + i % 9 {
+                    p = p.add(pt(dice(mut s, 50).to_f32() - 15.0, dice(mut s, 50).to_f32() - 25.0))
+                    q.a.push(Anchor { w: 0.3 + dice(mut s, 10).to_f32() * 0.07, smooth: true, i: p.sub(pt(3.0, 1.0)), o: p.add(pt(3.0, 1.0)), ..corner_at(p) })
+                }
+                if z < a.pool[i].sh.paths.len() { a.pool[i].sh.paths[z] = move q } else { a.pool[i].sh.paths.push(move q) }
+            }
+            a.sel.push(i)
+        } }
+        let old: Vec<Shape> = []
+        for i in a.sel { old.push(a.pool[i].sh.clone()) }
+        a.open_tune()
+        for step in [(0.4f32, 0.0f32), (0.7, 0.5), (0.0, 0.9), (1.0, 1.0)] {
+            a.simp.nodes = step.0
+            a.simp.widths = step.1
+            a.run_tune()
+            let (n0, w0, n1, w1) = (0u64, 0u64, 0u64, 0u64)
+            for i in 0..old.len() {
+                let line = old[i].stroke
+                for j in 0..old[i].paths.len() {
+                    let z = peel_path(old[i].paths[j], old[i].brush, true)
+                    let q = z.at(step.0, if line { step.1 } else { 0.0 })
+                    n0 += old[i].paths[j].a.len()
+                    if line {
+                        w0 += z.ws.len()
+                        w1 += if q.ws.len() > 0 { q.ws.len() } else { z.ws.len() }
+                    } else { q.ws = z.q.ws.clone() }
+                    n1 += q.a.len()
+                    assert std.json.encode(q) == std.json.encode(a.pool[a.sel[i]].sh.paths[j])
+                }
+            }
+            assert a.tune.n0 == n0 && a.tune.w0 == w0 && a.tune.n1 == n1 && a.tune.w1 == w1
+        }
+    }
+}
+test "strokes within the same areas are masked as each would be by itself" (seed: u64) {
+    provide { Host, std.tasks.PoolTasks } {
+        let a = throng(1)
+        let had: Vec<bool> = Vec.filled(a.pool.len(), false)
+        let last = a.doc.layers[2].items[a.doc.layers[2].items.len() - 1]
+        a.pool[last].sh.paths = [poly_path([pt(20.0, 20.0), pt(150.0, 20.0), pt(150.0, 700.0), pt(20.0, 700.0)])]
+        a.pool[last].sh.fill = true
+        a.rebuild(last)
+        for l in a.doc.layers { for i in l.items { if i != last && !had[i] && !is_gap(a.pool[i].sh) && (i + seed) % 4 > 0 {
+            had[i] = true
+            a.sel.push(i)
+            let x = (i % 3).to_f32() * 40.0
+            if i % 5 > 0 { a.pool[i].sh.area = [[pt(x, 0.0), pt(x + 90.0, 0.0), pt(x + 90.0, 600.0), pt(x, 500.0)]] }
+            if i % 2 == 0 && i % 5 > 0 { a.pool[i].sh.grow = 3.0 + (i % 3).to_f32() }
+            if i % 7 == 0 { a.pool[i].sh.bit = true }
+            a.rebuild(i)
+        } } }
+        let old: Vec<Shape> = []
+        for i in a.sel_in_order() { old.push(a.pool[i].sh.clone()) }
+        let r = a.rings_of([last])
+        a.tie_to([last])
+        let ids = a.sel.clone()
+        assert ids.len() == old.len() && ids.len() > 20
+        for k in 0..ids.len() {
+            let s = old[k].clone()
+            s.own = if s.grow > 0.0 { wider(s.area, s.grow) } else { s.area.clone() }
+            s.own_bit = s.bit
+            s.grow = 0.0
+            s.bit = false
+            s.tied = a.pool[ids[k]].sh.tied
+            s.area = under(s, r)
+            assert s.tied > 0 && std.json.encode(s) == std.json.encode(a.pool[ids[k]].sh)
+        }
+        // Rubbed out all at once: as one by one.
+        let b = a.clone()
+        let some: Vec<u64> = []
+        let by: Vec<u64> = []
+        for i in a.sel { if (i + seed) % 3 > 0 {
+            some.push(i)
+            by.push(a.alloc(a.pool[i].sh.clone()))
+            let _ = b.alloc(b.pool[i].sh.clone())
+        } }
+        a.swap_cut_ones(some, by)
+        for k in 0..some.len() { b.swap_cut(some[k], [by[k]]) }
+        assert told(a) == told(b) && a.kin.len() == b.kin.len()
+        for k in 0..a.kin.len() { assert a.kin[k].0 == b.kin[k].0 && a.kin[k].1 == b.kin[k].1 }
+    }
+}
+fn same_mesh(a: Mesh, b: Mesh) -> bool {
+    if a.v.len() != b.v.len() || a.segs.len() != b.segs.len() { return false }
+    for k in 0..a.v.len() { if a.v[k].x != b.v[k].x || a.v[k].y != b.v[k].y || a.v[k].u != b.v[k].u || a.v[k].v != b.v[k].v || a.v[k].a != b.v[k].a || a.v[k].w != b.v[k].w || a.v[k].t != b.v[k].t || a.v[k].s != b.v[k].s { return false } }
+    for k in 0..a.segs.len() { if a.segs[k].kind != b.segs[k].kind || a.segs[k].start != b.segs[k].start || a.segs[k].count != b.segs[k].count || a.segs[k].row != b.segs[k].row || a.segs[k].cost != b.segs[k].cost { return false } }
+    true
+}
+test "another colour or strength moves nothing, with every brush of the app" {
+    provide { Host, std.tasks.PoolTasks } {
+        let a = throng(1)
+        a.presets = presets()
+        let q = Path { a: [Anchor { p: pt(50.0, 50.0), i: pt(50.0, 50.0), o: pt(120.0, 90.0), w: 0.5, f: 0.4 }, Anchor { p: pt(300.0, 80.0), i: pt(200.0, 20.0), o: pt(300.0, 80.0), w: 1.0, f: 0.9 }] }
+        let quick = 0u64
+        for p in a.presets.clone() {
+            let s = Shape { paths: [q.clone()], brush: p.b, sc: rgb(0x224466), sc2: rgb(0x88aa22), seed: 0.37 }
+            let i = a.alloc(s.clone())
+            if a.shaped_by_ink(i) { continue }
+            quick += 1
+            let row = (SLOTS + i * ROWS).to_u32()
+            let was = shape_mesh(s, row, a.art)
+            assert same_mesh(was, shape_mesh(Shape { sc: Col { r: 0.9, g: 0.1, b: 0.3, a: 0.5 }, sc2: rgb(0x000000), ..s.clone() }, row, a.art))
+            let c = s.clone()
+            c.brush.opacity = 0.13
+            assert same_mesh(was, shape_mesh(c, row, a.art))
+        }
+        assert quick > 20
+        // The slider in the layer panel gives what working all of it out again gives.
+        a.sel = a.doc.layers[0].items.clone()
+        for k in 0..a.sel.len() { a.pool[a.sel[k]].sh.brush = a.presets[k * 3 % a.presets.len()].b }
+        a.pool[a.sel[1]].sh.fill = true
+        a.rebuild_all(a.sel.clone())
+        let b = a.clone()
+        let k = 0.4 / a.picked_solid()
+        a.fade_picked(0.4)
+        b.edit_sel()
+        for i in b.sel.clone() {
+            if b.pool[i].sh.stroke { b.pool[i].sh.brush.opacity = clampf(b.pool[i].sh.brush.opacity * k, 0.004, 1.0) }
+            if b.pool[i].sh.fill {
+                b.pool[i].sh.fc.a = clampf(b.pool[i].sh.fc.a * k, 0.004, 1.0)
+                b.pool[i].sh.fc2.a = clampf(b.pool[i].sh.fc2.a * k, 0.004, 1.0)
+            }
+        }
+        b.refresh_sel()
+        assert as_drawn(a) == as_drawn(b)
+    }
+}
+test "an arrow held on a layer moves it as so many single steps do, without a new set of strokes each time" (seed: u64) {
+    provide { Host, std.tasks.PoolTasks } {
+        let a = throng(seed)
+        a.cur = seed % 3
+        a.sel = a.doc.layers[a.cur].items.slice(2, 5)
+        a.pool[a.sel[1]].sh.area = [[pt(0.0, 0.0), pt(90.0, 0.0), pt(90.0, 900.0)]]
+        a.rebuild(a.sel[1])
+        let b = a.clone()
+        let from = a.pool.len()
+        let hidden = 0u64
+        for g in a.doc.layers[a.cur].groups { if g.hide { hidden = 1 } }
+        for k in 0..6u64 {
+            a.shift_layer(pt(1.0, 0.5), k > 0)
+            // As it was: every step a new set, and one undo for all.
+            b.pushed = Pushed {}
+            b.shift_layer(pt(1.0, 0.5), k > 0)
+        }
+        let n = a.doc.layers[a.cur].items.len()
+        assert a.undo.len() == 1 && b.undo.len() == 1 && a.sel.len() == b.sel.len()
+        assert hidden == 1 || a.pool.len() == from + n && b.pool.len() == from + n * 6
+        for k in 0..n {
+            let x: view Ent = a.pool[a.doc.layers[a.cur].items[k]]
+            let y: view Ent = b.pool[b.doc.layers[b.cur].items[k]]
+            assert std.json.encode(x.sh) == std.json.encode(y.sh) && x.lo.x == y.lo.x && x.hi.y == y.hi.y && x.segs.len() == y.segs.len()
+        }
+        for k in 0..a.sel.len() { assert std.json.encode(a.pool[a.sel[k]].sh) == std.json.encode(b.pool[b.sel[k]].sh) }
+        // One step back undoes all of it, and the next push is a step of its own.
+        a.do_undo()
+        b.do_undo()
+        assert std.json.encode(a.doc) == std.json.encode(b.doc)
+        a.shift_layer(pt(1.0, 0.0), false)
+        a.shift_layer(pt(1.0, 0.0), false)
+        assert a.undo.len() == 2
+        a.do_undo()
+        a.do_undo()
+        assert std.json.encode(a.doc) == std.json.encode(b.doc)
+    }
+}

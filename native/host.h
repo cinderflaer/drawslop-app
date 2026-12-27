@@ -1,0 +1,56 @@
+// C ABI between the Blood app and the platform host. Mirrors src/host.blood.
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+// kind 13: a typed character, in key (8 rubs out, 13 is return, 27 when the keyboard was put away). ds_typing(1) says the app wants text: show a keyboard where there is none; 2 is the same for a name, with Done in place of Search.
+// kind 1 down 2 move 3 up 4 wheel 5 key down 6 key up 8 size 9 close 10 hover 11 cancel 12 app goes to the background 14 nothing hovers any more (a pen or mouse out of reach). Kind 10 brings the pen's tilt along as well.
+typedef struct { uint32_t kind, dev, id, flags, key, t; float x, y, p, tx, ty, tw; } DsEv;
+// int32_t ds_fullscreen(void): a real full screen where windows exist, and 1; 0 where the app has the whole screen anyway: it then hides its interface.
+typedef struct { float x, y, u, v, a, w, t; uint32_t s; } DsVtx;
+typedef struct { float c0[4], c1[4]; float mat, scale, amount, angle, soft, rough, follow, seed; } DsShape;
+// kind 0 ribbon 1 fan 2 cover 3 stamps 4 textured dabs (one DsVtx per dab, drawn as an instanced quad) 5 dual dabs for the kind 4 before it
+// 9 everything before it in the layer turns into grain, row = how: see burn_row() in src/layer_grain.blood
+// 7 dabs of a mixing or smudging brush: t is the state it carries, see native/shaders.hlsl.h
+// 6 outline edges, nonzero winding: instance i is the triangle (uv of i, pos of i, pos of i+1), skipped where w = 0; the kind 2 after it paints the inside.
+// src 2 = part of what is live, but its vertices are the kept ones. src 1 = live vertices, always after the layer's committed draws. row = shape row of a dab stroke (top bit: its finish needs mips, next bit: it blends with what is under it), ver tells rebuilt shapes apart, more = 1: only where the layer has paint already, 2: only within the outline before it (kind 8, edges as in kind 6, always kept vertices), cost = dab area / 256, x0..y1 = world bounds.
+// src 1 with ver above 0: the dabs are run ver - 1, handed over by ds_run, and start counts for nothing.
+// void ds_run(uint32_t slot, uint32_t from, const DsVtx *v, size_t n): what run `slot` holds from dab `from` on; the ones before it stay and never change any more.
+typedef struct { uint32_t kind, start, count, src, row, cost, ver, more; float x0, y0, x1, y1; } DsDraw;
+// dirty 1 = redraw everything; draws that were only appended are picked up without it, and a new view matrix is noticed by the host.
+typedef struct { uint32_t first, count; float opacity; uint32_t blend, clip, dirty, visible, tex, grain, ink[4], part, state, how; float mv[6], far[2]; } DsLayer; // part: see ds_hands. grain: the layer comes out as specks of solid ink, see grain_code() in src/layer_grain.blood; ink: the colours it is made of, over 0xffffff = none // visible 2: not shown, but it still clips
+typedef struct { uint32_t kind, start, count, tex; float x, y, w, h; } DsUi; // kind 0 ui 1 engine 2 layer thumb 3 scissor 4 engine without stencil 5 navigator 10 reference photo 20 a picture given with ds_pic (tex = its number) 6 dabs 7 dual dabs (tex = row, x..h = bounds) 8 outline edges 9 cover for them
+typedef struct { float m[6]; float w, h; float art[4]; float bg[4]; float desk[4]; float paper, time, grid, nav; float photo[4]; float photo_a, pad[3]; float sheet[4]; } DsFrame; // photo: reference picture behind the drawing and how strong, never exported
+typedef struct { float w, h, scale, ms, gpu_ms, tick; uint32_t ok, msaa; } DsInfo; // tick 1 = still redrawing layers in the background, keep calling ds_frame
+typedef struct { float u0, v0, u1, v1, w, h, ox, oy, adv; } DsGlyph;
+
+// How many layers can have something of theirs in the hand at once, 0: this host can't do that. Such a layer is followed, after all layers, by its two parts, which say
+// whose they are with tex: part 1 what stays, part 2 what is picked. Both are painted when there is time, and shown in place of the layer while that is not right.
+// state 1: part 2 is in the hand, shown moved by mv. 2: it was put down and its draws are the moved ones; how & 256: they show just what it showed, that much further on, by whole dots.
+// 4: it was changed just now, 5: it was, and the hand is still at it: the layer itself is painted once that rests. mv then says how: 0 to 2 a colour, 3 how strong against before,
+// 4 is 1 when all of it has that colour, 5 is 1 when it changed another way and has to be painted. 3 or 0: nothing special.
+// 6: it is in the hand and seen from an angle: a place goes to mv after it, over far[0] x + far[1] y + 1. 7: it was put down like that, its draws are the changed ones.
+// how & 255 says how part 2 lies on part 1: 0 over it, 1 only where that has paint, 2 it takes paint away, 3 it is made of erasers: paint it on a full sheet, what is left of that is what they leave of part 1. On a host that says 0 the app sends none of this.   int32_t ds_hands(void);
+// Vertices of shapes that hold mixing strokes come with keep = 1: the host needs to read those back. n = 0: nothing from `at` on is used any more.   int32_t ds_verts(uint64_t at, const DsVtx *v, size_t n, uint32_t keep);
+// Brush tips and grains, each of its own size. kind 0: tip, two bytes per pixel (tone, signed distance to the outline: 128 = edge, +-127 = 1/16 of the tip).
+// kind 2: a picture for the interface under a number below 256, premultiplied RGBA; w = 0 lets go of it. A kind 20 with t = 1 shows it see-through, as strong as its a says.
+// kind 1: grain, one byte per pixel, tileable.   int32_t ds_tile(uint32_t kind, uint32_t slot, uint32_t w, uint32_t h, const uint8_t *px, size_t n);
+// Paints the given committed draws by themselves, on nothing, in a picture of f->w x f->h pixels: premultiplied RGBA, top row first. n = 0 lets go of what it needed.
+// Must not disturb what ds_frame keeps.   int32_t ds_region(const DsFrame *f, const DsLayer *l, size_t nl, const DsDraw *d, size_t nd, uint8_t *out, size_t n);
+// The same without waiting for it: a number to fetch it by, 0 when it could not be begun. Many may be under way; they are painted in the order they were asked for. Draws after those of its one layer are not painted: they are what comes in the pieces after it. With one layer that is not dirty it goes on with the piece before it: the same place, and more strokes after those.   int32_t ds_region_go(const DsFrame *f, const DsLayer *l, size_t nl, const DsDraw *d, size_t nd);
+// Works ahead for a piece of one layer whose draws from `from` on are new: what its smudges carry, and a heavy stroke by itself: about `left` brush pixels of it, and waits for that. Says what to go on with (the next `from`), -1 when that was the last of it, -2 when nothing had to be done; with nothing `left` it only looks.   int32_t ds_region_ahead(const DsFrame *f, const DsLayer *l, size_t nl, const DsDraw *d, size_t nd, int32_t from, float left);
+// Fetches it, w x h pixels from x, y on, into out from byte `at`, lines `row` bytes apart. 0: it got lost, paint it with ds_region.   int32_t ds_region_get(int32_t id, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint64_t at, uint64_t row, uint8_t *out, size_t n);
+// The colour the finished picture has on the screen around a pixel, the middle of a square of 2 r + 1: red, green, blue from 0 to 1. 0 when that is not known now.   int32_t ds_look(uint32_t x, uint32_t y, uint32_t r, float *o, size_t n);
+// The picture of a pool of wet paint, w x h cells of straight colour and cover; only the box from x0,y0 to x1,y1 changed. px holds all of it.   int32_t ds_water(uint32_t slot, uint32_t w, uint32_t h, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, const uint8_t *px, size_t n);
+// sheet: paper laid over the finished picture: size on the canvas, strength, without colour. Its picture, straight RGBA that repeats; w = 0 lets go of it.   int32_t ds_sheet(uint32_t w, uint32_t h, const uint8_t *px, size_t n);
+// Loads the reference photo, upright, and tells its width and height; an empty path lets go of it.   int32_t ds_photo(const uint8_t *path, size_t n, float *size, size_t m);
+// Loads a picture file for the interface under a number below 256, upright; an empty path lets go of it. Returns width * 65536 + height, 0 when there is none. With 65536 added to the number nobody waits for it: -1 as long as it is being read, ask again with the same path; it then comes at most 640 wide or tall. With 131072 added it is kept at its full size, up to 4096.   int32_t ds_pic(uint32_t slot, const uint8_t *path, size_t n);
+// Writes a drawing back to the file it was opened from, when only the host may (iPad: files outside the app). 1 written, 0 failed, -1: write it the plain way. Without data it only makes the file reachable.   int32_t ds_put(const uint8_t *path, size_t n, const uint8_t *data, size_t m);
+// Names of the files in a folder, one per line.   int64_t ds_files(const uint8_t *dir, size_t n, uint8_t *out, size_t m);
+// The same for a picture of any shape, its longer side at most `most` pixels; size gets width and height.   int32_t ds_grey(const uint8_t *path, size_t n, uint32_t most, uint8_t *out, size_t m, float *size, size_t k);
+// Reads a picture as greyscale, 512x512. kind 0 fits it on white, kind 1 crops the middle square.   int32_t ds_image(uint32_t kind, const uint8_t *path, size_t n, uint8_t *out, size_t m);
+// Saves the drawing as a picture of w x h pixels, a JPG when its quality is given. o: the part of the canvas (x, y, width, height), without the paper colour, only the layer with this number (-1 all), dots per inch (0 unsaid), JPG quality (0 = PNG), without paper on top, and a tenth when wanted: 1 = nobody waits for the file, it comes a moment later or, when something fails, not at all; 2 = the same, but only from pictures that are there already, at most w x h, nothing is painted for it: 0 when there are none of all of it. An eleventh, 1: only begin; the answer may then be 2 to 101, how far it is, and the same call with 2 does the next bit, until it answers 1 or 0. w = 0: nobody wants it any more. A host may also do all of it at once and answer 1.   int32_t ds_export(const uint8_t *path, size_t n, uint32_t w, uint32_t h, const float *o, size_t m);
+// Windows to pick a file. kind 0 save .slop, 1 open it, 2 save SVG, 3 PNG, 4 open SVG, 5 a picture, 6 save a brush, 7 open one, 8 save PDF, 9 JPG, 10 Illustrator. o comes with the name to propose, ended with a 0.   int64_t ds_dialog(uint32_t kind, uint8_t *o, size_t n);
+// Hands a file on: the share menu on a tablet (1), elsewhere shows it in its folder (0). An empty path only asks which of the two this is.   int32_t ds_share(const uint8_t *path, size_t n);
+// A drawing the app was asked to open from outside, once; 0 when there is none.   int64_t ds_opened(uint8_t *o, size_t n);
+// How many MB the app may still take before the system closes it, 0 when that is not known. An export has fewer pictures under way when it is little.   uint32_t ds_left(void);
+// An export begins (1) or is over (0). What it paints in between comes out the same every time, also when it has to wait for something to be ready.   void ds_exporting(uint32_t on);

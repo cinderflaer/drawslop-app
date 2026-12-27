@@ -1,0 +1,74 @@
+/// Strokes with grain get as much paint in the file as they have at 100%.
+namespace drawslop
+
+priv fn grain_shot(k: f32, dark: f32) -> Shot {
+    let w = (60.0 * k).to_u64()
+    let z = Shot { px: Vec.filled(w * w * 4, 0), w: w, h: w, k: k }
+    for i in 0..w * w {
+        let v = clampf(rand01(i * 7 + 3) * 2.0 - 1.0 + dark, 0.0, 1.0) * 240.0
+        for c in 0..3u64 { z.px[i * 4 + c] = (v * 0.5).to_u8() }
+        z.px[i * 4 + 3] = v.to_u8()
+    }
+    z
+}
+test "a picture from close by gets as much paint as the stroke has at full size, and keeps its darkest specks" {
+    let full = ink_in(grain_shot(1.0, 0.3))
+    let near = grain_shot(3.0, 0.55)
+    assert ink_in(near) > full * 1.2
+    near.with_ink(full)
+    assert std.f32.abs(ink_in(near) / full - 1.0) < 0.02
+    let top: u8 = 0
+    for i in 0..near.px.len() / 4 {
+        if near.px[i * 4 + 3] > top { top = near.px[i * 4 + 3] }
+        // Its colour goes along.
+        assert std.f32.abs(near.px[i * 4].to_f32() * 2.0 - near.px[i * 4 + 3].to_f32()) <= 3.0
+    }
+    assert top > 230
+}
+test "what has the right amount of paint, or too little, stays to the bit" {
+    let a = grain_shot(2.0, 0.4)
+    let b = a.clone()
+    b.with_ink(ink_in(a) * 1.3)
+    assert a.px == b.px
+    b.with_ink(0.0)
+    assert a.px == b.px
+}
+test "only brushes with grain, and only from close by, are painted twice" {
+    assert !fills_up(Brush {}) && fills_up(Brush { mode: MODE_DAB, dab: Dab { main: Tip { grain: 3 } } })
+    assert Asked { k: 1.0 }.at_full().is_none() && Asked { k: 2.5 }.at_full().is_some()
+}
+test "the picture its paper is seen in does for the artwork when a larger one tells nothing new" {
+    assert near_does(1.1, 2.0) && !near_does(1.0, 1.0) && !near_does(0.5, 2.0)
+}
+test "grain on a roomier line is only tried where it came close on the drawn one, or where the stroke is small" {
+    assert worth_roomy(8.0, 10.0, 900000) && worth_roomy(14.9, 10.0, 900000)
+    assert !worth_roomy(15.1, 10.0, 900000) && !worth_roomy(1.0e9, 10.0, 900000)
+    assert worth_roomy(1.0e9, 10.0, 2000)
+}
+test "a brush with very many covers keeps within what Illustrator likes" {
+    assert room_beside(1489) + 1489 < COVERED_MOST && room_beside(1489) > 2000
+    assert room_beside(COVERED_MOST) == 600
+}
+test "an outline without room in it is not written into a brush, wherever it came from" {
+    // It crosses itself, so what is on one side of it takes away what is on the other.
+    let thin = poly_path([pt(95.07, 18.34), pt(96.64, 18.41), pt(100.24, 18.86), pt(95.74, 18.32)])
+    let good = poly_path([pt(0.0, 0.0), pt(4.0, 0.0), pt(4.0, 3.0)])
+    let v = with_room([thin.clone(), good.clone()], 1.0)
+    assert v.len() == 1 && v[0].a.len() == 3
+    // At the size it is written, not the size it has here.
+    assert with_room([poly_path([pt(0.0, 0.0), pt(40.0, 0.0), pt(40.0, 0.006)]), good.clone()], 0.2).len() == 1
+    assert with_room([thin.clone()], 1.0).len() == 1
+}
+test "an outline that loses its room when its places are rounded is not in the file either" {
+    // Between the hundredths it has some, on them it has none.
+    let thin = poly_path([pt(95.074, 18.336), pt(96.644, 18.406), pt(100.236, 18.864), pt(95.736, 18.324)])
+    let good = poly_path([pt(0.0, 0.0), pt(4.0, 0.0), pt(4.0, 3.0)])
+    assert !is_sliver(thin)
+    let w = AiFile {}
+    w.put_art("Drawslop 1", [AiBit { q: [thin, good], op: 1.0 }], 0.0, 100.0, 20.0)
+    let s = w.pats.to_str() ?? ""
+    assert s.contains("BeginBrushPattern") && !s.contains("95.07 ") && s.split(" m\n").len() == s.split("m\n").len()
+    let n: u64 = 0
+    for l in s.split("\n") { if l == "f" { n += 1 } }
+    assert n == 1
+}

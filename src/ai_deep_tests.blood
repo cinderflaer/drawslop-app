@@ -1,0 +1,173 @@
+/// Drawings with so many smudges and erasers that groups would lie too deep for Illustrator.
+namespace drawslop
+
+/// How deep the groups of these words lie at most, and whether every one is closed.
+priv fn depth_of(s: str) -> (i64, bool) {
+    let n: i64 = 0
+    let most: i64 = 0
+    for l in s.split("\n") {
+        if l == "u" || l == "q" { n += 1 }
+        if l == "U" || l == "Q" { n -= 1 }
+        if n > most { most = n }
+        if n < 0 { return (most, false) }
+    }
+    (most, n == 0)
+}
+/// So many times a stroke and something that takes from all before it, all over one another.
+priv fn deep_words(times: u64, erase: bool, group: bool) -> str needs { Host, std.tasks.Tasks, std.sys.Fs } {
+    let a = mask_page()
+    let ids: Vec<u64> = []
+    let takes: Vec<u64> = []
+    for i in 0..times {
+        ids.push(a.add(mask_ink(100.0 + i.to_f32())))
+        let s = mask_ink(100.5 + i.to_f32())
+        if erase { s = Shape { brush: Brush { size: 30.0, min_size: 1.0, mode: MODE_DAB, dab: Dab { tool: 3 } }, ..s } }
+        let id = a.add(s)
+        ids.push(id)
+        takes.push(id)
+    }
+    if group { a.doc.layers[a.cur].groups.push(Group { name: "All", items: ids.clone() }) }
+    let j = a.pens_begin(ExportSet { kind: OUT_AI, paper: false })
+    while a.pens_step(mut j) {}
+    if !erase { for id in takes {
+        let r: Vec<R> = []
+        for i in 0..=20u64 { r.push(R { p: pt(i.to_f32() * 9.0, 100.0), d: pt(1.0, 0.0), h: 10.0, s: i.to_f32() * 9.0 }) }
+        j.smears.insert(id, Smear { bands: [[SmearBand { stops: [(0.0, Col {}), (1.0, Col {})] }]], takes: true, ways: [SmearWay { q: a.pool[id].sh.paths[0].clone(), r: move r }] })
+    } }
+    let w = AiFile {}
+    a.put_items(mut w, j, a.cur)
+    w.o.to_str() ?? ""
+}
+test "however much was smudged and rubbed out, groups never lie too deep, and every stroke is there" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        for erase in [false, true] { for group in [false, true] {
+            let few = deep_words(4, erase, group)
+            let many = deep_words(40, erase, group)
+            assert depth_of(few).1 && depth_of(many).1
+            assert depth_of(many).0 <= 20
+            // Every stroke outside all masks, each once, whatever was cut: a plain line ends in S, a smudge has a look. Erasers are only in masks.
+            let open: u64 = 0
+            for l in many.split("\n") { if l.starts_with("1 (Drawslop ") || l == "S" || l == "s" { open += 1 } }
+            assert open == (if erase { 40 } else { 80 })
+        } }
+    }
+}
+test "what a smudge takes away is a mask in a drawing with few of them too, never a knockout" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        // In a knockout every edge is a light line on the screen.
+        for n in [2u64, 6, 24] {
+            let s = deep_words(n, false, false)
+            assert mask_count(s, "Taken_away_later") > 0 && mask_count(s, "\n0 1 1 1 0 Xy") == 0
+        }
+    }
+}
+test "what a smudge takes from an older part is a hole that is drawn, not a look: those are not worked out in a mask" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let s = deep_words(40, false, false)
+        let cuts = 0u64
+        let most: u64 = 0
+        let v = s.split("%_/Mask :")
+        for i in 1..v.len() {
+            let m = v[i].split("(AI9_Mask)").get(0) ?? ""
+            let after = v[i].split("(AI9_Mask)").get(1) ?? ""
+            if !after.starts_with(" ,\n%_/XMLUID : (Taken_away_later)") { continue }
+            cuts += 1
+            // Every smudge of the later parts: solid black, filled, and none with a look.
+            // The lines lie a unit apart and are ten wide: ten later smudges reach the older half of all, fewer a part of it.
+            let n = mask_count(m, "\n%_f\n")
+            if n > most { most = n }
+            assert n >= 1 && mask_count(m, " XW\n%_X+") <= 1 && mask_count(m, "1 (Drawslop ") == 0
+            assert mask_count(m, "%_0 1 0 0 0 Xy") >= 1
+        }
+        assert cuts > 0 && most >= 10
+    }
+}
+test "the hole of a smudge is as wide as its strips, on the side they are" {
+    let r: Vec<R> = []
+    for i in 0..=20u64 { r.push(R { p: pt(i.to_f32() * 10.0, 50.0), d: pt(1.0, 0.0), h: 10.0, s: i.to_f32() * 10.0 }) }
+    let flat: f32 = 0.0
+    for q in hole_rings(r, [SmearBand {}], true) { flat += area(q) }
+    assert std.f32.abs(flat - 3880.0) < 20.0
+    let round: f32 = 0.0
+    for q in hole_rings(r, [SmearBand {}], false) { round += area(q) }
+    assert std.f32.abs(round - 4175.0) < 20.0
+    // Only to the left of a line that goes to the right: above it.
+    let top: f32 = 0.0
+    let low: f32 = 0.0
+    for q in hole_rings(r, [SmearBand { l: 1.0, r: 0.0 }], true) { for p in q { if p.y < 49.9 { top = fmax(top, 50.0 - p.y) } else { low = fmax(low, p.y - 50.0) } } }
+    assert std.f32.abs(top - 9.7) < 0.1 && low < 0.1
+}
+test "no hole reaches past the smudge that fills it, however it bends" {
+    // A bow of 60 around, painted 25 wide to either side.
+    let r: Vec<R> = []
+    for i in 0..=200u64 {
+        let g = i.to_f32() / 200.0 * 3.0
+        r.push(R { p: pt(std.f32.cos(g) * 60.0, std.f32.sin(g) * 60.0), d: pt(0.0 - std.f32.sin(g), std.f32.cos(g)), h: 25.0, s: g * 60.0 })
+    }
+    let n: u64 = 0
+    for q in hole_rings(r, [SmearBand {}], true) { for p in q {
+        let far = std.f32.abs(p.len() - 60.0)
+        assert far <= 25.0
+        n += 1
+    } }
+    assert n > 20 && n < 800
+}
+test "a bend close to a straight end does not make the hole stick out past it" {
+    // To the right, a little bent at 170, and cut off at 200; painted 40 wide to either side.
+    let r: Vec<R> = []
+    for i in 0..=40u64 {
+        let x = i.to_f32() * 5.0
+        let up = x > 170.0
+        r.push(R { p: pt(x, if up { 50.0 - (x - 170.0) * 0.15 } else { 50.0 }), d: if up { pt(1.0, -0.15).unit() } else { pt(1.0, 0.0) }, h: 40.0, s: x })
+    }
+    for q in hole_rings(r, [SmearBand {}], true) { for p in q { assert p.x > -0.5 && p.x < 206.5 } }
+    // With round ends it does go on.
+    let far: f32 = 0.0
+    for q in hole_rings(r, [SmearBand {}], false) { for p in q { far = fmax(far, p.x) } }
+    assert far > 235.0
+}
+/// How often rings wind around a point.
+priv fn winds(v: Vec<Vec<P>>, p: P) -> i64 {
+    let o: i64 = 0
+    for q in v { for i in 0..q.len() {
+        let a = q[i]
+        let b = q[(i + 1) % q.len()]
+        if (a.y > p.y) == (b.y > p.y) { continue }
+        if a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x) > p.x { o += if b.y > a.y { 1 } else { -1 } }
+    } }
+    o
+}
+test "the hole of a scribble is all that its pieces cover, with the holes that are in it" {
+    // Rings that lie half over one another, and a line to and fro over itself.
+    for kind in 0..2u64 {
+        let r: Vec<R> = []
+        for i in 0..240u64 {
+            let g = i.to_f32() * 0.21
+            let p = if kind == 0 { pt(60.0 + i.to_f32() * 0.5 + 34.0 * std.f32.cos(g), 60.0 + 34.0 * std.f32.sin(g)) } else { pt(60.0 + 50.0 * std.f32.sin(g), 20.0 + i.to_f32() * 0.4) }
+            let was = if i > 0 { r[i - 1].p } else { p.sub(pt(1.0, 0.0)) }
+            r.push(R { p: p, d: p.sub(was).unit(), h: 5.0, s: if i > 0 { r[i - 1].s + p.dist(was) } else { 0.0 } })
+        }
+        let o = hole_rings(r, [SmearBand {}], false)
+        let near: u64 = 0
+        let bare: u64 = 0
+        for y in 0..50u64 { for x in 0..90u64 {
+            let p = pt(x.to_f32() * 2.5 + 0.3, y.to_f32() * 2.5 + 0.4)
+            // How far it is from the line: well within the brush it is covered, well past it it is not.
+            let far: f32 = 1.0e9
+            for i in 1..r.len() {
+                let a = r[i - 1].p
+                let d = r[i].p.sub(a)
+                far = fmin(far, p.dist(a.add(d.mul(clampf(p.sub(a).dot(d) / fmax(d.dot(d), 0.0001), 0.0, 1.0)))))
+            }
+            if far < 4.0 {
+                near += 1
+                assert winds(o, p) == 1
+            }
+            if far > 6.0 {
+                bare += 1
+                assert winds(o, p) == 0
+            }
+        } }
+        assert near > 200 && bare > 200
+    }
+}

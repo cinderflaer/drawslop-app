@@ -1,0 +1,50 @@
+namespace drawslop
+
+priv fn slab(x: f32, y: f32, s: f32, c: u32) -> Shape {
+    Shape { paths: [poly_path([pt(x, y), pt(x + s, y), pt(x + s, y + s), pt(x, y + s)])], fill: true, stroke: false, fc: rgb(c) }
+}
+priv fn shop() -> App needs { Host } {
+    let a = App {}
+    a.w = 1200.0
+    a.h = 800.0
+    a.sync_dirty()
+    a.reset()
+    a
+}
+test "Print it gives every colour a plate and one undo brings the drawing back" {
+    provide { Host, std.sys.Host } {
+        let a = shop()
+        let _ = a.add(slab(0.0, 0.0, 800.0, 0xffc83c))
+        let _ = a.add(slab(100.0, 100.0, 300.0, 0x2f63b8))
+        let _ = a.add(slab(150.0, 150.0, 50.0, 0xffffff))
+        let _ = a.add(slab(200.0, 200.0, 50.0, 0x111111))
+        let was = a.encode(true)
+        assert a.print_it()
+        assert a.doc.layers.len() == 3
+        for l in a.doc.layers { assert l.blend == 1 && l.grain == 1 && l.run > 0 }
+        // Yellow first: itself, open under blue and white, whole under black. Then blue, open under white. Then black by itself.
+        assert a.doc.layers[0].items.len() == 3 && a.doc.layers[1].items.len() == 2 && a.doc.layers[2].items.len() == 1
+        assert a.pool[a.doc.layers[0].items[1]].sh.wipe && a.pool[a.doc.layers[1].items[1]].sh.wipe
+        assert !a.pool[a.doc.layers[0].items[0]].sh.wipe && !a.pool[a.doc.layers[2].items[0]].sh.wipe
+        assert a.doc.layers[0].tex != a.doc.layers[1].tex && a.doc.layers[1].tex != a.doc.layers[2].tex
+        // Printing twice does nothing.
+        assert !a.print_it()
+        a.do_undo()
+        assert a.encode(true) == was
+        let none = shop()
+        assert !none.print_it()
+    }
+}
+test "smudged and blended layers stay one plate" {
+    provide { Host, std.sys.Host } {
+        let a = shop()
+        let _ = a.add(slab(0.0, 0.0, 800.0, 0xffc83c))
+        let _ = a.add(Shape { paths: [Path { a: [Anchor {}, Anchor { p: pt(50.0, 0.0), i: pt(50.0, 0.0), o: pt(50.0, 0.0) }] }], brush: Brush { mode: MODE_DAB, dab: Dab { tool: 1 } } })
+        a.new_layer("Top")
+        let _ = a.add(slab(100.0, 100.0, 300.0, 0x2f63b8))
+        assert a.print_it()
+        // The smudged layer as it was, plain paper for what lies on it, then the blue plate.
+        assert a.doc.layers.len() == 3 && a.doc.layers[0].blend == 0 && a.doc.layers[0].grain == 1 && a.doc.layers[0].items.len() == 2
+        assert a.doc.layers[1].name == "Paper" && a.doc.layers[2].blend == 1
+    }
+}

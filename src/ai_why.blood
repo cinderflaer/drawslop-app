@@ -1,0 +1,74 @@
+/// For the test log of an Illustrator export: how much the strength of every stroke changes along its way, and what became of that in the file.
+namespace drawslop
+
+/// Why a stroke has one strength all along, or where its changing strength is held.
+fn App.strength_told(a: App, j: StrokeJob, id: u64, part: u64) -> str {
+    let s = a.pool[id].sh.clone()
+    let q = s.paths[part].clone()
+    if j.own_pens.contains(id) { return "own-artwork" }
+    if j.smears.contains(id) { return "smudge" }
+    if j.softs.contains(id) { return "softness-mask" }
+    let p = a.pen_of(j, id, q, .None).0
+    if p.k is .Some(i) {
+        if j.kinds[i].dot { return "tap" }
+        if j.kinds[i].how == LIVE_SCATTER && !j.kinds[i].tight { return "FLAT-separate-prints" }
+        if j.kinds[i].paper.on() { return "FLAT-paper" }
+    }
+    let was = p.grad.is_some()
+    let f = a.fades(j, id, part, q, mut p)
+    if f.v.len() > 1 { return "mask" }
+    if !was && p.grad.is_some() { return "gradient" }
+    if p.fill.is_some() || was { return "FLAT-colours" }
+    if q.a.len() < 2 { return "tap" }
+    if !pressed_unevenly(s) && s.brush.taper_in <= 0.0 && s.brush.taper_out <= 0.0 { return "FLAT-even-pen" }
+    let r = paint_run(q, s.brush)
+    if p.k.is_some() && over_itself(r) > OVER_ITSELF { return "FLAT-over-itself" }
+    if p.k.is_some() && !keeps_clear(q, r, band_reach(j, p)) { return "FLAT-near-itself-or-turns" }
+    if p.k.is_none() && (tightness(r) > 0.01 || eased_corners(q, 1.0).a.len() != q.a.len()) { return "FLAT-line-turns" }
+    "FLAT-no-gain"
+}
+/// One line for every path: how far its strength lies from its mean on the whole, how much canvas it covers, and the word above.
+pub fn App.ways_log(a: App, j: StrokeJob) -> str {
+    let o = std.bytes.Bytes.new()
+    for m in j.mixed {
+        let id = m.1
+        let s = a.pool[id].sh.clone()
+        for n in 0..s.paths.len() {
+            let .Some(v) = j.way.lookup(way_key(id, n)) else { continue }
+            if v.len() == 0 || rubs_out(s) { continue }
+            let mean: f32 = 0.0
+            for e in v { mean += e / v.len().to_f32() }
+            let off: f32 = 0.0
+            for e in v { off += std.f32.abs(e - mean) / v.len().to_f32() }
+            let r = paint_run(s.paths[n], s.brush)
+            let big: f32 = 0.0
+            for e in r { big = fmax(big, e.h) }
+            let len = if r.len() > 0 { r[r.len() - 1].s } else { 0.0 }
+            o.push_str("W $id swing $off mean $mean cover ${len * big * 2.0} mode ${s.brush.mode} ${a.strength_told(j, id, n)}\n")
+            if j.of.lookup(id) is .Some(i) { if j.kinds[i].how == LIVE_SCATTER && !j.kinds[i].tight && !j.own_pens.contains(id) && n == 0 {
+                let v = print_strengths(marks_of(s, a.art))
+                o.push_str("M $id n ${v.len()} parts")
+                for e in v { o.push_str(" $e") }
+                o.push_str("\n")
+            } }
+        }
+    }
+    o.to_str() ?? ""
+}
+/// How strong the prints of a stroke are along its way, in eight parts: what the pen does to them, without chance. Empty when it has too few.
+pub fn print_strengths(v: Vec<Mark>) -> Vec<f32> {
+    let n = v.len()
+    if n < 6 { return [] }
+    let parts = clampf(n.to_f32() / 3.0, 2.0, 8.0).to_u64()
+    let out: Vec<f32> = []
+    for i in 0..parts {
+        let sum: f32 = 0.0
+        let all: f32 = 0.0
+        for k in i * n / parts..(i + 1) * n / parts {
+            sum += v[k].op
+            all += 1.0
+        }
+        out.push(sum / fmax(all, 1.0))
+    }
+    out
+}

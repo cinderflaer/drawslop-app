@@ -1,0 +1,65 @@
+/// The tip and paper of a brush that was just chosen.
+namespace drawslop
+
+priv fn with_paper() -> App {
+    let a = App { w: 1200.0, h: 800.0 }
+    a.sync_dirty()
+    a.brush = Brush { mode: MODE_DAB, size: 60.0, dab: Dab { main: Tip { grain: 5 }, ps: .Some(Ps { a: PsTip { hard: 0.6 } }) } }
+    a.scribe.there = true
+    a
+}
+test "what a chosen brush needs is made on the other thread, and at once when the pen comes down first" { provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+    let a = with_paper()
+    a.ready_brush()
+    let n = a.want.len()
+    assert n > 0
+    a.make_tiles(4)
+    assert a.want.len() == 0 && a.arrive.oven == 1 && a.arrive.jobs.len() == 1 && a.arrive.mine.len() == n
+    // The other thread is done.
+    let j = a.arrive.jobs.remove(0) ?? .Read { path: "" }
+    a.took(do_job(move j))
+    a.arrive_step(1.0e9)
+    assert a.arrive.oven == 0 && a.arrive.trays.len() == 0 && a.arrive.mine.len() == 0
+    // The pen is faster.
+    let b = with_paper()
+    b.ready_brush()
+    b.make_tiles(4)
+    assert b.arrive.mine.len() == n
+    b.hand_tiles()
+    assert b.arrive.mine.len() == 0
+    // What comes late does no harm.
+    let k = b.arrive.jobs.remove(0) ?? .Read { path: "" }
+    b.took(do_job(move k))
+    b.arrive_step(1.0e9)
+    assert b.arrive.oven == 0 && b.arrive.trays.len() == 0
+    // While the pen is down nothing is sent away.
+    let c = with_paper()
+    c.ready_brush()
+    c.drag = .Ink
+    c.make_tiles(4)
+    assert c.arrive.oven == 0 && c.arrive.mine.len() == 0
+} }
+test "the small tiles for the brush lists are made on the other thread, the same as here" { provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+    let a = with_paper()
+    // The first paper comes first.
+    a.warm_up()
+    a.warm_up()
+    assert a.warm == 36 && a.want.len() == 0 && a.arrive.oven == 1 && a.arrive.mine.len() == 0
+    let j = a.arrive.jobs.remove(0) ?? .Read { path: "" }
+    let n: u64 = 0
+    if j is .Bake { v } {
+        n = v.len()
+        for t in v {
+            assert t.how == 6 || t.how == 7
+            let k = t.w.key - LITTLE
+            let q = cook(t)
+            assert q.px == (if t.how == 6 { tip_tile(Tone { n: 128, v: tip_draw_at(k, 128) }) } else { grain_draw_at(k, 2) })
+        }
+    }
+    assert n > 30
+    a.dirty[0] = false
+    a.took(do_job(move j))
+    a.arrive_step(1.0e9)
+    // Nothing of the drawing is painted anew for them.
+    assert a.arrive.trays.len() == 0 && !a.dirty[0]
+} }

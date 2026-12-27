@@ -1,0 +1,417 @@
+/// No slits in the artwork of scribbles.
+namespace drawslop
+
+/// A scribble to and fro as it is painted: solid everywhere within `half` of its line, passes closer together than they are wide.
+priv fn scribble_look(half: f32, apart: f32) -> OwnLook {
+    let q = Path {}
+    for i in 0..7u64 { q.a.push(corner_at(pt(if i % 2 == 0 { 40.0 } else { 240.0 }, 40.0 + i.to_f32() * apart))) }
+    let b = Brush { size: half * 2.0, min_size: 1.0 }
+    let l = own_line(q, b, false)
+    let z = Shot { w: 290, h: (90.0 + apart * 6.0).to_u64(), k: 1.0, px: [] }
+    let r = paint_run(q, b)
+    let on: Vec<P> = []
+    let at: u64 = 0
+    let s: f32 = 0.0
+    while s <= r[r.len() - 1].s {
+        on.push(along(r, s, mut at).p)
+        s += 3.0
+    }
+    for y in 0..z.h { for x in 0..z.w {
+        let p = pt(x.to_f32() + 0.5, y.to_f32() + 0.5)
+        let hit = false
+        for e in on { if !hit && e.dist(p) < half { hit = true } }
+        for c in 0..4u64 { z.px.push(if hit { 230 } else { 0 }) }
+    } }
+    let flat = PaperTile { px: Vec.filled(400, 100), w: 20, h: 20, per: 1.0, fine: 1.0 }
+    for i in 0..SHARES.len() {
+        flat.left.push(Vec.filled(257, 1.0))
+        flat.means.push(1.0)
+        flat.words.push("bare $i")
+    }
+    OwnLook { z: z.clone(), q: l.0.clone(), r: l.1.clone(), wide: l.2, op: 0.9, most: 1500, paper: .Some((move flat, Mat {}, move z)) }
+}
+test "a scribble has no slits where the app has paint" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for apart in [9.0f32, 17.0, 26.0] {
+            let l = scribble_look(20.0, apart)
+            let o = own_made(l, Brush { size: 40.0 }, Col { r: 1.0, g: 1.0, b: 1.0 }, .None, Waiting.of(1))
+            assert o.k.bits.len() > 0
+            assert o.holes < 0.001
+        }
+    }
+}
+test "a scribble with soft rims is as full in its turns as everywhere" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = scribble_look(20.0, 30.0)
+        // Firm along its middle, half as strong at its rims.
+        for y in 0..l.z.h { for x in 0..l.z.w {
+            let p = pt(x.to_f32() + 0.5, y.to_f32() + 0.5)
+            let d: f32 = 99.0
+            for i in 1..l.r.len() { d = fmin(d, l.r[i - 1].p.mix(l.r[i].p, 0.5).dist(p)) }
+            for c in 0..4u64 { l.z.px[(y * l.z.w + x) * 4 + c] = if d < 13.0 { 250 } else { if d < 20.0 { 120 } else { 0 } } }
+        } }
+        l.op = 1.0
+        let o = own_made(OwnLook { paper: .None, ..l.clone() }, Brush { size: 40.0 }, Col { r: 1.0, g: 1.0, b: 1.0 }, .None, Waiting.of(1))
+        let bits: Vec<AiBit> = []
+        for e in o.k.bits { bits.push(AiBit { q: bent_art(AiKind { bits: [AiBit { q: e.q.clone() }], long: o.r[o.r.len() - 1].s, ends: o.k.ends, half: 1.0 }, o.r), op: e.op }) }
+        let got = seen_art_as(seen_shot(l.z), bits, false, Col { r: 1.0, g: 1.0, b: 1.0 }, o.op)
+        let light: f32 = 0.0
+        let all: f32 = 0.0
+        for i in 0..got.a.len() { if l.z.px[i * 4 + 3] == 250 {
+            all += 1.0
+            if got.a[i] < 190 { light += 1.0 }
+        } }
+        assert o.k.bits.len() > 1
+        assert light / all < 0.01
+    }
+}
+test "holes are what is painted and open, and stay known" {
+    let got = Seen { w: 10, h: 10, k: 1.0, a: Vec.filled(100, 200) }
+    let painted: Vec<u8> = Vec.filled(100, 220)
+    got.a[55] = 0
+    painted[11] = 0
+    got.a[11] = 0
+    got.a[22] = 0
+    got.a[90] = 0
+    let o = holes_in(painted, got, Holes {})
+    // One of the 99 painted spots; where nothing is painted nothing is open, and the rim does not count.
+    assert std.f32.abs(o.share - 1.0 / 99.0) < 0.0001
+    assert o.at(pt(5.5, 5.5)) && o.at(pt(4.5, 5.5)) && !o.at(pt(1.5, 1.5))
+    got.a[55] = 200
+    let again = holes_in(painted, got, o)
+    assert again.share == 0.0 && again.at(pt(5.5, 5.5))
+}
+test "a fold is found, with its outside" {
+    let v = folds_of(scribble_look(20.0, 17.0).r, 20.0)
+    assert v.len() == 5
+    // It turns one way at one end and the other way at the other.
+    for i in 1..5u64 { assert v[i].out != v[i - 1].out && v[i].from > v[i - 1].to }
+    assert folds_of(own_line(Path { a: [corner_at(pt(0.0, 0.0)), corner_at(pt(90.0, 0.0))] }, Brush { size: 20.0, min_size: 1.0 }, false).1, 10.0).len() == 0
+}
+test "no outline of a turn goes back over itself" {
+    let full = Weave { w: 300, h: 300, lo: pt(-100.0, -100.0), k: 1.0, even: Vec.filled(90000, 255) }
+    // One clean turn, and one within which the line trembles.
+    let clean = own_line(Path { a: [corner_at(pt(0.0, 0.0)), corner_at(pt(100.0, 0.0)), corner_at(pt(0.0, 30.0))] }, Brush { size: 40.0, min_size: 1.0 }, false).1
+    assert full.clean_folds(clean, 20.0).len() == 1
+    let shaky = own_line(Path { a: [corner_at(pt(0.0, 0.0)), corner_at(pt(100.0, 0.0)), corner_at(pt(100.0, 4.0)), corner_at(pt(104.0, 4.0)), corner_at(pt(104.0, 8.0)), corner_at(pt(0.0, 40.0))] }, Brush { size: 40.0, min_size: 1.0 }, false).1
+    for r in [clean, shaky] { for steps in [FOLD_STEPS, FOLD_FEW] { for f in full.clean_folds(r, 20.0) {
+        let .Some(c) = full.fold_cap(r, 20.0, f, 100.0, steps) else { continue }
+        let flat: Vec<P> = []
+        for e in c.a { flat.push(e.p) }
+        let bent: Vec<P> = []
+        for q in bent_art(AiKind { bits: [AiBit { q: [c.clone()] }], long: r[r.len() - 1].s, half: 1.0 }, r) { for e in q.a { bent.push(e.p) } }
+        assert (area(flat) > 0.0) == (area(bent) > 0.0)
+    } } }
+}
+test "even paint without paper is closed as well, specks are left alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = scribble_look(20.0, 17.0)
+        assert even_weave(l.z).is_some()
+        let o = own_made(OwnLook { paper: .None, ..l.clone() }, Brush { size: 40.0 }, Col { r: 1.0, g: 1.0, b: 1.0 }, .None, Waiting.of(1))
+        assert !o.woven && o.holes < 0.001
+        let z = l.z.clone()
+        for i in 0..z.w * z.h { if (i * 7919) % 7 == 0 { z.px[i * 4 + 3] = 0 } }
+        assert even_weave(z).is_none()
+        // Gaps between bristles run on and on.
+        let y = l.z.clone()
+        for i in 0..y.w * y.h { if (i / y.w) % 6 == 0 { y.px[i * 4 + 3] = 0 } }
+        assert even_weave(y).is_none()
+    }
+}
+/// The nearest places handed on the plain way: every spot asks its neighbours, how far each is worked out anew.
+priv fn handed_plainly(z: Shot, v: Vec<P>) -> Vec<u32> {
+    let none: u32 = 4294967295
+    let id: Vec<u32> = Vec.filled(z.w * z.h, none)
+    let w = z.w.to_i64()
+    let h = z.h.to_i64()
+    for i in 0..v.len() {
+        let x = std.f32.round(v[i].x)
+        let y = std.f32.round(v[i].y)
+        if x < 0.0 || y < 0.0 || x >= z.w.to_f32() || y >= z.h.to_f32() { continue }
+        let at = y.to_u64() * z.w + x.to_u64()
+        if id[at] == none || v[i].dist(pt(x, y)) < v[id[at].to_u64()].dist(pt(x, y)) { id[at] = i.to_u32() }
+    }
+    for back in [false, true] { for j in 0..h {
+        let y = if back { h - 1 - j } else { j }
+        for turn in 0..2u64 { for k in 0..w {
+            let x = if back == (turn == 0) { w - 1 - k } else { k }
+            let asks: Vec<(i64, i64)> = if turn == 1 { [(if back { -1 } else { 1 }, 0)] } else { if back { [(1, 0), (1, 1), (0, 1), (-1, 1)] } else { [(-1, 0), (-1, -1), (0, -1), (1, -1)] } }
+            for d in asks {
+                let a = x + d.0
+                let b = y + d.1
+                if a < 0 || b < 0 || a >= w || b >= h { continue }
+                let i = id[(b * w + a).to_u64()]
+                let at = (y * w + x).to_u64()
+                let p = pt(x.to_f32(), y.to_f32())
+                if i != none && (id[at] == none || v[i.to_u64()].dist(p) < v[id[at].to_u64()].dist(p)) { id[at] = i }
+            }
+        } }
+    } }
+    id
+}
+test "a line's nearest places are handed on to every spot" {
+    for apart in [9.0f32, 17.0] { for k in [0.25f32, 0.6] {
+        let l = scribble_look(20.0, apart)
+        // The line leaves this picture on all sides.
+        let z = Shot { w: (200.0 * k).to_u64(), h: (90.0 * k).to_u64(), x: 60.0, y: 45.0, k: k }
+        let n = Near.of(z, l.r)
+        assert n.id == handed_plainly(z, n.v)
+    } }
+}
+test "only what is asked for is added to a straight picture" {
+    let l = scribble_look(20.0, 17.0)
+    let none: Vec<Refused> = []
+    let book = NearBook {}
+    let u = unbent_by(l, l.r, near_line(mut book, l.z, l.r), 2.0, mut none)
+    assert none.len() > 0
+    let more = asked_for(u, l.z, none)
+    let added: u64 = 0
+    for i in 0..u.w * u.h {
+        if u.px[i * 4 + 3] != more.px[i * 4 + 3] { added += 1 }
+        assert u.px[i * 4 + 3] == 0 || u.px[i * 4 + 3] == more.px[i * 4 + 3]
+    }
+    assert added > 0 && added <= none.len()
+    assert asked_for(u, l.z, []).px == u.px
+}
+test "paint too thin to trace gets no artwork, rather than an empty one" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = scribble_look(20.0, 30.0)
+        // As good as nothing: a touch with a brush that hardly flows.
+        for i in 0..l.z.px.len() { l.z.px[i] = if l.z.px[i] > 0 { 5 } else { 0 } }
+        for paper in [true, false] {
+            let o = own_made(OwnLook { paper: if paper { .Some((flat_tile(), Mat {}, l.z.clone())) } else { .None }, op: 1.0, ..l.clone() }, Brush { size: 40.0 }, Col { r: 0.0, g: 0.0, b: 0.0 }, .None, Waiting.of(1))
+            for e in o.k.bits { assert e.q.len() > 0 }
+        }
+    }
+}
+priv fn flat_tile() -> PaperTile {
+    let t = PaperTile { px: Vec.filled(400, 100), w: 20, h: 20, per: 1.0, fine: 1.0 }
+    for i in 0..SHARES.len() {
+        t.left.push(Vec.filled(257, 1.0))
+        t.means.push(1.0)
+        t.words.push("bare $i")
+    }
+    t
+}
+test "every ring of a soft stroke is as dark as it is in the app" {
+    let real = Seen { w: 90, h: 90, k: 1.0, a: Vec.filled(8100, 0) }
+    // Dark in the middle, half as dark around it; and paper that takes half of the paint everywhere.
+    for y in 0..90u64 { for x in 0..90u64 { real.a[y * 90 + x] = if x >= 30 && x < 60 && y >= 30 && y < 60 { 102 } else { if x >= 10 && x < 80 && y >= 10 && y < 80 { 51 } else { 0 } } } }
+    let v: Vec<AiBit> = [AiBit { q: [poly_path(corners4(pt(10.0, 10.0), pt(80.0, 80.0)))], op: 0.9 }, AiBit { q: [poly_path(corners4(pt(30.0, 30.0), pt(60.0, 60.0)))], op: 0.1 }]
+    let o = ring_strengths(real, v, Vec.filled(8100, 0.5), 1.0)
+    // 51 of 255 through half is 0.4; 102 is 0.8: that is 0.4 and two thirds of what it leaves.
+    assert std.f32.abs(o[0] - 0.4) < 0.01 && std.f32.abs(o[1] - 0.6667) < 0.01
+    let bare = ring_strengths(real, v, [], 0.5)
+    assert std.f32.abs(bare[0] - 0.4) < 0.01 && std.f32.abs(bare[1] - 0.6667) < 0.01
+}
+test "a tap has a line as long as its print is wide, however light the touch" {
+    let q = Path { a: [Anchor { f: 0.0, ..corner_at(pt(50.0, 50.0)) }, Anchor { f: 0.0, ..corner_at(pt(50.05, 50.0)) }] }
+    let l = own_line_for(q, Brush { size: 1.0, min_size: 0.0 }, false, 75.0)
+    assert l.1[l.1.len() - 1].s > 70.0 && l.2 >= 75.0
+}
+test "prints that lie on one another are a line, prints apart are marks" {
+    let line = Path { a: [corner_at(pt(0.0, 0.0)), corner_at(pt(200.0, 0.0))] }
+    let b = Brush { mode: MODE_DAB, size: 4.0, min_size: 1.0, dab: Dab { main: Tip { spacing: 0.05, size: 1.0 } } }
+    assert run_together(Shape { paths: [line.clone()], brush: b.clone() }, [])
+    assert !run_together(Shape { paths: [line], brush: Brush { dab: Dab { main: Tip { spacing: 1.5, size: 1.0 } }, ..b } }, [])
+}
+test "an outline without room in it is no outline" {
+    assert is_sliver(poly_path([pt(0.0, 0.0), pt(14.0, 0.002), pt(14.0, 0.0)]))
+    assert !is_sliver(poly_path([pt(0.0, 0.0), pt(14.0, 0.5), pt(14.0, 0.0)]))
+    // Round, with only two corners' worth of straight line between its nodes.
+    assert !is_sliver(poly_path(corners4(pt(0.0, 0.0), pt(0.2, 0.2))))
+}
+test "a solid stroke is as dark as its middle, not paler for its soft rim" {
+    let real = Seen { w: 100, h: 60, k: 1.0, a: Vec.filled(6000, 0) }
+    for y in 5..55u64 { for x in 5..95u64 { real.a[y * 100 + x] = if x < 9 || x >= 91 || y < 9 || y >= 51 { 80 } else { 230 } } }
+    let v: Vec<AiBit> = [AiBit { q: [poly_path(corners4(pt(5.0, 5.0), pt(95.0, 55.0)))], op: 0.5 }]
+    assert std.f32.abs(ring_strengths(real, v, [], 1.0)[0] - 230.0 / 255.0) < 0.01
+}
+/// The leaves and the pencil of real drawings, by their settings.
+priv fn thrown_leaves() -> Brush { Brush { mode: MODE_DAB, size: 20.0, min_size: 1.0, dab: Dab { main: Tip { spacing: 0.25, count: 4.0, size: 1.0 }, ps: .Some(Ps { ang: Ctl { c: 2 }, rnd: Ctl { jit: 0.56, min: 0.25 }, hue: 0.13, a: PsTip { scat: 4.49, cnt: Ctl { jit: 0.98 }, wide: 0.9 } }) } } }
+priv fn close_pencil() -> Brush { Brush { mode: MODE_DAB, size: 4.0, min_size: 1.0, dab: Dab { main: Tip { spacing: 0.17, count: 3.0, flow: 0.25, size: 1.0 }, ps: .Some(Ps { a: PsTip { scat: 0.12, wide: 1.2 } }) } } }
+test "leaves stay leaves however close they lie, a pencil is a line" {
+    let line = Path { a: [corner_at(pt(0.0, 0.0)), corner_at(pt(400.0, 60.0))] }
+    let on = Shape { paths: [line.clone()], fill: false, stroke: true, seed: 0.4, sc: Col { r: 0.9, g: 0.4, b: 0.2, a: 1.0 } }
+    assert run_together(Shape { brush: close_pencil(), ..on.clone() }, [])
+    assert !run_together(Shape { brush: thrown_leaves(), ..on.clone() }, [])
+    // Needles, thrown a little and each as long as the branch is wide.
+    let needles = Brush { mode: MODE_DAB, size: 26.0, min_size: 1.0, dab: Dab { main: Tip { spacing: 0.1, size: 1.0 }, ps: .Some(Ps { size: Ctl { c: 2, jit: 0.28, min: 0.8 }, ang: Ctl { c: 3, jit: 0.05 }, a: PsTip { scat: 1.39, sc: Ctl { c: 2 }, wide: 0.1 } }) } }
+    assert !run_together(Shape { brush: needles, ..on.clone() }, [])
+    // Each reason by itself is enough, with prints as close as can be.
+    let b = close_pencil()
+    let ps = Ps { a: PsTip { scat: 0.12, wide: 1.2 } }
+    for q in [Ps { a: PsTip { scat: 2.0, wide: 1.2 } }, Ps { rnd: Ctl { jit: 0.8, min: 0.1 }, ..ps }, Ps { hue: 0.3, ..ps }, Ps { ang: Ctl { jit: 1.0 }, ..ps }, Ps { size: Ctl { jit: 0.9 }, ..ps }] {
+        assert !run_together(Shape { brush: Brush { dab: Dab { ps: .Some(q), ..b.dab }, ..b }, ..on.clone() }, [])
+    }
+}
+test "paint is closed or it is not, whatever its brush says" {
+    let r = own_line(Path { a: [corner_at(pt(20.0, 30.0)), corner_at(pt(180.0, 30.0))] }, Brush { size: 20.0, min_size: 1.0 }, false).1
+    let z = Shot { w: 200, h: 60, k: 1.0, px: Vec.filled(200 * 60 * 4, 0) }
+    let gaps = z.clone()
+    for y in 20..40u64 { for x in 10..190u64 { for c in 0..4u64 {
+        z.px[(y * 200 + x) * 4 + c] = (180 + (x * 7 + y * 3) % 40).to_u8()
+        gaps.px[(y * 200 + x) * 4 + c] = if x % 12 < 7 { 230 } else { 0 }
+    } } }
+    assert is_closed(z, r, 10.0)
+    assert !is_closed(gaps, r, 10.0)
+}
+test "paint that is full stays full, and its core is not paled by its rim" {
+    // A wide solid brush with a soft rim: black lines under it may not show.
+    let real = Seen { w: 120, h: 80, k: 1.0, a: Vec.filled(9600, 0) }
+    for y in 5..75u64 { for x in 5..115u64 {
+        let d = fmin(fmin(x.to_f32() - 4.0, 115.0 - x.to_f32()), fmin(y.to_f32() - 4.0, 75.0 - y.to_f32()))
+        real.a[y * 120 + x] = clampf(d * 25.0, 0.0, 255.0).to_u8()
+    } }
+    let v: Vec<AiBit> = [AiBit { q: [poly_path(corners4(pt(5.0, 5.0), pt(115.0, 75.0)))], op: 0.9 }]
+    assert ring_strengths(real, v, [], 1.0)[0] == 1.0
+    // On paper too, when all it leaves is there.
+    let half: Vec<f32> = Vec.filled(9600, 0.5)
+    for i in 0..9600u64 { real.a[i] = real.a[i] / 2 }
+    assert ring_strengths(real, v, half, 1.0)[0] == 1.0
+    // What is not full is not made so.
+    for i in 0..9600u64 { real.a[i] = (real.a[i].to_f32() * 0.8).to_u8() }
+    let some = ring_strengths(real, v, half, 1.0)[0]
+    assert some > 0.7 && some < 0.82
+}
+test "a very long scribble keeps enough pixels across" {
+    // Thirty passes of nine hundred: twenty-seven thousand units of line.
+    let q = Path {}
+    for i in 0..31u64 { q.a.push(corner_at(pt(if i % 2 == 0 { 20.0 } else { 920.0 }, 20.0 + i.to_f32() * 40.0))) }
+    let l = own_line(q, Brush { size: 30.0, min_size: 1.0 }, false)
+    let z = Shot { w: 940, h: 1260, k: 1.0, px: Vec.filled(940 * 1260 * 4, 0) }
+    let n = Near.of(z, l.1)
+    for y in 0..z.h { for x in 0..z.w { if n.from(x.to_f32(), y.to_f32()) < 15.0 { for c in 0..4u64 { z.px[(y * z.w + x) * 4 + c] = 220 } } } }
+    let refused: Vec<Refused> = []
+    let book = NearBook {}
+    let u = unbent_by(OwnLook { z: z.clone(), q: l.0.clone(), r: l.1.clone(), wide: 15.0, most: 4000 }, l.1, near_line(mut book, z, l.1), 0.0, mut refused)
+    // It was one pixel to four units.
+    assert u.k > 0.7 && u.h > 20
+}
+test "a line's nearest places are found once, and never taken for another's" {
+    let l = scribble_look(20.0, 17.0)
+    let z = Shot { w: 60, h: 40, x: 20.0, y: 20.0, k: 0.2 }
+    let book = NearBook {}
+    let one = book.of(z, l.r)
+    let again = book.of(z, l.r)
+    assert book.n.len() == 1 && again.id == one.id && one.id == Near.of(z, l.r).id
+    // Another place, another size and another line each have their own.
+    for e in [Shot { x: 21.0, ..z.clone() }, Shot { k: 0.3, ..z.clone() }, Shot { w: 61, ..z.clone() }] { assert book.of(e, l.r).id == Near.of(e, l.r).id }
+    let r = l.r.clone()
+    r[r.len() / 2].p.x += 0.5
+    assert book.of(z, r).id == Near.of(z, r).id && book.n.len() == 5
+}
+test "how strong artwork is comes out the same without its colours" {
+    let z = Seen { w: 60, h: 40, k: 1.0, a: Vec.filled(2400, 0), c: [Vec.filled(2400, 0), Vec.filled(2400, 0), Vec.filled(2400, 0)] }
+    let v: Vec<AiBit> = []
+    for i in 0..5u64 {
+        let x = i.to_f32() * 9.0
+        v.push(AiBit { q: [Path { a: [corner_at(pt(x, 3.0)), corner_at(pt(x + 22.3, 5.5)), corner_at(pt(x + 15.0, 36.2)), corner_at(pt(x + 2.0, 30.0))], closed: true }], op: 0.2 + i.to_f32() * 0.17 })
+    }
+    for op in [0.31f32, 0.9, 1.0] {
+        let all = seen_art_as(z, v, false, Col { r: 0.4, g: 0.7, b: 0.1 }, op)
+        assert seen_strength(z, v, op).a == all.a
+        let some: u64 = 0
+        for e in all.a { if e > 0 { some += 1 } }
+        assert some > 500
+    }
+}
+test "a stroke whose numbers of tones are tried side by side comes out the same" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for apart in [9.0f32, 26.0] {
+            let l = scribble_look(20.0, apart)
+            // Some bristles, so that more than one number of tones has something to say.
+            for i in 0..l.z.w * l.z.h { if (i / l.z.w) % 5 == 0 { for c in 0..4u64 { l.z.px[i * 4 + c] = l.z.px[i * 4 + c] / 2 } } }
+            for paper in [true, false] {
+                let q = OwnLook { paper: if paper { l.paper.clone() } else { .None }, ..l.clone() }
+                let one = own_made(q, Brush { size: 40.0 }, Col { r: 1.0, g: 1.0, b: 1.0 }, .None, Waiting.of(1))
+                let none_left = Waiting.of(1)
+                assert !none_left.none()
+                none_left.begin()
+                assert none_left.none()
+                let two = own_made(q, Brush { size: 40.0 }, Col { r: 1.0, g: 1.0, b: 1.0 }, .None, none_left)
+                assert one.k.bits.len() > 0 && one.k.bits.len() == two.k.bits.len()
+                assert one.off.to_bits() == two.off.to_bits() && one.many == two.many && one.holes.to_bits() == two.holes.to_bits() && one.woven == two.woven
+                for i in 0..one.k.bits.len() {
+                    assert one.k.bits[i].op.to_bits() == two.k.bits[i].op.to_bits() && one.k.bits[i].q.len() == two.k.bits[i].q.len()
+                    for n in 0..one.k.bits[i].q.len() {
+                        let a = one.k.bits[i].q[n].a.clone()
+                        let b = two.k.bits[i].q[n].a.clone()
+                        assert a.len() == b.len()
+                        for w in 0..a.len() { assert a[w].p.x.to_bits() == b[w].p.x.to_bits() && a[w].p.y.to_bits() == b[w].p.y.to_bits() && a[w].o.x.to_bits() == b[w].o.x.to_bits() && a[w].i.y.to_bits() == b[w].i.y.to_bits() }
+                    }
+                }
+            }
+        }
+    }
+}
+test "a lighter brush does not send strokes back to the shared one" {
+    // Three hundred and fifty prints of twenty points each: they were held by seven thousand points, and still are when a brush may have half of that.
+    assert holds(3700) >= 7000 && holds(3700) < 7100
+    let k = AiKind { marks: true, each: 20.0 }
+    let s = Shape { paths: [Path { a: [corner_at(pt(0.0, 0.0)), corner_at(pt(700.0, 0.0))] }], fill: false, stroke: true, brush: Brush { mode: MODE_STAMP, size: 20.0, spacing: 0.1 } }
+    let n = marks_of(s, []).len().to_f32() * 20.0 * 0.6
+    assert n > 3700.0 && n < 7000.0
+    assert !k.fits(s, [], 3700) && k.fits(s, [], holds(3700))
+}
+test "a little more missing paint does not outweigh being far closer" {
+    // A faint pencil of a real drawing, and what is not to pass.
+    assert closer_all_told(OwnMade { off: 19.7, was: 37.5, lost: 0.083, was_lost: 0.023 })
+    assert closer_all_told(OwnMade { off: 34.2, was: 80.3, lost: 0.445, was_lost: 0.333 })
+    assert !closer_all_told(OwnMade { off: 19.7, was: 25.0, lost: 0.083, was_lost: 0.023 })
+    assert !closer_all_told(OwnMade { off: 19.7, was: 60.0, lost: 0.3, was_lost: 0.02 })
+}
+test "a stroke that is only painted large when its paint alone does not do comes out the same as one that was painted large at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let l = scribble_look(10.0, 14.0)
+        // Paint of which half is missing: that does not do.
+        let half = l.z.clone()
+        for y in 0..half.h { for x in 0..half.w / 2 { for k in 0..4u64 { half.px[(y * half.w + x) * 4 + k] = 0 } } }
+        l.plain = .Some(move half)
+        let b = Brush { size: 40.0 }
+        let c = Col { r: 1.0, g: 1.0, b: 1.0 }
+        let once = own_made(l, b, c, .None, Waiting.of(1))
+        assert once.rest.is_none()
+        let o = own_made(OwnLook { z: Shot {}, one: .Some(l.z.clone()), large: 99.0, ..l.clone() }, b, c, .None, Waiting.of(1))
+        assert o.rest.is_some()
+        if std.mem.replace(mut o.rest, .None) is .Some(h) {
+            let g = std.mem.replace(mut h.l, OwnLook {})
+            g.z = l.z.clone()
+            let book = NearBook {}
+            own_baked(mut o, g, mut h, mut book, Waiting.of(1))
+        }
+        assert o.off == once.off && o.lost == once.lost && o.woven == once.woven && o.k.bits.len() == once.k.bits.len()
+        for i in 0..o.k.bits.len() { assert o.k.bits[i].op == once.k.bits[i].op && o.k.bits[i].q.len() == once.k.bits[i].q.len() }
+    }
+}
+test "a picture laid straight once is only used again for the very same picture along the very same line" {
+    let l = scribble_look(20.0, 17.0)
+    let none: Vec<Refused> = []
+    let book = NearBook {}
+    let u = unbent_by(l, l.r, near_line(mut book, l.z, l.r), 2.0, mut none)
+    assert none.len() > 0
+    let kept = NearBook {}
+    for _ in 0..2u64 {
+        let some: Vec<Refused> = []
+        let v = kept.straight(l, l.r, 2.0, true, mut some)
+        assert same_shot(u, v) && some.len() == none.len()
+        for i in 0..some.len() { assert some[i].to == none[i].to && some[i].i == none[i].i && some[i].fx == none[i].fx && some[i].fy == none[i].fy && some[i].p.x == none[i].p.x && some[i].p.y == none[i].p.y }
+    }
+    assert kept.laid.len() == 1
+    // One byte, one place of the line or one setting further it is worked out by itself.
+    let other = l.clone()
+    let at = (l.z.h / 2 * l.z.w + l.z.w / 2) * 4
+    other.z.px[at] = 255 - other.z.px[at]
+    let r = l.r.clone()
+    r[r.len() / 2].p.x += 0.5
+    let a: Vec<Refused> = []
+    let b: Vec<Refused> = []
+    let x = kept.straight(other, l.r, 2.0, true, mut a)
+    let y = unbent_by(other, l.r, near_line(mut book, other.z, l.r), 2.0, mut b)
+    assert same_shot(x, y) && kept.laid.len() == 2
+    let c: Vec<Refused> = []
+    let _ = kept.straight(l, r, 2.0, true, mut c)
+    let d: Vec<Refused> = []
+    let _ = kept.straight(l, l.r, 3.0, true, mut d)
+    assert kept.laid.len() == 4
+}

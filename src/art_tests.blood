@@ -1,0 +1,156 @@
+namespace drawslop
+
+const AI_SAMPLE: str = "%AI8_BeginPluginObject\r(Adobe Brush Manager Order)\r(Adobe Brush Manager Order)\r( Adobe Calligraphic Brush Tool/ Nib) .\r%AI8_EndPluginObject\r%AI8_BeginPluginObject\r(Adobe Calligraphic Brush Tool)\r(Nib)\r(1 2 20 0 30 45 45 2 0 0 0) .\r%AI8_EndPluginObject\r%AI8_BeginPluginObject\r%_(Adobe ArtOnPath Brush Tool)\r%_(Dry \\(wide\\))\r%_(2 / Pat 1/ / / / / 0 0/ 0 1 /  1 1 1 0 1 0 0) -\r%_( 0 1 1) .\r%AI8_EndPluginObject\r%AI8_BeginPluginObject\r(Adobe Scatter Brush Tool)\r(Dots)\r(2 /Pat 2/ 0 1 / 1 0.5 1 1 0.2 0.4 1 -0.2 0.2 1 -180 180 1 1 0) .\r%AI8_EndPluginObject\r%AI8_BeginBrushPattern\r(Pat 1)\ru\r-4000 100 m\r-3800 100 L\r-3800 140 L\r-4000 140 L\r-4000 100 L\rn\r0 g\r*u\r-3990 105 m\r-3810 105 L\r-3810 135 L\r-3990 135 L\rf\r-3950 115 m\r-3950 125 L\r-3850 125 L\r-3850 115 L\rf\r*U\r0.5 g\r-4000 120 m\r-3990 110 -3980 110 -3970 120 C\rf\rU\r%AI8_EndBrushPattern\r%AI8_BeginBrushPattern\r(Pat 2)\r0 0 m\r10 0 L\r10 10 L\r0 10 L\rn\r1 0 0 Xa\r2 2 m\r8 2 L\r8 8 L\r2 8 L\rf\r%AI8_EndBrushPattern\r"
+
+test "an Illustrator library becomes brushes" {
+    let k = ai_import(ai_text(AI_SAMPLE) ?? [])
+    assert k.presets.len() == 3
+    assert k.presets[0].name == "Nib"
+    assert k.presets[0].b.size == 20.0
+    assert k.presets[0].b.min_size == 0.1
+    assert k.presets[1].name == "Dry (wide)"
+    assert k.presets[1].b.mode == MODE_ART
+    assert k.presets[1].b.size == 40.0
+    assert k.art[0].aspect == 5.0
+    // Two strengths: black with a hole, then grey.
+    assert k.art[0].parts.len() == 2
+    assert k.art[0].parts[0].n.len() == 2
+    assert k.presets[2].b.mode == MODE_DAB
+    assert k.presets[2].b.dab.main.tip == USER_TIP
+    assert k.presets[2].b.dab.main.follow == 1.0
+}
+test "outlines survive packing" {
+    let p = Part { tone: 1.0, q: [0, 0, 8000, -3, 9000, 70000, -40000, 12], n: [4] }
+    let r = unpack_parts(pack_parts([p.clone()]))
+    assert r.len() == 1
+    assert r[0].q == p.q
+    assert r[0].n == p.n
+    assert r[0].tone == 1.0
+    assert unpack_parts("nonsense").len() == 0
+}
+test "art keeps its ends when a stroke gets longer than the artwork" {
+    assert reach(0.1, 1000.0, 200.0) == 20.0
+    assert reach(1.0, 1000.0, 200.0) == 1000.0
+    assert std.f32.abs(reach(0.5, 1000.0, 200.0) - 500.0) < 0.01
+    assert reach(0.5, 100.0, 200.0) == 50.0
+}
+test "an art stroke is outline edges and a cover" {
+    let k = ai_import(ai_text(AI_SAMPLE) ?? [])
+    let art: Vec<Art> = []
+    for a in k.art { art.push(ready_art(a.clone())) }
+    let s: Vec<S> = [S { p: pt(0.0, 0.0), f: 1.0 }, S { p: pt(100.0, 0.0), f: 1.0 }, S { p: pt(200.0, 40.0), f: 1.0 }]
+    let m = Mesh {}
+    stroke_mesh(mut m, s, k.presets[1].b, false, 7, 3, art)
+    assert m.segs.len() == 4
+    assert m.segs[0].kind == K_FILL
+    assert m.segs[1].kind == K_COVER
+    let e = seg_box(m.v, m.segs[0])
+    assert e.0.x > -5.0 && e.1.x < 215.0 && e.0.y > -25.0 && e.1.y < 70.0
+}
+test "documents carry only the art they use and leave other brushes alone" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = App {}
+        a.presets = presets()
+        a.sync_dirty()
+        a.reset()
+        let k = ai_import(ai_text(AI_SAMPLE) ?? [])
+        let g = a.set_group("Test")
+        let n = a.add_pack(BrushFile { presets: k.presets.clone(), art: k.art.clone(), tips: k.tips.clone() }, g)
+        assert n == 3
+        let _ = a.add(Shape { paths: [poly_path([pt(0.0, 0.0), pt(90.0, 0.0)])], brush: k.presets[1].b })
+        let t = a.encode(true)
+        let b = App {}
+        b.sync_dirty()
+        b.reset()
+        let _ = b.take_art(Art { name: "other", aspect: 2.0 })
+        assert b.load_text(t)
+        assert b.art.len() == 2
+        assert b.tips.len() == 0
+        let id = b.doc.layers[0].items[0]
+        assert b.pool[id].sh.brush.tip == 7
+        assert b.art[1].parts.len() == 2
+        assert b.encode(true) == t
+    }
+}
+test "a scatter tip has ink in the middle" {
+    let k = ai_import(ai_text(AI_SAMPLE) ?? [])
+    let v = pic_tone(ready_pic(k.tips[0].clone()), []).v
+    assert v.len() == TILE * TILE
+    assert v[256 * TILE + 256] > 0.6
+    assert v[20 * TILE + 20] < 0.1
+    let d = k.presets[2].b.dab.main
+    assert d.spacing > 0.1 && d.spacing < 1.0
+    let m = Mesh {}
+    let s: Vec<S> = [S { p: pt(0.0, 0.0), f: 1.0 }, S { p: pt(100.0, 0.0), f: 1.0 }]
+    stroke_mesh(mut m, s, k.presets[2].b, false, 7, 3, [])
+    assert m.v.len() > 5
+    assert d.flow == 1.0 && d.size == 1.0 && d.build == 1.0
+}
+test "a photo of a mark becomes a tip whatever its background" {
+    let px: Vec<u8> = Vec.filled(TILE * TILE, 30)
+    for y in 200..312u64 { for x in 200..312u64 { px[y * TILE + x] = 220 } }
+    let t = photo_tip(px)
+    assert t[256 * TILE + 256] == 255
+    assert t[100 * TILE + 100] == 0
+}
+test "drawings with holes make tips with holes" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = App {}
+        a.presets = presets()
+        let s = Shape { fill: true, stroke: false, paths: [
+            poly_path([pt(0.0, 0.0), pt(90.0, 0.0), pt(90.0, 90.0), pt(0.0, 90.0)])
+            poly_path([pt(30.0, 30.0), pt(60.0, 30.0), pt(60.0, 60.0), pt(30.0, 60.0)])
+        ] }
+        assert a.brush_from([s], MODE_STAMP, "Frame")
+        assert a.brush.mode == MODE_DAB
+        let v = a.tip_tone(a.brush.dab.main.tip).v
+        assert v[256 * TILE + 256] == 0.0
+        assert v[100 * TILE + 100] > 0.9
+        let n = a.rework_tip(a.brush.dab.main.tip, 0)
+        assert n == a.brush.dab.main.tip + 1
+        assert a.tip_tone(n).v[256 * TILE + 256] > 0.9
+        let text = a.pack_file([a.presets[a.preset].clone()], true)
+        let b = App {}
+        let f = std.json.decode<BrushFile>(text) ?? BrushFile {}
+        assert b.add_pack(f, 5) == 1
+        assert b.presets[0].b.dab.main.tip == USER_TIP
+        assert b.tip_tone(USER_TIP).v[100 * TILE + 100] > 0.9
+    }
+}
+test "lucky brushes stay usable" {
+    for i in 0..200u64 {
+        let b = lucky(i)
+        assert b.mode == MODE_DAB && b.dab.main.spacing >= 0.02 && b.size > 5.0
+        assert b.dab.main.tip < TIP_KINDS.len() && b.dab.main.grain < GRAIN_KINDS.len()
+    }
+}
+test "every studio page draws for a textured brush" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = App {}
+        a.presets = presets()
+        a.brush = start_brush("Dry Inker")
+        a.w = 1600.0
+        a.h = 1000.0
+        a.font = Vec.filled(380, Glyph {})
+        a.sync_dirty()
+        a.reset()
+        a.studio = true
+        for i in 0..12u64 {
+            a.page = i
+            a.build_ui()
+            assert a.brush.mode == MODE_DAB
+        }
+        a.pop = .Brushes
+        a.build_ui()
+    }
+}
+test "a mixing dab keeps its row next to its wetness, and a brush runs out of paint" {
+    let t = wet_tag(4711, 1.0, 0.0)
+    assert (t & 0xfffff) == 4711
+    assert ((t >> 20) & 63) == 63
+    assert (t >> 26) == 0
+    let d = Dab { tool: 2, load: 0.1 }
+    assert paint_left(d, 0.0, 30.0) == 1.0
+    assert paint_left(d, 3000.0, 30.0) == 0.0
+    assert paint_left(Dab { tool: 2 }, 3000.0, 30.0) == 1.0
+}

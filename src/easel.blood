@@ -1,0 +1,510 @@
+/// Many small paintings at once, for the exports. Each is painted by itself, exactly as App.shot does, but they are all asked for before the first
+/// one is fetched: the chip works through them in a row, and the app waits once instead of after every one.
+namespace drawslop
+
+/// A picture that is wanted: of a shape that is in no layer, or when `items`, of those of the drawing (`ids`, also none) where they lie.
+/// more: the same place as the one before it, with more strokes: the chip goes on with that picture. cuts: only what lies around these is kept of it.
+/// ahead: what is painted on top in the pictures after it; the chip makes room for that at once.
+struct Asked { ahead: Vec<u64> = [], cuts: Vec<(P, P)> = [], items: bool = false, more: bool = false, s: Shape = Shape {}, ids: Vec<u64> = [], lo: P = P {}, hi: P = P {}, k: f32 = 1.0, strokes: bool = false }
+/// A picture under way, tile by tile.
+struct GoPart { id: i32 = 0, f: GFrame = GFrame {}, x: u64 = 0, y: u64 = 0, w: u64 = 0, h: u64 = 0 }
+struct Going { w: u64 = 0, h: u64 = 0, x: f32 = 0.0, y: f32 = 0.0, k: f32 = 1.0, ls: Vec<GLayer> = [], ds: Vec<GDraw> = [], at: Vec<GoPart> = [], bytes: u64 = 0 }
+/// How much of what is painted may wait to be fetched. A picture is fetched as soon as there is more.
+const UNDER_WAY: u64 = 40000000
+/// How many bytes of pictures may be in memory before they are worked out.
+const EASEL_BYTES: u64 = 90000000
+/// How much memory an export leaves to the system at least, in MB: the app is closed without a word when there is none.
+const LEFT_FREE: f32 = 400.0
+/// How many of these bytes of pictures may be in memory at once: all while there is plenty, fewer when the app may not take much more. Whatever comes of
+/// them is the same; only more of them wait for their turn.
+fn at_once(most: u64) -> u64 needs { Host } { shared_out(most, Host.left()) }
+/// left: how many MB there still are, 0 when nobody knows. A batch takes up to six times its pictures: the ones being painted and the ones being looked
+/// at, what the chip holds of them, and what is worked out from them.
+fn shared_out(most: u64, left: u32) -> u64 {
+    if left == 0 { return most }
+    clampf((left.to_f32() - LEFT_FREE) * 1.0e6 / 6.0, most.to_f32() / 8.0, most.to_f32()).to_u64()
+}
+/// How many bytes the tracing of brushes may take, pictures and all that is worked out from them: what is left without a reserve. A large one takes 250 MB, and
+/// with room for three of those every core has one.
+const TRACE_MOST: f32 = 9.0e8
+fn trace_room(left: u32) -> u64 { if left == 0 { TRACE_MOST.to_u64() } else { clampf((left.to_f32() - LEFT_FREE - 100.0) * 1.0e6, 6.0e7, TRACE_MOST).to_u64() } }
+/// How many of these can be traced together, from the first on: all their pictures are there, and on every core one is worked on, which takes some three times its
+/// picture more. One always goes.
+fn traced_together(v: [u64], room: u64, cores: u64) -> u64 {
+    let sum: u64 = 0
+    let most: u64 = 0
+    for i in 0..v.len() {
+        sum += v[i]
+        if v[i] > most { most = v[i] }
+        let on = if i + 1 < cores { i + 1 } else { cores }
+        if i > 0 && sum + most * 3 * on > room { return i }
+    }
+    v.len()
+}
+/// Around every tile, so nothing that looks at its surroundings shows a seam.
+const TILE_RIM: u64 = 48
+
+/// What is painted for some items of the drawing.
+fn App.draws_of(a: App, ids: [u64], strokes: bool) -> Vec<GDraw> {
+    let ds: Vec<GDraw> = []
+    let wet: Vec<u64> = []
+    for id in ids {
+        // Wet strokes that follow each other are one pool of paint, as on the canvas: laid over one another they would count twice.
+        if is_wet(a.pool[id].sh) {
+            wet.push(id)
+            continue
+        }
+        if wet.len() > 0 {
+            wet_draws(a, wet, false, false, mut ds)
+            wet.clear()
+        }
+        a.mask_draw(a.pool[id].mask, 0, a.pool[id].lo, a.pool[id].hi, mut ds)
+        for g in a.pool[id].segs {
+            if strokes && (g.kind == K_FAN || g.kind == K_COVER) { continue }
+            ds.push(GDraw { kind: g.kind, start: (a.pool[id].start + g.start).to_u32(), count: g.count.to_u32(), row: g.row, cost: g.cost, ver: a.pool[id].ver, more: a.pool[id].sh.inside_code(), x0: a.pool[id].lo.x, y0: a.pool[id].lo.y, x1: a.pool[id].hi.x, y1: a.pool[id].hi.y })
+        }
+    }
+    if wet.len() > 0 { wet_draws(a, wet, false, false, mut ds) }
+    ds
+}
+/// Asks for a picture of some of the drawing by itself, however large. Nothing is waited for.
+fn App.shot_go(a: App, ids: [u64], lo: P, hi: P, k: f32, strokes: bool, look: GLayer) -> Going needs { Host } { draws_go(a.draws_of(ids, strokes), lo, hi, k, look) }
+/// Whether a picture can be gone on with: it is a single one, still the last that was painted, and all in it comes first in the next.
+fn Going.leads(g: Going, w: u64, h: u64, ds: Vec<GDraw>) -> bool {
+    if g.at.len() != 1 || g.at[0].id <= 0 || g.w != w || g.h != h || g.ds.len() > ds.len() { return false }
+    for i in 0..g.ds.len() {
+        let p = g.ds[i]
+        let q = ds[i]
+        if p.kind != q.kind || p.start != q.start || p.count != q.count || p.row != q.row || p.ver != q.ver || p.more != q.more { return false }
+    }
+    true
+}
+/// How many brush pixels may go to the chip before the app looks up again: a third of a second for an iPad.
+const BIT_WORK: f32 = 30000000.0
+/// Whether a picture may be cut before this draw, to be gone on with later. Not between what only together is right: the two tips of a brush, an area and what is kept in
+/// it, all that is cut by one mask, and lines in a row, that are painted with four samples a dot and laid down as one.
+fn whole_at(ds: Vec<GDraw>, at: u64) -> bool {
+    if at == 0 || at >= ds.len() { return true }
+    let p = ds[at - 1]
+    let q = ds[at]
+    if p.kind == 8 { return false }
+    if q.kind != 8 && p.more / 2 % 2 == 1 && q.more / 2 % 2 == 1 { return false }
+    let lines = (p.kind < 4 || p.kind == 6) && (q.kind < 4 || q.kind == 6)
+    !lines && !(p.x0 == q.x0 && p.y0 == q.y0 && p.x1 == q.x1 && p.y1 == q.y1 && p.ver == q.ver)
+}
+/// Where the next bit of a picture ends that begins at `at`: as many strokes as make a bit of work, and one that is more than that all by itself.
+fn bit_end(ds: Vec<GDraw>, at: u64, lo: P, hi: P, k: f32) -> u64 {
+    let end = at
+    let sum: f32 = 0.0
+    while end < ds.len() && sum < BIT_WORK {
+        let next = end + 1
+        let more = work_of([ds[end]], lo, hi, k)
+        while !whole_at(ds, next) {
+            more += work_of([ds[next]], lo, hi, k)
+            next += 1
+        }
+        if end > at && sum + more > BIT_WORK { break }
+        sum += more
+        end = next
+    }
+    end
+}
+/// About how many brush pixels these take in a picture from `lo` to `hi`, `k` pixels for a unit. As the host counts them (costOf in host_ios.mm): what the dabs cover,
+/// once when it is planned and once when it is laid, something for every dab, and much more for one that smudges; and the ground of a stroke, that is laid down as a whole however little paint is on it.
+fn work_of(ds: Vec<GDraw>, lo: P, hi: P, k: f32) -> f32 {
+    let sum: f32 = 0.0
+    for d in ds {
+        if d.kind == 8 { continue }
+        let w = fmin(d.x1, hi.x) - fmax(d.x0, lo.x)
+        let h = fmin(d.y1, hi.y) - fmax(d.y0, lo.y)
+        if w <= 0.0 || h <= 0.0 { continue }
+        let there = w * h * k * k
+        if d.kind < 4 || d.kind == 6 {
+            sum += d.count.to_f32() * 30.0 + there * 0.3
+            continue
+        }
+        // All of its paint, also when only a part is in the picture: that may well be where most of it lies.
+        sum += d.cost.to_f32() * 256.0 * k * k * (if d.kind == 7 { 1.0 } else { 2.0 }) + d.count.to_f32() * (if d.kind == 7 { 4020.0 } else { 20.0 }) + there * (if d.kind == 7 { 2.0 } else { 1.0 }) + 20000.0
+    }
+    sum
+}
+/// Works ahead for the first `n` of these, of which those from `from` on are new, bit by bit, with a look up after every one: what smudges carry, whose paint under them comes
+/// on a grid of their own, often far finer than the picture, and a single stroke that is a lot by itself.
+fn App.ahead_of(mut a: App, f: GFrame, n: u64, all: Vec<GDraw>, from: u64) needs { Host } {
+    let ls: Vec<GLayer> = [GLayer { count: n.to_u32(), dirty: if from == 0 { 1 } else { 0 } }]
+    let at = from.to_i32()
+    while at >= 0 && !a.job.stopped {
+        at = Host.piece_ahead(f, ls, all, at, BIT_WORK)
+        if at != -2 { a.listens() }
+    }
+}
+/// A heavy picture, with a look up after every bit: a few strokes at a time, for the chip goes on where it was, and a heavy one in portions. It is the same picture as in
+/// one go. Also what the next picture can go on from. had: how many of them the chip painted there just before; asked for fewer it would begin anew.
+fn App.painted_bits(mut a: App, ds: Vec<GDraw>, lo: P, hi: P, k: f32, had: u64, next: Vec<GDraw>) -> (Shot, Going) needs { Host } {
+    let g = draws_as(ds, lo, hi, k, GLayer { dirty: 1 }, false, next, false)
+    let s = Shot { px: Vec.filled(g.w * g.h * 4, 0), w: g.w, h: g.h, x: lo.x, y: lo.y, k: k }
+    let rim = TILE_RIM.to_u32()
+    let all = ds.clone()
+    for e in next { all.push(e) }
+    let lost = false
+    for i in 0..g.at.len() {
+        let q = g.at[i].clone()
+        let at = if g.at.len() == 1 { had } else { 0 }
+        let more = true
+        while more {
+            let from = at
+            at = bit_end(ds, at, lo, hi, k)
+            more = at < ds.len()
+            a.ahead_of(q.f, at, all, from)
+            if a.job.stopped {
+                s.bad = true
+                return (move s, move g)
+            }
+            let id = Host.piece_go(q.f, [GLayer { count: at.to_u32(), dirty: if from == 0 { 1 } else { 0 } }], all)
+            // Only of the last one the picture itself is wanted.
+            let ok = id > 0 && Host.piece_get(id, rim, rim, if more { 0 } else { q.w.to_u32() }, if more { 0 } else { q.h.to_u32() }, (q.y * g.w + q.x) * 4, g.w * 4, mut s.px) != 0
+            if !more {
+                g.at[i].id = if ok { id } else { 0 }
+                if !ok { lost = true }
+            }
+            a.listens()
+            if a.job.stopped {
+                s.bad = true
+                return (move s, move g)
+            }
+        }
+    }
+    // Something got lost: once more, all of it.
+    if lost {
+        for i in 0..g.at.len() { g.at[i].id = 0 }
+        s = landed(g)
+    }
+    (move s, move g)
+}
+/// The frame for a tile of a picture, with a rim around it. A few sizes only, so the pictures behind them can be used again.
+fn frame_at(lo: P, hi: P, k: f32, x: u64, y: u64, tw: u64, th: u64) -> GFrame {
+    let rim = TILE_RIM
+    GFrame {
+        m0: k, m4: k, m2: rim.to_f32() - x.to_f32() - lo.x * k, m5: rim.to_f32() - y.to_f32() - lo.y * k
+        w: ((tw + rim * 2 + 255) / 256 * 256).to_f32(), h: ((th + rim * 2 + 255) / 256 * 256).to_f32(), ax: lo.x - 10000.0, ay: lo.y - 10000.0, aw: hi.x - lo.x + 20000.0, ah: hi.y - lo.y + 20000.0, ba: 0.0
+    }
+}
+fn draws_go(ds: Vec<GDraw>, lo: P, hi: P, k: f32, look: GLayer) -> Going needs { Host } { draws_as(ds, lo, hi, k, look, false, [], true) }
+/// begin: whether the chip begins with it at once. block: squares of a PDF side by side. They come in very few sizes, so they are painted no larger than they are; every pixel around them is work.
+fn draws_as(ds: Vec<GDraw>, lo: P, hi: P, k: f32, look: GLayer, block: bool, next: Vec<GDraw>, begin: bool) -> Going needs { Host } {
+    let w = std.f32.ceil((hi.x - lo.x) * k).to_u64()
+    let h = std.f32.ceil((hi.y - lo.y) * k).to_u64()
+    let g = Going { w: w, h: h, x: lo.x, y: lo.y, k: k, ds: ds.clone() }
+    if g.ds.len() == 0 { return g }
+    g.ls = [GLayer { count: g.ds.len().to_u32(), ..look }]
+    let all = g.ds.clone()
+    for e in next { all.push(e) }
+    let rim = TILE_RIM
+    // One a little larger is still a single picture: those can be gone on with.
+    let most: u64 = if block && w <= 4000 && h <= 2112 { 4000 } else { if w <= 2112 && h <= 2112 { 2112 } else { if w <= 4000 && h <= 1100 { 4000 } else { 2048 - rim * 2 } } }
+    let step: u64 = if block { 32 } else { 256 }
+    let y: u64 = 0
+    while y < h {
+        let x: u64 = 0
+        let th = if h - y < most { h - y } else { most }
+        while x < w {
+            let tw = if w - x < most { w - x } else { most }
+            // A few sizes only, so the pictures behind them can be used again.
+            let fw = (tw + rim * 2 + step - 1) / step * step
+            let fh = (th + rim * 2 + step - 1) / step * step
+            let f = GFrame {
+                m0: k, m4: k, m2: rim.to_f32() - x.to_f32() - lo.x * k, m5: rim.to_f32() - y.to_f32() - lo.y * k
+                w: fw.to_f32(), h: fh.to_f32(), ax: lo.x - 10000.0, ay: lo.y - 10000.0, aw: hi.x - lo.x + 20000.0, ah: hi.y - lo.y + 20000.0, ba: 0.0
+            }
+            // Of a very large one the first tiles are fetched when it is their turn: only so much is under way.
+            let id = if begin && g.bytes < UNDER_WAY { Host.piece_go(f, g.ls, all) } else { 0 }
+            g.bytes += fw * fh * 4
+            g.at.push(GoPart { id: id, f: f, x: x, y: y, w: tw, h: th })
+            x += tw
+        }
+        y += th
+    }
+    g
+}
+/// Fetches a picture that was asked for. What got lost on the way, or was never begun, is painted here.
+fn landed(g: Going) -> Shot needs { Host } {
+    let s = Shot { px: Vec.filled(g.w * g.h * 4, 0), w: g.w, h: g.h, x: g.x, y: g.y, k: g.k }
+    let rim = TILE_RIM
+    for q in g.at {
+        if q.id > 0 { if Host.piece_get(q.id, rim.to_u32(), rim.to_u32(), q.w.to_u32(), q.h.to_u32(), (q.y * g.w + q.x) * 4, g.w * 4, mut s.px) != 0 { continue } }
+        let fw = q.f.w.to_u64()
+        let px: Vec<u8> = Vec.filled(fw * q.f.h.to_u64() * 4, 0)
+        if Host.paint_piece(q.f, g.ls, g.ds, mut px) == 0 {
+            s.bad = true
+            continue
+        }
+        for v in 0..q.h {
+            let from = ((v + rim) * fw + rim) * 4
+            let to = ((q.y + v) * g.w + q.x) * 4
+            for u in 0..q.w * 4 { s.px[to + u] = px[from + u] }
+        }
+    }
+    s
+}
+/// How many bytes a picture takes.
+fn Asked.bytes(q: Asked) -> u64 { (std.f32.ceil(fmax(q.hi.x - q.lo.x, 0.0) * q.k) * std.f32.ceil(fmax(q.hi.y - q.lo.y, 0.0) * q.k)).to_u64() * 4 }
+/// Paints all that is asked for; in the same order, .None for what could not be painted. Shapes that are in no layer are gone again afterwards.
+/// An eraser goes over solid paint: what it took away counts.
+fn App.samples(mut a: App, v: Vec<Asked>) -> Vec<Option<Shot>> needs { Host, std.tasks.Tasks } { a.samples_land(a.samples_go(v)) }
+/// Pictures under way, which ones an eraser made, those that are there already, and how large the pool and its room were before: the shapes stay in
+/// it until all are fetched.
+struct Easel { frees: Vec<u64> = [], cuts: Vec<Vec<(P, P)>> = [], n: u64 = 0, end: u64 = 0, rooms: Rooms = Rooms {}, far: Vec<(u64, Going)> = [], first: u64 = 0, rub: Vec<bool> = [], out: Vec<Option<Shot>> = [], lead: Going = Going {} }
+/// Asks for all of them, so something else can be done meanwhile. samples_land has to follow, before anything else is put in the pool.
+fn App.samples_go(mut a: App, v: Vec<Asked>) -> Easel needs { Host, std.tasks.Tasks } { a.samples_after(v, Going {}) }
+/// The same; the first may go on with `lead`, the last picture that was painted before these. `lead` of the easel is the last one of them.
+fn App.samples_after(mut a: App, v: Vec<Asked>, lead: Going) -> Easel needs { Host, std.tasks.Tasks } {
+    let n = a.pool.len()
+    let end = a.end
+    let rooms = a.rooms.clone()
+    // All of them at the very end of the pool, so that cutting it off leaves nothing behind.
+    let frees = std.mem.replace(mut a.frees, [])
+    let shapes: Vec<Shape> = []
+    for q in v { if !q.items { shapes.push(q.s.clone()) } }
+    let made = a.alloc_all(move shapes)
+    let todo: Vec<Asked> = []
+    let rub: Vec<bool> = []
+    let at: u64 = 0
+    for q in v {
+        if q.items {
+            todo.push(Asked { ahead: q.ahead.clone(), cuts: q.cuts.clone(), items: true, more: q.more, ids: q.ids.clone(), lo: q.lo, hi: q.hi, k: q.k, strokes: q.strokes })
+            rub.push(false)
+            continue
+        }
+        let i = made[at]
+        at += 1
+        let from = pt(fmax(q.lo.x, a.pool[i].lo.x - 2.0 / q.k), fmax(q.lo.y, a.pool[i].lo.y - 2.0 / q.k))
+        let to = pt(fmin(q.hi.x, a.pool[i].hi.x + 2.0 / q.k), fmin(q.hi.y, a.pool[i].hi.y + 2.0 / q.k))
+        let ids: Vec<u64> = [i]
+        let takes = rubs_out(q.s)
+        rub.push(takes)
+        if to.x <= from.x || to.y <= from.y {
+            todo.push(Asked {})
+            continue
+        }
+        if takes {
+            let u = from.sub(pt(9.0 / q.k, 9.0 / q.k))
+            let w = to.add(pt(9.0 / q.k, 9.0 / q.k))
+            ids = [a.alloc(Shape { paths: [poly_path(corners4(u, w))], fill: true, stroke: false }), i]
+        }
+        todo.push(Asked { items: true, ids: move ids, lo: from, hi: to, k: q.k })
+    }
+    if made.len() > 0 { Host.shapes(a.table) }
+    // Those of one size after each other, so the chip's own pictures are made anew as seldom as can be.
+    let order: Vec<u64> = []
+    let side: Vec<u64> = []
+    let cuts: Vec<Vec<(P, P)>> = []
+    for i in 0..todo.len() {
+        let q = todo[i].clone()
+        cuts.push(q.cuts.clone())
+        let w = std.f32.ceil((q.hi.x - q.lo.x) * q.k).to_u64()
+        let h = std.f32.ceil((q.hi.y - q.lo.y) * q.k).to_u64()
+        side.push((w + TILE_RIM * 2 + 255) / 256 * 100000 + (h + TILE_RIM * 2 + 255) / 256)
+        if q.items { order.push(i) }
+    }
+    order.sort_by { p, q => if side[p] < side[q] || side[p] == side[q] && p < q { Ordering.Less } else { if p == q { Ordering.Equal } else { Ordering.Greater } } }
+    let out: Vec<Option<Shot>> = []
+    for _ in v { out.push(.None) }
+    let far: Vec<(u64, Going)> = []
+    let first: u64 = 0
+    let under: u64 = 0
+    let under_most = at_once(UNDER_WAY)
+    // While a panel shows how far it is, the chip gets a portion at a time, and in between the app looks up, see listens.
+    let watched = a.job.on && a.job.live_now()
+    let since = now_ms()
+    let some: u64 = 0
+    let load: f32 = 0.0
+    for i in order {
+        if a.job.stopped { break }
+        let q = todo[i].clone()
+        let ds = a.draws_of(q.ids, q.strokes)
+        let w = std.f32.ceil((q.hi.x - q.lo.x) * q.k).to_u64()
+        let h = std.f32.ceil((q.hi.y - q.lo.y) * q.k).to_u64()
+        // Whether this goes on where the last picture ended; as many strokes are there already.
+        let on = false
+        if q.more { on = if far.len() == 0 { i == 0 && lead.leads(w, h, ds) } else { far[far.len() - 1].0 + 1 == i && far[far.len() - 1].1.leads(w, h, ds) } }
+        let had = if on { if far.len() == 0 { lead.ds.len() } else { far[far.len() - 1].1.ds.len() } } else { 0 }
+        let heavy = work_of(ds, q.lo, q.hi, q.k)
+        // What a smudge has under it may be far heavier than the picture that is asked for.
+        let next = a.draws_of(q.ahead, false)
+        let dips = false
+        if watched {
+            for d in ds { if d.kind == 7 { dips = true } }
+            if dips {
+                let all = ds.clone()
+                for e in next { all.push(e) }
+                dips = Host.piece_ahead(frame_at(q.lo, q.hi, q.k, 0, 0, 1, 1), [GLayer { count: ds.len().to_u32(), dirty: 1 }], all, had.to_i32(), 0.0) >= 0
+            }
+        }
+        if watched && (dips || heavy > BIT_WORK) {
+            // Too much for one go: what is under way first, then this bit by bit.
+            while first < far.len() {
+                out[far[first].0] = shot_or_none(landed(far[first].1).cut_to(cuts[far[first].0]), rub[far[first].0])
+                under -= far[first].1.bytes
+                first += 1
+            }
+            let b = a.painted_bits(ds, q.lo, q.hi, q.k, had, next)
+            out[i] = shot_or_none(b.0.cut_to(cuts[i]), rub[i])
+            far.push((i, b.1.clone()))
+            first = far.len()
+            since = now_ms()
+            some = 0
+            load = 0.0
+            continue
+        }
+        let g = draws_as(ds, q.lo, q.hi, q.k, GLayer { dirty: if on { 0 } else { 1 } }, false, next, true)
+        under += g.bytes
+        far.push((i, move g))
+        while under > under_most && first < far.len() {
+            out[far[first].0] = shot_or_none(landed(far[first].1).cut_to(cuts[far[first].0]), rub[far[first].0])
+            under -= far[first].1.bytes
+            first += 1
+        }
+        some += 1
+        load += heavy
+        // By how many went last time, and by how heavy these are: after a row of light ones a heavy one may come.
+        if watched && (some >= a.portion.n || load > BIT_WORK) {
+            while first < far.len() {
+                out[far[first].0] = shot_or_none(landed(far[first].1).cut_to(cuts[far[first].0]), rub[far[first].0])
+                under -= far[first].1.bytes
+                first += 1
+            }
+            if some >= a.portion.n { a.portion.took(now_ms() - since) }
+            a.listens()
+            since = now_ms()
+            some = 0
+            load = 0.0
+        }
+    }
+    let end_of = Going {}
+    if far.len() > 0 { if far[far.len() - 1].0 + 1 == v.len() { end_of = far[far.len() - 1].1.clone() } }
+    Easel { frees: move frees, cuts: move cuts, n: n, end: end, rooms: move rooms, far: move far, first: first, rub: move rub, out: move out, lead: move end_of }
+}
+/// Puts what is asked for in the pool ahead, so it is worked out once however many portions it is painted in, and makes every picture as small as its paint:
+/// then it is known what each will take. easel_clear has to follow when all are painted. Nothing is painted here.
+fn App.easel_ready(mut a: App, mut v: Vec<Asked>) -> Easel needs { Host, std.tasks.Tasks } {
+    let e = Easel { frees: std.mem.replace(mut a.frees, []), n: a.pool.len(), end: a.end, rooms: a.rooms.clone() }
+    let shapes: Vec<Shape> = []
+    // An eraser needs solid paint under it, see samples_after.
+    for q in v { if !q.items && !rubs_out(q.s) { shapes.push(q.s.clone()) } }
+    let made = a.alloc_all(move shapes)
+    let at: u64 = 0
+    for i in 0..v.len() {
+        let q = v[i].clone()
+        if q.items || rubs_out(q.s) { continue }
+        let n = made[at]
+        at += 1
+        let lo = pt(fmax(q.lo.x, a.pool[n].lo.x - 2.0 / q.k), fmax(q.lo.y, a.pool[n].lo.y - 2.0 / q.k))
+        let hi = pt(fmin(q.hi.x, a.pool[n].hi.x + 2.0 / q.k), fmin(q.hi.y, a.pool[n].hi.y + 2.0 / q.k))
+        if hi.x <= lo.x || hi.y <= lo.y { continue }
+        v[i] = Asked { items: true, ids: [n], lo: lo, hi: hi, k: q.k }
+    }
+    if made.len() > 0 { Host.shapes(a.table) }
+    e
+}
+fn App.easel_clear(mut a: App, move e: Easel) {
+    a.pool.truncate(e.n)
+    a.frees = std.mem.replace(mut e.frees, [])
+    a.end = e.end
+    a.rooms = std.mem.replace(mut e.rooms, Rooms {})
+}
+fn App.samples_land(mut a: App, move e: Easel) -> Vec<Option<Shot>> needs { Host } {
+    for k in e.first..e.far.len() { e.out[e.far[k].0] = shot_or_none(landed(e.far[k].1).cut_to(e.cuts[e.far[k].0]), e.rub[e.far[k].0]) }
+    a.listens()
+    a.pool.truncate(e.n)
+    a.frees = std.mem.replace(mut e.frees, [])
+    a.end = e.end
+    a.rooms = std.mem.replace(mut e.rooms, Rooms {})
+    std.mem.replace(mut e.out, [])
+}
+/// A picture is kept in squares so many dots wide, those that any of the places reaches into.
+const KEPT_SIDE: u64 = 32
+fn kept_squares(z: Shot, v: Vec<(P, P)>) -> Vec<bool> {
+    let nx = (z.w + KEPT_SIDE - 1) / KEPT_SIDE
+    let ny = (z.h + KEPT_SIDE - 1) / KEPT_SIDE
+    let o: Vec<bool> = Vec.filled(nx * ny, false)
+    for q in v {
+        if (q.1.x - z.x) * z.k < 0.0 || (q.1.y - z.y) * z.k < 0.0 { continue }
+        let x = clampf((q.0.x - z.x) * z.k, 0.0, z.w.to_f32()).to_u64() / KEPT_SIDE
+        let y = clampf((q.0.y - z.y) * z.k, 0.0, z.h.to_f32()).to_u64() / KEPT_SIDE
+        let to_x = clampf((q.1.x - z.x) * z.k, 0.0, z.w.to_f32()).to_u64() / KEPT_SIDE + 1
+        let to_y = clampf((q.1.y - z.y) * z.k, 0.0, z.h.to_f32()).to_u64() / KEPT_SIDE + 1
+        for n in y..(if to_y < ny { to_y } else { ny }) { for m in x..(if to_x < nx { to_x } else { nx }) { o[n * nx + m] = true } }
+    }
+    o
+}
+/// How many bytes are kept of it. The picture need not be there yet.
+fn kept_bytes(z: Shot, v: Vec<(P, P)>) -> u64 {
+    let n: u64 = 0
+    for e in kept_squares(z, v) { if e { n += 1 } }
+    n * KEPT_SIDE * KEPT_SIDE * 4
+}
+/// Keeps only what lies around these places of the canvas; all of it when there are none.
+fn Shot.cut_to(move z: Shot, v: Vec<(P, P)>) -> Shot {
+    if v.len() == 0 || z.bad { return z }
+    let o = Shot { w: z.w, h: z.h, x: z.x, y: z.y, k: z.k }
+    let on = kept_squares(z, v)
+    let nx = (z.w + KEPT_SIDE - 1) / KEPT_SIDE
+    for n in 0..on.len() / (if nx > 0 { nx } else { 1 }) {
+        let m: u64 = 0
+        while m < nx {
+            if !on[n * nx + m] {
+                m += 1
+                continue
+            }
+            // Squares side by side are one piece.
+            let from = m
+            while m < nx && on[n * nx + m] { m += 1 }
+            let c = ShotCut { x: from * KEPT_SIDE, y: n * KEPT_SIDE }
+            c.w = (if m * KEPT_SIDE < z.w { m * KEPT_SIDE } else { z.w }) - c.x
+            for y in c.y..(if c.y + KEPT_SIDE < z.h { c.y + KEPT_SIDE } else { z.h }) { for e in z.px[(y * z.w + c.x) * 4..(y * z.w + c.x + c.w) * 4] { c.px.push(e) } }
+            o.cuts.push(move c)
+        }
+    }
+    o
+}
+/// The picture at its full size again, with nothing where nothing was kept: every place in it is where it was.
+fn Shot.pasted(z: Shot) -> Shot {
+    if z.cuts.len() == 0 { return z.clone() }
+    let o = Shot { px: Vec.filled(z.w * z.h * 4, 0), w: z.w, h: z.h, x: z.x, y: z.y, k: z.k }
+    for c in z.cuts { if c.w > 0 { for y in 0..c.px.len() / (c.w * 4) {
+        let to = ((c.y + y) * z.w + c.x) * 4
+        let from = y * c.w * 4
+        for i in 0..c.w * 4 { o.px[to + i] = c.px[from + i] }
+    } } }
+    o
+}
+fn shot_or_none(move z: Shot, rub: bool) -> Option<Shot> {
+    if z.bad { return .None }
+    if rub { for q in 0..z.px.len() / 4 { z.px[q * 4 + 3] = 255 - z.px[q * 4 + 3] } }
+    .Some(z)
+}
+/// How many paintings are taken together: about as many as take a sixth of a second here, so the bar goes on moving and stopping works at once.
+@derive(Copy)
+pub struct Handful { n: u64 = 2, ms: f32 = 0.0 }
+fn now_ms() -> f32 needs { Host } {
+    let i = GInfo {}
+    Host.info(mut i)
+    i.ms
+}
+/// How long one of them may take: until it is over nobody can stop it, and the bar stands still.
+const HAND_MS: f32 = 160.0
+fn Handful.begin(mut h: Handful) needs { Host } {
+    let i = GInfo {}
+    Host.info(mut i)
+    h.ms = i.ms
+}
+fn Handful.end(mut h: Handful) needs { Host } {
+    let i = GInfo {}
+    Host.info(mut i)
+    h.took(i.ms - h.ms)
+}
+/// The next handful is as large as fits in that time by what this one took: down at once, up by steps, and a single one when that is all there is time for.
+fn Handful.took(mut h: Handful, ms: f32) {
+    let fits = h.n.to_f32() * HAND_MS / fmax(ms, 1.0)
+    h.n = clampf(fmin(fits, h.n.to_f32() * 2.0), 1.0, 40.0).to_u64()
+}

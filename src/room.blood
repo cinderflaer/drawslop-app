@@ -1,0 +1,144 @@
+/// Room on the screen: how the interface makes do with a tablet on its side, one held upright and a narrow window, and what happens when the screen turns.
+/// All sizes in points are for a.dpi = 1.
+namespace drawslop
+
+/// The view before the screen last changed size. Turning back brings back exactly this one.
+@derive(Copy)
+pub struct KeptView { on: bool = false, w: f32 = 0.0, h: f32 = 0.0, zoom: f32 = 1.0, rot: f32 = 0.0, mid: P = P {}, fits: bool = false, whole: bool = false, zoom1: f32 = 0.0, rot1: f32 = 0.0, pan1: P = P {} }
+/// A panel that lies over others: what is under it stays out of reach.
+@derive(Copy)
+pub struct Lid { z: Zone = Zone {}, level: u64 = 0 }
+
+/// The narrowest window that has all tools next to the other buttons, in one row.
+pub const ONE_ROW: f32 = 760.0
+pub fn App.two_rows(a: App) -> bool { a.w < ONE_ROW * a.dpi }
+/// How tall the bar at the top is.
+pub fn App.top(a: App) -> f32 { if a.two_rows() { 98.0 * a.dpi } else { 52.0 * a.dpi } }
+/// Where a panel of the right side starts: next to the studio, or over it when there is no room for both.
+pub fn App.right_x(a: App, w: f32) -> f32 {
+    let x = a.w - 62.0 * a.dpi - w
+    if x - a.studio_w() < 10.0 * a.dpi { x } else { x - a.studio_w() }
+}
+/// The place of a list that belongs to a panel at x: left of it, else right of it, else as far left as the screen goes.
+pub fn App.beside(a: App, x: f32, w: f32, own: f32) -> f32 {
+    let g = 10.0 * a.dpi
+    if x - w - g >= 2.0 * a.dpi { return x - w - g }
+    if x + own + g + w <= a.w - 2.0 * a.dpi { return x + own + g }
+    2.0 * a.dpi
+}
+/// Whether studio and navigator leave too little next to them for the bars at the bottom. The bars then go under them, across the whole width.
+pub fn App.crowded(a: App) -> bool {
+    let side = a.studio_w() + (if a.nav { 312.0 * a.dpi } else { 0.0 })
+    side > 0.0 && a.w - 60.0 * a.dpi - side - 74.0 * a.dpi < 456.0 * a.dpi
+}
+/// The right end of the bars at the bottom.
+pub fn App.bar_end(a: App) -> f32 { a.w - 52.0 * a.dpi - (if a.crowded() { 0.0 } else { a.studio_w() + (if a.nav { 312.0 * a.dpi } else { 0.0 }) }) }
+/// The widest a bar at the bottom can be, clear of the corner circle.
+pub fn App.bar_most(a: App) -> f32 { a.bar_end() - 82.0 * a.dpi }
+pub fn App.bar_x(a: App, w: f32) -> f32 { clampf((a.bar_end() - w) * 0.5, 74.0 * a.dpi, fmax(a.bar_end() - w - 6.0 * a.dpi, 74.0 * a.dpi)) }
+/// What the studio and the navigator leave free at the bottom for the bars.
+pub fn App.bar_room(a: App) -> f32 { if a.bar_tall > 0.0 && a.crowded() { a.bar_tall + 8.0 * a.dpi } else { 0.0 } }
+/// Notes that a bar reaches up to y.
+pub fn App.bar_top(mut a: App, y: f32) { a.bar_new = fmax(a.bar_new, a.h - y) }
+
+/// Panel for something h tall. In a window too low for it the panel is as tall as fits and what is in it can be scrolled. Returns where its top then lies.
+pub fn App.tall_panel(mut a: App, x: f32, y: f32, w: f32, h: f32) -> f32 {
+    let most = a.h - y - 8.0 * a.dpi
+    if h <= most {
+        a.panel(x, y, w, h)
+        return y
+    }
+    a.panel(x, y, w, most)
+    a.clip_to(x, y + 1.0, w, most - 2.0)
+    a.inner = a.clip
+    // Dragging in the colour field picks a colour, it doesn't scroll.
+    if a.hot >= 310 && a.hot <= 312 && a.down { a.busy = true }
+    let off = std.f32.round(a.scroller(5, h))
+    a.nested = true
+    y - off
+}
+/// Ends the part of a tall panel that scrolls.
+pub fn App.tall_end(mut a: App) {
+    if !a.nested { return }
+    a.nested = false
+    a.clip_off()
+}
+
+/// Whether a panel lies over this place, seen from what is being drawn now.
+pub fn App.covered(a: App, p: P) -> bool { a.covered_at(a.level, p) }
+pub fn App.covered_at(a: App, level: u64, p: P) -> bool {
+    for q in a.lids { if q.level > level && p.x >= q.z.x && p.y >= q.z.y && p.x < q.z.x + q.z.w && p.y < q.z.y + q.z.h { return true } }
+    false
+}
+
+/// The largest zoom that shows the whole canvas at this angle.
+fn App.zoom_whole(a: App, rot: f32) -> f32 {
+    let c = std.f32.abs(std.f32.cos(rot))
+    let s = std.f32.abs(std.f32.sin(rot))
+    fmax(fmin((a.w - 170.0 * a.dpi) / (a.doc.w * c + a.doc.h * s), (a.h - a.top() - 58.0 * a.dpi) / (a.doc.w * s + a.doc.h * c)), 0.02)
+}
+/// The middle of what is not under the bars.
+fn App.middle(a: App) -> P { pt(a.w * 0.5 + 8.0 * a.dpi, a.top() + 4.0 * a.dpi + (a.h - a.top() - 4.0 * a.dpi) * 0.5) }
+/// The screen turned or the window has another size. What was in the middle stays there; a canvas that was in view as a whole still is.
+pub fn App.resized(mut a: App, w: f32, h: f32) needs { Host, std.tasks.Tasks } {
+    if w < 1.0 || h < 1.0 || (std.f32.abs(w - a.w) < 0.5 && std.f32.abs(h - a.h) < 0.5) { return }
+    a.hands_off()
+    let k = a.keep_view
+    if !k.on || k.zoom1 != a.zoom || k.rot1 != a.rot || k.pan1.dist(a.pan) > 0.01 {
+        // The hand moved the page since: this is the view to keep from now on.
+        let z = a.zoom_whole(a.rot)
+        let c = a.screen(pt(a.doc.w * 0.5, a.doc.h * 0.5))
+        k = KeptView { on: true, w: a.w, h: a.h, zoom: a.zoom, rot: a.rot, mid: a.world(a.middle()), whole: a.zoom <= z * 1.001 && c.dist(a.middle()) < fmin(a.w, a.h) * 0.25 }
+        k.fits = k.whole && a.zoom > z * 0.999 && c.dist(a.middle()) < 2.0 * a.dpi
+    }
+    a.w = w
+    a.h = h
+    let z = a.zoom_whole(k.rot)
+    a.zoom = if k.fits { z } else { if k.whole { fmin(k.zoom, z) } else { k.zoom } }
+    a.rot = k.rot
+    let m = Mat { e: 0.0, f: 0.0, ..a.view() }
+    a.pan = a.middle().sub(m.apply(if k.fits { pt(a.doc.w * 0.5, a.doc.h * 0.5) } else { k.mid }))
+    k.zoom1 = a.zoom
+    k.rot1 = a.rot
+    k.pan1 = a.pan
+    a.keep_view = k
+    a.view_new = true
+    a.frames = 3
+}
+/// Shows only the drawing, or everything again. Real full screen where the host has that.
+pub fn App.full_screen(mut a: App) needs { Host } {
+    if a.zen {
+        a.zen = false
+        return
+    }
+    if Host.fullscreen() > 0 { return }
+    a.zen = true
+    a.pop = .None
+    a.say("The corner button brings everything back")
+}
+priv const I_BACK_IN: str = "M9 4V9H4M15 4V9H20M20 15H15V20M4 15H9V20"
+/// The one button that stays while the interface is hidden.
+pub fn App.back_button(mut a: App) {
+    let d = a.dpi
+    let r = 22.0 * d
+    let c = pt(a.w - 30.0 * d, 30.0 * d)
+    a.zone(c.x - r, c.y - r, r * 2.0, r * 2.0)
+    let hit = a.tap(6, c.x - r, c.y - r, r * 2.0, r * 2.0)
+    a.dot(c, 19.0 * d, Col { r: 0.3, g: 0.3, b: 0.34, a: 0.7 })
+    a.icon(I_BACK_IN, c.x, c.y, 20.0 * d, rgb(0xffffff))
+    if hit {
+        a.zen = false
+        a.toast_t = -9999.0
+    }
+}
+/// Text cut in two at a space near its middle, when it is wider than w.
+pub fn App.two_lines(a: App, f: u64, s: str, w: f32) -> Vec<str> {
+    if a.text_w(f, s) <= w { return [s.clone()] }
+    let one = ""
+    let two = ""
+    let half = a.text_w(f, s) * 0.52
+    for q in s.split(" ") {
+        if two.is_empty() && a.text_w(f, "$one $q") <= half { one = if one.is_empty() { q.clone() } else { "$one $q" } } else { two = if two.is_empty() { q.clone() } else { "$two $q" } }
+    }
+    [one, two]
+}

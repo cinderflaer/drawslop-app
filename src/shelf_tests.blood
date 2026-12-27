@@ -1,0 +1,139 @@
+namespace drawslop
+
+priv fn full() -> App {
+    let a = App {}
+    a.presets = presets()
+    a.sets = ["Some Maker - Paint, Oil", "Some Maker - Paint, Gouache", "Some Maker - Lettering", "Loose set"]
+    a.presets.push(Preset { name: "Maker's Oil Brushes - Big Filbert", group: 6, b: Brush { size: 40.0 } })
+    a.presets.push(Preset { name: "Blender", group: 7, b: Brush { size: 20.0 } })
+    a.presets.push(Preset { name: "Blender", group: 7, b: Brush { size: 30.0 } })
+    a.presets.push(Preset { name: "Conté Pencil", group: 9, b: Brush { size: 9.0 } })
+    a.brush = a.presets[0].b
+    a
+}
+priv fn write_in(mut a: App, s: str) {
+    a.typing = true
+    for i in 0..s.len() { let _ = a.type_in(s.byte(i).to_u32()) }
+    a.list_brushes()
+}
+test "searching finds brushes by name and set, best first" {
+    let a = full()
+    write_in(mut a, "PENC")
+    assert a.presets[a.rows[0]].name == "Pencil"
+    let last = false
+    for i in a.rows { if a.presets[i].name == "Conté Pencil" { last = true } }
+    assert last
+    a.query = ""
+    write_in(mut a, "filbert oil")
+    assert a.rows.len() == 1 && a.presets[a.rows[0]].group == 6
+    a.query = ""
+    write_in(mut a, "gouache")
+    assert a.rows.len() == 2
+    let _ = a.type_in(8)
+    assert a.query == "gouach"
+    a.query = ""
+    write_in(mut a, "zzz")
+    assert a.rows.len() == 0
+    // Return takes the first one found.
+    a.query = ""
+    write_in(mut a, "filb")
+    let _ = a.type_in(13)
+    assert a.preset == a.presets.len() - 4 && !a.typing && a.brush.size == 40.0
+}
+test "every brush keeps the size and opacity it was left at" {
+    let a = full()
+    let n = a.presets.len()
+    a.pick_brush(n - 3)
+    a.brush.size = 77.0
+    a.brush.opacity = 0.5
+    a.pick_brush(n - 2)
+    // Its twin by name is another brush.
+    assert a.brush.size == 30.0 && a.brush.opacity == 1.0
+    a.pick_brush(n - 3)
+    assert a.brush.size == 77.0 && a.brush.opacity == 0.5
+    a.brush.size = 20.0
+    a.brush.opacity = 1.0
+    a.pick_brush(0)
+    assert a.shelf.hands.len() == 0
+    assert a.shelf.recent.len() == 3 && a.brush_at(a.shelf.recent[1]) is .Some(_)
+    a.group = G_RECENT
+    a.list_brushes()
+    assert a.rows.len() == 3 && a.rows[0] == 0
+    a.star(n - 2)
+    a.group = G_FAV
+    a.list_brushes()
+    assert a.rows.len() == 1 && a.rows[0] == n - 2
+    a.star(n - 2)
+    a.shelf_rev += 1
+    a.list_brushes()
+    assert a.rows.len() == 0
+}
+test "every brush has one place, by medium, and names come out clean" {
+    assert short_name("Maker's AM - 1 Basic") == "1 Basic"
+    assert plain("Conté – ’n") == "Conte - 'n"
+    assert short_name("Pencil - Thick") == "Pencil - Thick"
+    assert medium_of(Preset { name: "Maker's Paintbox - Dry Charcoal Stick", group: 7 }, "Paint") == 2
+    assert medium_of(Preset { name: "Rippler", group: 7 }, "Some Maker - Paint, Gouache") == 7
+    assert medium_of(Preset { name: "Soft Pencil Eraser", group: 7, b: Brush { mode: MODE_DAB, dab: Dab { tool: 3 } } }, "") == 19
+    assert medium_of(Preset { name: "Smudge", group: 2, b: Brush { mode: MODE_DAB, dab: Dab { tool: 1 } } }, "") == 11
+    assert medium_of(Preset { name: "Anything", group: 7, med: 16 }, "") == 16
+    let a = App {}
+    a.presets = presets()
+    a.group = 0
+    a.grow_tree()
+    let sum: u64 = 0
+    for q in a.tree { if q.g > G_MED { sum += q.n } }
+    assert sum == a.presets.len() && a.group > G_MED
+    for q in a.tree { assert q.label != "Drawslop" && q.label != "Imported" && q.label != "Libraries" }
+}
+test "a small copy keeps the picture's tone" {
+    let px: Vec<u8> = Vec.filled(400 * 200, 0)
+    for y in 0..200u64 { for x in 0..200u64 { px[y * 400 + x] = 200 } }
+    let q = shrink(px, 400, 200, 128, 64)
+    assert q.len() == 128 * 64 && q[0] == 200 && q[127] == 0
+}
+test "imported pencils widen when they lean, other brushes and ones with their own tilt stay as they were" {
+    let b = Brush { mode: MODE_DAB, dab: Dab { ps: .Some(Ps {}) } }
+    assert leaning("MAKER Ultimate Pencil Hard", b).lead > 0.5
+    assert leaning("Watercolor Wash", b).lead == 0.0
+    assert leaning("Pencil", Brush { lead: -1.0, ..b }).lead == -1.0
+    let q = Brush { mode: MODE_DAB, dab: Dab { ps: .Some(Ps { size: Ctl { c: 3 } }) } }
+    assert leaning("Pencil", q).lead == 0.0
+}
+/// The widest dab of a stroke drawn with the pen leaning this far.
+fn widest(b: Brush, tilt: f32) -> f32 {
+    let k = Ink {}
+    for i in 0..60u64 {
+        let r = Raw { p: pt(i.to_f32() * 5.0, 50.0), w: 0.4, t: i.to_f32() * 8.0, lean: pt(tilt, 0.0) }
+        if i == 0 { k.begin(r, b, true) } else { k.add(r, b, true, tilt, 1.0) }
+    }
+    k.finish(b)
+    let m = Mesh {}
+    stroke_mesh(mut m, k.pts, b, false, 0, 1, [])
+    let w: f32 = 0.0
+    for v in m.v { w = fmax(w, std.f32.abs(v.w)) }
+    w
+}
+test "a leaning imported pencil draws a wider line than an upright one" {
+    let b = leaning("Pencil", Brush { size: 20.0, min_size: 1.0, mode: MODE_DAB, dab: Dab { ps: .Some(Ps { a: PsTip { hard: 1.0 }, size: Ctl { c: 2, min: 0.3 } }) } })
+    let up = widest(b, 0.0)
+    let flat = widest(b, 1.0)
+    let note = "upright $up, leaning $flat"
+    assert note.len() > 0 && up > 1.0 && flat > up * 1.8
+}
+test "simple brushes come first in the list, the plain round one on top" {
+    let a = App {}
+    a.presets = presets()
+    a.group = G_MED + SIMPLE
+    a.list_brushes()
+    assert a.rows.len() == SIMPLE_NAMES.len()
+    for i in 0..a.rows.len() { assert a.presets[a.rows[i]].name == SIMPLE_NAMES[i] }
+    a.grow_tree()
+    let first: Option<str> = .None
+    for t in a.tree { if t.g > G_MED && first is .None { first = .Some(t.label.clone()) } }
+    assert first == .Some("Simple brushes")
+    // One place only.
+    a.group = G_MED + 4
+    a.list_brushes()
+    for i in a.rows { assert a.presets[i].name != "Studio Ink" }
+}

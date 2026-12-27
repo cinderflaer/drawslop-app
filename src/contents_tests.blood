@@ -1,0 +1,140 @@
+namespace drawslop
+
+fn listed_lines(n: u64) -> App needs { Host, std.sys.Fs } {
+    let a = App {}
+    a.presets = presets()
+    a.brush = a.presets[0].b
+    a.w = 1200.0
+    a.h = 900.0
+    a.now = 10000.0
+    a.font = Vec.filled(380, Glyph {})
+    Host.glyphs(mut a.font)
+    a.sync_dirty()
+    a.reset()
+    a.fit_view()
+    for i in 0..n { a.doc.layers[0].items.push(a.alloc(Shape { sc: Col { r: 0.2 }, ..beam(40.0 + i.to_f32() * 30.0) })) }
+    a.pop = .Layers
+    a
+}
+fn kinds_of(a: App) -> str {
+    let o = ""
+    for r in a.book.rows { o = "$o${r.kind}" }
+    o
+}
+test "a layer opens to its groups and to bundles of the same brush and colour" {
+    provide { Host, std.sys.Host } {
+        let a = listed_lines(8)
+        let v = a.doc.layers[0].items.clone()
+        a.pool[v[7]].sh.sc = Col { b: 1.0 }
+        a.pool[v[0]].sh.fill = true
+        a.pool[v[0]].sh.stroke = false
+        a.book_rows()
+        assert kinds_of(a) == "0"
+        a.book_open(0)
+        a.book_rows()
+        // The blue line, six others in one row, the fill.
+        assert kinds_of(a) == "0323" && a.book.rows[2].from == 1 && a.book.rows[2].to == 7 && a.book.words[a.book.rows[3].name] == "Fill"
+        a.book.runs.push(v[3])
+        a.book.turn += 1
+        a.book_rows()
+        assert kinds_of(a) == "0323333333"
+        a.book.runs.clear()
+        a.sel = [v[2], v[3]]
+        a.group_sel()
+        a.book_rows()
+        assert kinds_of(a) == "032133" && a.book.rows[3].kind == 1 && a.book.rows[3].from == 2 && a.book.rows[3].to == 4
+        // A group of one kind of line shows its lines at once.
+        a.book.groups.push(a.doc.layers[0].groups[0].id)
+        a.book.turn += 1
+        a.book_rows()
+        assert kinds_of(a) == "03213333"
+        a.hide_group(a.doc.layers[0].groups[0].id, true)
+        a.book_rows()
+        assert kinds_of(a) == "032133" && a.line_ids(a.book.rows[3]).len() == 0
+        // Nothing changed, nothing is worked out.
+        let s = a.book.sig
+        a.book.rows.truncate(1)
+        a.book_rows()
+        assert a.book.sig == s && a.book.rows.len() == 1
+    }
+}
+test "what is selected in the drawing opens and is in view" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = listed_lines(60)
+        let v = a.doc.layers[0].items.clone()
+        a.sel = [v[0], v[1]]
+        a.group_sel()
+        assert a.go_inside(v[1])
+        a.build_ui()
+        assert a.is_open(0) && a.book.groups.len() == 1 && a.scroll[1] == 0.0
+        a.within = .None
+        a.sel = [v[4]]
+        a.build_ui()
+        // The bundle it is in has opened for it, and the list has gone there.
+        assert a.book.peek == .Some(v[4]) && a.scroll[1] > 1000.0
+        let lit: u64 = 0
+        for r in a.book.rows { if r.kind == 3 && a.line_lit(r) == 1 { lit += 1 } }
+        assert lit == 1
+        a.sel = [v[9], v[10]]
+        a.build_ui()
+        assert a.book.peek.is_none()
+    }
+}
+test "rows go over and under each other, into groups and to other layers, one step each" {
+    provide { Host, std.sys.Host } {
+        let a = listed_lines(6)
+        let v = a.doc.layers[0].items.clone()
+        a.sel = [v[1], v[2]]
+        a.group_sel()
+        let g = a.doc.layers[0].groups[0].id
+        let n = a.undo.len()
+        assert a.move_to([v[5]], 0, .Some(v[0]), false, 0)
+        assert a.doc.layers[0].items == [v[5], v[0], v[1], v[2], v[3], v[4]] && a.undo.len() == n + 1
+        // Into the group, right over its first line.
+        assert a.move_to([v[4]], 0, .Some(v[1]), true, g)
+        assert a.doc.layers[0].groups[0].items == [v[1], v[4], v[2]] && sound(a)
+        // Out of it again.
+        assert a.move_to([v[4]], 0, .Some(v[3]), true, 0)
+        assert a.doc.layers[0].groups[0].items == [v[1], v[2]] && a.doc.layers[0].items[5] == v[4] && sound(a)
+        // Where it was already: no step.
+        let m = a.undo.len()
+        assert !a.move_to([v[4]], 0, .Some(v[3]), true, 0) && a.undo.len() == m
+        a.new_layer("Two")
+        // The whole group, and hidden as well.
+        assert a.move_to([v[1], v[2]], 1, .None, true, 0)
+        assert a.doc.layers[1].groups[0].id == g && a.doc.layers[0].groups.len() == 0 && sound(a)
+        a.hide_group(g, true)
+        let gap = a.doc.layers[1].groups[0].gap
+        assert a.move_to([gap], 0, .Some(v[3]), false, 0)
+        assert a.doc.layers[0].groups[0].hide && a.doc.layers[1].items.len() == 0 && sound(a)
+        a.hide_group(g, false)
+        assert a.doc.layers[0].items == [v[5], v[0], v[1], v[2], v[3], v[4]] && sound(a)
+        a.do_undo()
+        a.do_undo()
+        assert a.doc.layers[1].groups[0].hide && a.doc.layers[1].items == [gap]
+        a.doc.layers[0].locked = true
+        assert !a.move_to([gap], 0, .None, true, 0) && a.doc.layers[1].items == [gap]
+    }
+}
+test "a row dragged by its handle lands where the line shows" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = listed_lines(4)
+        let v = a.doc.layers[0].items.clone()
+        for i in 0..4u64 { a.pool[v[i]].sh.sc = Col { r: i.to_f32() * 0.25 } }
+        a.book_open(0)
+        a.build_ui()
+        a.build_ui()
+        let z = a.book.z
+        let x = z.x + z.w - 27.0
+        let one = z.y + 62.0 + 22.0
+        let _ = a.event(Ev { kind: 1, dev: 1, id: 3, x: x, y: one, p: 0.5 })
+        a.build_ui()
+        a.press = false
+        let _ = a.event(Ev { kind: 2, dev: 1, id: 3, x: x, y: one + 88.0 + 15.0, p: 0.5 })
+        a.build_ui()
+        assert a.book.moving && a.book.drop.on
+        let _ = a.event(Ev { kind: 3, dev: 1, id: 3, x: x, y: one + 88.0 + 15.0, p: 0.5 })
+        a.build_ui()
+        assert a.doc.layers[0].items == [v[0], v[3], v[1], v[2]]
+    }
+}

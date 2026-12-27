@@ -1,0 +1,322 @@
+/// What the brush will leave, shown before it does: the outline of its tip under a hovering pen or mouse, at its real size, turned and laid
+/// over with the pen; the tip itself while its size is being set; and the picker with the colour it is over.
+namespace drawslop
+
+/// Outlines of the tip that was asked for last, in a box from -1 to 1, so a moving pen costs no more than drawing them.
+pub struct TipEdge { key: u64 = 0, rings: Vec<Vec<P>> = [] }
+/// The pen as it hovers: how it leans on the screen, and which way it has been going lately.
+@derive(Copy)
+pub struct Hold { lean: P = P {}, went: P = P {} }
+const EDGE: u64 = 64
+/// A tip's outline: where it has a fair part of its full tone. Specks and small holes are left out, or a grainy tip would be all lines.
+fn edge_rings(px: Vec<u8>, w: u64, h: u64) -> Vec<Vec<P>> {
+    let out: Vec<Vec<P>> = []
+    if w == 0 || h == 0 || px.len() < w * h { return out }
+    let big = if w > h { w } else { h }
+    let tw = clampf(std.f32.round(w.to_f32() * EDGE.to_f32() / big.to_f32()), 3.0, EDGE.to_f32()).to_u64()
+    let th = clampf(std.f32.round(h.to_f32() * EDGE.to_f32() / big.to_f32()), 3.0, EDGE.to_f32()).to_u64()
+    let v: Vec<f32> = resize(px, w, h, tw, th, false)
+    // A rim of nothing around it, and a little blur that closes the grain.
+    let n = tw + 6
+    let m = th + 6
+    let a: Vec<f32> = Vec.filled(n * m, 0.0)
+    for y in 0..th { for x in 0..tw { a[(y + 3) * n + x + 3] = v[y * tw + x] } }
+    for _ in 0..2u64 {
+        let b = a.clone()
+        for y in 1..m - 1 { for x in 1..n - 1 {
+            let i = y * n + x
+            a[i] = b[i] * 0.25 + (b[i - 1] + b[i + 1] + b[i - n] + b[i + n]) * 0.125 + (b[i - n - 1] + b[i - n + 1] + b[i + n - 1] + b[i + n + 1]) * 0.0625
+        } }
+    }
+    let top: f32 = 0.0
+    for e in a { top = fmax(top, e) }
+    if top <= 0.0 { return out }
+    let q: Vec<u8> = []
+    for e in a { q.push((clampf(e / top, 0.0, 1.0) * 255.0).to_u8()) }
+    let r = borders(over_tone(q, n, m, 76.5), q, Shot { w: n, h: m }, Tinted {}, 5.0)
+    let from: u64 = 0
+    for end in r.ends {
+        let o: Vec<P> = []
+        for k in from..end { o.push(pt((r.p[k].x - 3.0) / tw.to_f32() * 2.0 - 1.0, (r.p[k].y - 3.0) / th.to_f32() * 2.0 - 1.0)) }
+        from = end
+        for e in mut o { e = pt(e.x * w.to_f32() / big.to_f32(), e.y * h.to_f32() / big.to_f32()) }
+        if o.len() > 2 { out.push(move o) }
+    }
+    out
+}
+/// Triangles as a picture, for tips made of a drawing.
+fn tris_px(t: [P]) -> Vec<u8> {
+    let n = EDGE
+    let v: Vec<u8> = Vec.filled(n * n, 0)
+    for k in 0..t.len() / 3 {
+        let p = t[k * 3]
+        let q = t[k * 3 + 1]
+        let r = t[k * 3 + 2]
+        let y0 = clampf(tri_px(fmin(p.y, fmin(q.y, r.y))), 0.0, (n - 1).to_f32()).to_u64()
+        let y1 = clampf(tri_px(fmax(p.y, fmax(q.y, r.y))), 0.0, (n - 1).to_f32()).to_u64()
+        let x0 = clampf(tri_px(fmin(p.x, fmin(q.x, r.x))), 0.0, (n - 1).to_f32()).to_u64()
+        let x1 = clampf(tri_px(fmax(p.x, fmax(q.x, r.x))), 0.0, (n - 1).to_f32()).to_u64()
+        for y in y0..=y1 { for x in x0..=x1 { if inside([p, q, r], pt((x.to_f32() + 0.5) / n.to_f32() * 2.0 - 1.0, (y.to_f32() + 0.5) / n.to_f32() * 2.0 - 1.0)) { v[y * n + x] = 255 } } }
+    }
+    v
+}
+fn tri_px(x: f32) -> f32 { (x + 1.0) * 0.5 * EDGE.to_f32() }
+fn round_ring() -> Vec<P> {
+    let v: Vec<P> = []
+    for k in 0..56u64 {
+        let g = k.to_f32() * 6.2831853 / 56.0
+        v.push(pt(std.f32.cos(g), std.f32.sin(g)))
+    }
+    v
+}
+/// The outline of a brush's tip, unturned. The same one is only worked out once.
+fn App.tip_edge(mut a: App, b: Brush) needs { std.sys.Fs } {
+    let ps = b.dab.ps.is_some()
+    let round = b.mode != MODE_DAB && b.mode != MODE_STAMP || b.mode == MODE_STAMP && b.tip == 0
+    if b.mode == MODE_DAB { if b.dab.ps is .Some(p) { round = p.a.hard >= 0.0 } }
+    // Tips that are thrown about at random show the space they fill.
+    let key: u64 = if round { 1 } else { if b.mode == MODE_STAMP { 10 + b.tip } else { 100000 + b.dab.main.tip * 2 + (if ps { 1 } else { 0 }) } }
+    if a.edge.key == key { return }
+    let rings: Vec<Vec<P>> = []
+    if round { rings.push(round_ring()) } else { if b.mode == MODE_STAMP {
+        let t: Vec<P> = if b.tip < 6 { tip_tris(b.tip) } else { if b.tip - 6 < a.art.len() { a.art[b.tip - 6].tris.clone() } else { [] } }
+        // Longer than wide: into the box and out again.
+        let far: f32 = 0.001
+        for p in t { far = fmax(far, fmax(std.f32.abs(p.x), std.f32.abs(p.y))) }
+        for p in mut t { p = p.mul(1.0 / far) }
+        rings = edge_rings(tris_px(t), EDGE, EDGE)
+        for r in mut rings { for p in mut r { p = p.mul(far) } }
+    } else { if !ps && b.dab.main.tip < USER_TIP {
+        let px: Vec<u8> = []
+        for e in tip_draw_at(b.dab.main.tip, 128) { px.push((clampf(e, 0.0, 1.0) * 255.0).to_u8()) }
+        rings = edge_rings(px, 128, 128)
+    } else {
+        let e = a.tip_exact(b.dab.main.tip)
+        rings = edge_rings(e.0, e.1, e.2)
+    } } }
+    // An empty tip, or one still on its way: at least its size.
+    if rings.len() == 0 { rings.push(round_ring()) }
+    a.edge = TipEdge { key: key, rings: move rings }
+}
+/// Turns, flattens and lays over a tip as its dabs are, `half` screen pixels from its middle to its edge. `rot` is how far the page is turned.
+pub fn tip_shape(b: Brush, half: f32, rot: f32, h: Hold) -> Mat {
+    let g = rot + b.angle
+    let round = b.round
+    let went = if h.went.len() > 0.5 { std.f32.atan2(h.went.y, h.went.x) } else { rot }
+    let lean = std.f32.atan2(h.lean.y, h.lean.x)
+    let fx: f32 = 1.0
+    let fy: f32 = 1.0
+    let r = half
+    if b.mode == MODE_STAMP { if b.along > 0.5 { g = went + b.angle } }
+    if b.mode == MODE_DAB {
+        let t = b.dab.main
+        r = half * t.size
+        round = t.round
+        if b.dab.ps is .Some(p) {
+            g = rot - t.angle
+            if p.ang.c == 7 || p.ang.c == 6 { g = went - t.angle }
+            if p.ang.c == 3 && h.lean.len() > 0.02 { g = lean - 1.5707963 - t.angle }
+            if p.size.c == 3 { round = round * mixf(1.0, clampf(p.tscale, 0.05, 2.0), fmin(h.lean.len(), 1.0)) }
+            if p.a.fx { fx = -1.0 }
+            if p.a.fy { fy = -1.0 }
+        } else { g = (if b.dab.aim > 0.5 && h.lean.len() > 0.12 { lean } else { if t.follow > 0.5 { went } else { rot } }) + t.angle }
+    }
+    let c = std.f32.cos(g)
+    let s = std.f32.sin(g)
+    let m = Mat { a: c * r * fx, b: s * r * fx, c: 0.0 - s * r * round * fy, d: c * r * round * fy }
+    let q = b.side(h.lean)
+    if q.long <= 1.001 { return m }
+    // Longer along the lean, and next to the point.
+    let k = q.long - 1.0
+    let u = q.way
+    let x = u.mul((m.a * u.x + m.b * u.y) * k)
+    let y = u.mul((m.c * u.x + m.d * u.y) * k)
+    Mat { a: m.a + x.x, b: m.b + x.y, c: m.c + y.x, d: m.d + y.y, e: u.x * r * k, f: u.y * r * k }
+}
+/// Draws the tip's outline around `at`: light with a dark rim, so it shows on any colour.
+fn App.tip_lines(mut a: App, b: Brush, at: P, h: Hold) needs { std.sys.Fs } {
+    if a.drag != .Ink || a.edge.key == 0 { a.tip_edge(b) }
+    let m = tip_shape(b, b.size * a.zoom * 0.5, a.rot, h)
+    let all: Vec<Vec<P>> = []
+    let left: u64 = 700
+    for r in a.edge.rings {
+        let o: Vec<P> = []
+        for p in r {
+            let q = m.apply(p).add(at)
+            if o.len() == 0 || o[o.len() - 1].dist(q) > 1.6 * a.dpi { o.push(q) }
+        }
+        if o.len() < 3 || o.len() > left { continue }
+        left -= o.len()
+        all.push(move o)
+    }
+    for pass in 0..2u64 {
+        let c = if pass == 0 { Col { a: 0.5 } } else { Col { r: 1.0, g: 1.0, b: 1.0, a: 0.92 } }
+        let w = (if pass == 0 { 2.6 } else { 1.1 }) * a.dpi * 0.75
+        for o in all { for k in 0..o.len() { a.line(o[k], o[(k + 1) % o.len()], w, c) } }
+    }
+}
+/// The brush, or the eraser when that is what draws.
+fn App.held_brush(a: App) -> Brush {
+    let erase = (a.tool == .Eraser || a.tmp_erase || (a.circle && a.tool == .Brush)) && !a.own_eraser()
+    if erase { Brush { size: a.eraser } } else { a.brush }
+}
+/// The pointer over the canvas: the tip of the brush, or the picker.
+pub fn App.pointer(mut a: App) needs { Host, std.sys.Fs } {
+    let z = a.pad_z
+    if a.drag == .Pick {
+        Host.cursor(1)
+        return a.picker()
+    }
+    if a.hover && a.mouse.x >= z.x && a.mouse.y >= z.y && a.mouse.x < z.x + z.w && a.mouse.y < z.y + z.h { return Host.cursor(4) }
+    let ui = a.drag == .Ui
+    for z in a.zones { if a.mouse.x >= z.x && a.mouse.y >= z.y && a.mouse.x < z.x + z.w && a.mouse.y < z.y + z.h { ui = true } }
+    if ui || !a.hover { return Host.cursor(0) }
+    if a.space || a.drag == .Pan { return Host.cursor(2) }
+    if a.drag == .None && (a.tool == .Pick || a.alt) {
+        Host.cursor(1)
+        return a.picker()
+    }
+    if a.tool != .Brush && a.tool != .Eraser { return Host.cursor(if a.tool == .Select || a.tool == .Node { 0 } else { 4 }) }
+    if a.trimming() { return Host.cursor(4) }
+    // While painting the paint itself shows where the brush is. An eraser keeps its outline: what it takes away is less easy to see.
+    if a.drag == .Ink && !a.lent { return Host.cursor(1) }
+    let b = a.held_brush()
+    let r = b.size * a.zoom * 0.5
+    // Too small to see, or wider than the screen: a plain cross.
+    if r * b.side(a.hold.lean).long < 2.0 * a.dpi || r > a.w + a.h { return Host.cursor(4) }
+    Host.cursor(1)
+    a.tip_lines(b, a.mouse, a.hold)
+}
+/// Whether the size of the brush or the eraser is being set right now.
+pub fn App.sizing_tip(a: App) -> bool { a.down && (a.hot == 50 || a.hot == 662 || a.hot == 720 && a.sel.len() == 0) }
+/// A brush without anything left to chance, so one print of it is its tip and lies where it was put.
+fn still(b: Brush) -> Brush {
+    let q = b
+    q.scatter = 0.0
+    q.count = 1.0
+    q.turn = 0.0
+    q.size_jit = 0.0
+    q.flow_jit = 0.0
+    q.wobble = 0.0
+    q.taper_in = 0.0
+    q.taper_out = 0.0
+    // A tap with a ragged edge shows the seam of its two halves.
+    if b.mode == MODE_RIBBON || b.mode == MODE_WATER { q.look.rough = 0.0 }
+    // The second tip of a brush leaves only parts of a single print.
+    q.dab.dual = 0
+    let t = b.dab.main
+    // Single prints of many brushes are too thin to see.
+    q.dab.main = Tip { side: 0.0, run: 0.0, count: 1.0, count_jit: 0.0, turn: 0.0, flip: 0.0, size_jit: 0.0, round_jit: 0.0, flow_jit: 0.0, flow: fmax(t.flow, 0.9), ..t }
+    if b.dab.ps is .Some(p) {
+        q.dab.ps = .Some(Ps { size: Ctl { jit: 0.0, ..p.size }, ang: Ctl { jit: 0.0, ..p.ang }, rnd: Ctl { jit: 0.0, ..p.rnd }, op: Ctl { jit: 0.0, ..p.op }, fl: Ctl { jit: 0.0, ..p.fl }, fx: false, fy: false, a: PsTip { scat: 0.0, cnt: Ctl {}, ..p.a }, ..p })
+    }
+    q
+}
+/// While the size is set: one print of the brush over the middle of the canvas, as large as it will draw there.
+pub fn App.show_size(mut a: App) needs { std.sys.Fs } {
+    if !a.sizing_tip() { return }
+    let at = pt((a.w - a.studio_w() - 10.0 * a.dpi) * 0.5, a.h * 0.5 + 26.0 * a.dpi)
+    let b = if a.hot == 662 { Brush { size: a.eraser } } else { if a.hot == 720 { a.brush } else { a.held_brush() } }
+    let erase = a.hot == 662 || a.held_brush().size != a.brush.size && a.hot == 50
+    if !erase && a.slot + ROWS <= SLOTS - 24 {
+        let q = still(b)
+        q.size = b.size * a.zoom
+        if q.mode == MODE_WATER { q.mode = MODE_RIBBON }
+        if q.mode != MODE_OIL && !b.grows() { q.look.scale = b.look.scale / a.zoom }
+        if b.dab.main.move_g > 0.995 && !b.grows() { q.dab.main.gscale = b.dab.main.gscale * a.zoom }
+        if b.dab.second.move_g > 0.995 && !b.grows() { q.dab.second.gscale = b.dab.second.gscale * a.zoom }
+        let id = a.slot
+        a.slot += ROWS
+        let c = a.col
+        let c2 = a.col2
+        a.brush_rows(id, c, c2, q, 0.37, [])
+        // Artwork and bristles need some length to show themselves.
+        let far = if q.mode == MODE_ART || q.mode == MODE_PATTERN || q.mode == MODE_OIL { q.size * 0.5 } else { 0.0 }
+        let s: Vec<S> = [S { p: pt(0.0 - far, 0.0), f: 1.0 }]
+        if far > 0.0 { s.push(S { p: pt(far, 0.0), f: 1.0 }) }
+        let turn = Mat.turn_at(pt(0.0, 0.0), a.rot)
+        // The tap of a flat pen is a round dot; its nib is not.
+        if q.mode == MODE_RIBBON && q.round < 1.0 {
+            turn = tip_shape(q, 1.0, a.rot, Hold {})
+            q.round = 1.0
+        }
+        let m = Mesh {}
+        stroke_mesh(mut m, s, q, false, id.to_u32(), 11, a.art)
+        for v in mut m.v {
+            let p = turn.apply(pt(v.x, v.y))
+            v.x = p.x + at.x
+            v.y = p.y + at.y
+            // The two halves of a dot meet without a seam.
+            if q.mode == MODE_RIBBON { v.v = std.f32.abs(v.v) }
+            if q.mode == MODE_DAB { v.u += a.rot }
+        }
+        mesh_ui(mut a, m)
+        if far > 0.0 { return }
+    }
+    a.tip_lines(b, at, Hold { went: pt(std.f32.cos(a.rot), std.f32.sin(a.rot)) })
+}
+/// The colour that is seen at a place on the canvas: see-through paint with what shines through it, layers on each other with their strength
+/// and blend. On bare paper that of the paper, without its texture. Always solid, so painting with it gives that same tone.
+pub fn App.color_under(a: App, p: P) -> Option<Col> needs { Host } {
+    let on = p.x >= a.doc.x && p.y >= a.doc.y && p.x <= a.doc.x + a.doc.w && p.y <= a.doc.y + a.doc.h
+    let bare = Col { a: 1.0, ..a.doc.bg }
+    let c = sample_color(a, p)
+    // Without a background the squares are not a colour of the drawing.
+    if on && !a.doc.clear {
+        let s = a.screen(p)
+        let o: Vec<f32> = Vec.filled(3, 0.0)
+        if s.x >= 0.0 && s.y >= 0.0 && Host.look(s.x.to_u32(), s.y.to_u32(), std.f32.round(a.dpi * 0.5).to_u32(), mut o) == 1 {
+            let q = Col { r: o[0], g: o[1], b: o[2], a: 1.0 }
+            let far = fmax(std.f32.abs(q.r - bare.r), fmax(std.f32.abs(q.g - bare.g), std.f32.abs(q.b - bare.b)))
+            return .Some(if c.is_none() && far < 0.12 { bare } else { q })
+        }
+        if c is .Some(q) { return .Some(Col { a: 1.0, ..bare.mix(q, q.a) }) }
+        return .Some(bare)
+    }
+    if c is .Some(q) { .Some(Col { a: 1.0, ..q }) } else { .None }
+}
+/// Procreate's picker: a wide ring around the spot, above the colour that is there, below the one in use.
+fn App.picker(mut a: App) needs { Host } {
+    let d = a.dpi
+    let p = a.mouse
+    if a.pick_at.dist(p) > 0.4 || !a.pick_ok {
+        a.pick_at = p
+        a.pick_ok = true
+        a.pick_col = a.color_under(a.world(p))
+    }
+    let old = if a.second { a.col2 } else { a.col }
+    let new = a.pick_col ?? old
+    // A finger hides more than a pen.
+    let r = (if a.drag == .Pick && a.own_dev == 2 { 62.0 } else { 36.0 }) * d
+    let w = 15.0 * d
+    for k in 0..2u64 {
+        let c = Col { a: 1.0, ..(if k == 0 { new } else { old }) }
+        let from = if k == 0 { 3.1415927 } else { 0.0 }
+        let was = p.add(pt(std.f32.cos(from), std.f32.sin(from)).mul(r))
+        for j in 1..=36u64 {
+            let g = from + j.to_f32() / 36.0 * 3.1415927
+            let e = p.add(pt(std.f32.cos(g), std.f32.sin(g)).mul(r))
+            // Each piece a little longer than its step, so none show between.
+            let u = e.sub(was).unit().mul(0.6 * d)
+            a.line(was.sub(u), e.add(u), w, c)
+            was = e
+        }
+    }
+    for q in [r - w * 0.5, r + w * 0.5] {
+        a.ring(p.x - q - d, p.y - q - d, (q + d) * 2.0, (q + d) * 2.0, q + d, Col { a: 0.35 })
+        a.ring(p.x - q, p.y - q, q * 2.0, q * 2.0, q, Col { r: 1.0, g: 1.0, b: 1.0, a: 0.95 })
+    }
+    for k in 0..4u64 {
+        let u = [pt(1.0, 0.0), pt(0.0, 1.0), pt(-1.0, 0.0), pt(0.0, -1.0)][k]
+        a.line(p.add(u.mul(3.0 * d)), p.add(u.mul(10.0 * d)), 2.6 * d, Col { a: 0.45 })
+        a.line(p.add(u.mul(3.5 * d)), p.add(u.mul(9.5 * d)), 1.2 * d, Col { r: 1.0, g: 1.0, b: 1.0, a: 0.95 })
+    }
+}
+/// Follows the pen in the air and on the paper, freed of tremor like the ink.
+pub fn App.follow_pen(mut a: App, e: Ev) {
+    let p = pt(e.x, e.y)
+    let d = p.sub(a.mouse)
+    if d.len() < 200.0 * a.dpi { a.hold.went = a.hold.went.mul(std.f32.exp(0.0 - d.len() / (14.0 * a.dpi))).add(d) }
+    let t = if e.dev == 1 { tilt_of(e) } else { pt(0.0, 0.0) }
+    a.hold.lean = if e.kind == 1 || e.dev != 1 || a.hold.lean.len() == 0.0 { t } else { a.hold.lean.mix(t, 0.25) }
+}

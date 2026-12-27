@@ -1,0 +1,212 @@
+namespace drawslop
+
+/// Three layers of short lines, with groups, a hidden one, and a copy of a layer that still shares its shapes.
+fn throng(seed: u64) -> App needs { Host } {
+    let a = App { w: 1200.0, h: 800.0 }
+    a.doc = Doc { w: 900.0, h: 900.0 }
+    for k in 0..3u64 { a.new_layer("L$k") }
+    for i in 0..60u64 {
+        let y = 10.0 + i.to_f32() * 13.0
+        a.doc.layers[(i * 7 + seed) % 3].items.push(a.alloc(beam(y)))
+    }
+    for l in 0..3u64 {
+        let v = a.doc.layers[l].items.clone()
+        for g in 0..3u64 { a.doc.layers[l].groups.push(Group { id: l * 10 + g + 1, items: v.slice(g * 5, g * 5 + 4 - g) }) }
+    }
+    a.put_away(1, 1)
+    let c = a.doc.layers[2].clone()
+    if seed % 2 == 0 { a.doc.layers.push(move c) }
+    a.cur = seed % 3
+    for k in a.doc.layers[0].items.slice(0, 5) { a.book.runs.push(k) }
+    a.book.peek = .Some(a.doc.layers[2].items[3])
+    for k in 0..a.dirty.len() { a.dirty[k] = false }
+    a.undo.clear()
+    a
+}
+fn told(a: App) -> str { "${std.json.encode(a.doc)} ${std.json.encode(a.dirty)} ${std.json.encode(a.book.runs)} ${a.book.peek ?? 999999} ${std.json.encode(a.sel)} ${std.json.encode(a.only)}" }
+
+test "many shapes are swapped in one go as they are one by one" (seed: u64) {
+    provide { Host } {
+        let a = throng(seed)
+        let ids: Vec<u64> = []
+        let by: Vec<Vec<u64>> = []
+        for i in 0..60u64 { if (i * 5 + seed) % 7 < 4 {
+            ids.push((i * 37) % 60)
+            let v: Vec<u64> = []
+            for _ in 0..(i + seed) % 4 { v.push(a.alloc(beam(5.0))) }
+            by.push(move v)
+        } }
+        // The place of a hidden group may be swapped as well.
+        ids.push(a.doc.layers[1].groups[1].gap)
+        by.push([a.alloc(Shape { stroke: false })])
+        let b = a.clone()
+        a.swap_all(ids, by)
+        for k in 0..ids.len() { b.swap_in(ids[k], by[k]) }
+        assert told(a) == told(b)
+        let at = a.homes()
+        for i in 0..a.pool.len() { assert (if at[i] == 0 { 9999 } else { at[i].to_u64() - 1 }) == (a.layer_of(i) ?? 9999) }
+    }
+}
+/// As it was done before: the whole list of cuts for every shape.
+fn sel_again_slow(mut a: App, was: Vec<u64>) {
+    let there: Vec<bool> = Vec.filled(a.pool.len(), false)
+    for l in a.doc.layers { for i in l.items { there[i] = true } }
+    let out: Vec<u64> = []
+    for w in was {
+        let v: Vec<u64> = [w]
+        if !there[w] {
+            let at = w
+            for k in 0..a.kin.len() {
+                let q = a.kin.len() - 1 - k
+                if !there[at] && a.kin[q].1.contains(at) { at = a.kin[q].0 }
+            }
+            v = [at]
+            if !there[at] { for k in a.kin { if v.contains(k.0) && !there[k.0] {
+                v.retain { i => i != k.0 }
+                v.append_copy(k.1)
+            } } }
+        }
+        for i in v { if there[i] && !out.contains(i) { out.push(i) } }
+    }
+    a.only = if out.len() == 0 { was.clone() } else { [] }
+    a.sel = move out
+}
+test "undo while erasing in a selection finds the same pieces" (seed: u64) {
+    provide { Host, std.tasks.PoolTasks } {
+        let a = throng(seed)
+        a.sel = a.doc.layers[a.cur].items.clone()
+        let steps: Vec<Vec<u64>> = [a.sel.clone()]
+        for r in 0..6u64 {
+            a.mark()
+            for k in 0..a.sel.len() { if (k * 3 + r + seed) % 5 == 0 && k < a.sel.len() {
+                let v: Vec<u64> = []
+                for _ in 0..(k + r) % 3 { v.push(a.alloc(beam(7.0))) }
+                a.swap_cut(a.sel[k], v)
+            } }
+            steps.push(a.sel.clone())
+            // Now and then a step back, so that something is cut twice.
+            if r % 3 == 1 { a.do_undo() }
+        }
+        for z in 0..5u64 {
+            for w in steps {
+                let b = a.clone()
+                a.sel_again(w)
+                sel_again_slow(mut b, w)
+                assert told(a) == told(b)
+            }
+            if z < 3 { a.do_undo() } else { a.do_redo() }
+        }
+    }
+}
+test "the lines around a selection are the same ones, drawn again or kept" {
+    provide { Host } {
+        let a = throng(1)
+        a.fit_view()
+        a.sel = [3, 9, 20, 41]
+        for id in a.sel.clone() { for q in a.pool[id].sh.paths.clone() { outline_of(mut a, q, 1.4, rgb(0x3366ff)) } }
+        let old = std.mem.replace(mut a.ui, [])
+        assert old.len() > 0
+        for turn in 0..3u64 {
+            a.ui = [Vtx { x: 5.0 }]
+            a.trace_picked(1.4, rgb(0x3366ff))
+            assert a.ui.len() == old.len() + 1
+            for k in 0..old.len() { assert a.ui[k + 1].x == old[k].x && a.ui[k + 1].y == old[k].y && a.ui[k + 1].s == old[k].s && a.ui[k + 1].t == old[k].t }
+            if turn == 1 { a.traced.sig = 0 }
+        }
+        // Another place on the screen, another shape, another view: drawn anew.
+        a.pool[9].ver += 1
+        a.pool[9].sh.paths = beam(400.0).paths.clone()
+        a.ui.clear()
+        a.trace_picked(1.4, rgb(0x3366ff))
+        let moved = false
+        for k in 0..old.len() { if a.ui[k].y != old[k].y { moved = true } }
+        assert moved
+        // Far off the screen nothing is left to draw.
+        a.pan = pt(-90000.0, 0.0)
+        a.ui.clear()
+        a.trace_picked(1.4, rgb(0x3366ff))
+        assert a.ui.len() == 0
+    }
+}
+test "an outline is used again only when nobody else shows within it" {
+    provide { Host } {
+        let a = throng(1)
+        let q: Vec<Vec<P>> = [[pt(0.0, 0.0), pt(90.0, 0.0), pt(90.0, 900.0)]]
+        for i in [3u64, 4u64] {
+            a.pool[i].sh.area = q.clone()
+            a.rebuild(i)
+        }
+        assert a.pool[3].mask == a.pool[4].mask && a.masks[a.pool[3].mask ?? 99].users == 2
+        a.pool[3].sh.area[0][0].x = 5.0
+        a.rebuild(3)
+        assert a.pool[3].mask != a.pool[4].mask && a.masks.len() == 2
+        a.pool[3].sh.area[0][0].x = 6.0
+        a.rebuild(3)
+        assert a.masks.len() == 2 && a.masks[a.pool[3].mask ?? 99].users == 1
+        a.pool[3].sh.area = q.clone()
+        a.rebuild(3)
+        assert a.pool[3].mask == a.pool[4].mask && a.masks[a.pool[4].mask ?? 99].users == 2
+    }
+}
+test "another colour leaves the triangles as they are, unless they depend on it" {
+    provide { Host, std.tasks.PoolTasks } {
+        let a = throng(1)
+        a.pool[4].sh.brush.mode = MODE_OIL
+        a.pool[5].sh.grad = Grad { kind: 1 }
+        for q in presets() { if q.b.mode == MODE_DAB && a.pool[7].sh.brush.mode != MODE_DAB { a.pool[7].sh.brush = q.b } }
+        a.rebuild_all([4, 5, 7])
+        assert a.shaped_by_ink(4) && a.shaped_by_ink(5) && !a.shaped_by_ink(7) && !a.shaped_by_ink(8)
+        for i in [7u64, 8u64] {
+            a.pool[i].sh.sc = rgb(0xaa3311)
+            let row = (SLOTS + i * ROWS).to_u32()
+            let mesh = shape_mesh(a.pool[i].sh, row, a.art)
+            let old = shape_mesh(Shape { sc: rgb(0x102030), ..a.pool[i].sh.clone() }, row, a.art)
+            assert mesh.v.len() == old.v.len() && mesh.segs.len() == old.segs.len()
+            for k in 0..mesh.v.len() { assert mesh.v[k].x == old.v[k].x && mesh.v[k].y == old.v[k].y && mesh.v[k].u == old.v[k].u && mesh.v[k].v == old.v[k].v && mesh.v[k].a == old.v[k].a && mesh.v[k].w == old.v[k].w && mesh.v[k].t == old.v[k].t && mesh.v[k].s == old.v[k].s }
+            // The same row for the graphics card as when all is made anew.
+            let b = a.clone()
+            let ver = a.pool[i].ver
+            a.tinted([i])
+            b.rebuild(i)
+            assert a.pool[i].ver > ver
+            for k in SLOTS + i * ROWS..SLOTS + (i + 1) * ROWS { assert a.table[k].r0 == b.table[k].r0 && a.table[k].g0 == b.table[k].g0 && a.table[k].b0 == b.table[k].b0 && a.table[k].a0 == b.table[k].a0 && a.table[k].r1 == b.table[k].r1 && a.table[k].mat == b.table[k].mat }
+        }
+    }
+}
+test "a stroke counts as out of sight only when all of it is" {
+    provide { Host } {
+        let a = throng(1)
+        a.fit_view()
+        for id in 0..60u64 { assert !a.out_of_sight(id, 0.0) }
+        a.pan.x -= 5000.0
+        for id in 0..60u64 { assert a.out_of_sight(id, 0.0) && !a.out_of_sight(id, 9000.0) }
+        // One end in the picture is enough, also when the page is turned.
+        a.pan = pt(0.0 - 199.0 * a.zoom, 0.0)
+        assert !a.out_of_sight(3, 0.0)
+        a.rot = 1.2
+        a.pan = pt(400.0, 400.0)
+        assert !a.out_of_sight(0, 0.0)
+    }
+}
+test "the Fill tool rests until something changes, and looks again after zooming in" {
+    provide { Host, std.tasks.PoolTasks } {
+        let a = throng(1)
+        a.fit_view()
+        a.tool = .Fill
+        a.pour_idle()
+        assert a.pour.brims.len() > 0 && a.pour.rest_made == a.made
+        let z = a.zoom
+        a.zoom = z * 8.0
+        a.pour_idle()
+        assert a.pour.rest_tol == clampf(0.25 * a.px(), 0.004, 0.12)
+        for l in a.doc.layers { for i in l.items { if a.pool[i].sh.stroke { assert a.pour.brims[i].tol <= a.pour.rest_tol * 2.0 } } }
+        let made = a.made
+        let id = a.add(beam(333.0))
+        a.pour_idle()
+        assert a.pour.rest_made > made && a.pour.brims[id].ver == a.pool[id].ver
+        a.pool[id].sh.paths = beam(222.0).paths.clone()
+        a.rebuild(id)
+        a.pour_idle()
+        assert a.pour.brims[id].ver == a.pool[id].ver
+    }
+}

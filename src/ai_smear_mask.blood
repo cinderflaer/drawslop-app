@@ -1,0 +1,329 @@
+/// How strong a see-through smudge is, as a mask of its lines. The bands of such a line only carry its colours: each is painted full, one over the other, so
+/// they take each other's place and nothing adds up where the line goes over itself. How much of that is seen is taken from the canvas itself, place by place:
+/// it goes to nothing at the rim and at both ends as the smudge does, whatever way the line ran. In a knockout every edge of a band is a light line on the
+/// screen ("View using GPU"); here nothing is knocked out. A line with a look of its own is not drawn in a mask when a file is opened, so the mask is plain
+/// shapes: outlines of equal strength within each other, too many for anybody to see one.
+namespace drawslop
+
+/// How many strengths a mask has at most and at least, and how many points one may have.
+const VEIL_TONES: u64 = 48
+const VEIL_LEAST: u64 = 12
+const VEIL_POINTS: u64 = 5000
+/// The same for all masks of a drawing. A point is about 45 bytes in the file.
+const VEIL_ALL: f32 = 160000.0
+/// Pixels a mask is worked out in, along its longer side.
+const VEIL_SIDE: f32 = 280.0
+/// Which part of the half width of a line its paint fades over, at the outside.
+const VEIL_RIM: f32 = 0.35
+/// What a smudge takes away of the paint below it is a mask too. With T for how strong all of it has to be in the end, s for the paint of the smudge and B for
+/// what lies below, (T - s) / (1 - s) / B of that stays. Where all is full in the end nothing is taken away, and no page can show at
+/// an edge. Over which part of the half width it begins, and in how many steps.
+const HOLE_OVER: f32 = 0.2
+const HOLE_TONES: u64 = 20
+/// How many pixels of its picture a smudge reaches under an edge of what lies below it.
+const EDGE_UNDER: u64 = 2
+
+/// One strength of a mask: everything that is at least so strong.
+pub struct VeilTone { q: Vec<Path> = [], a: f32 = 0.0 }
+
+/// How much paint has to be laid over `u` to make `v` of it, 0 to 1. Not the least that will do, or its colour would have to be brighter than any: where the
+/// canvas is full and has changed for all to see it is painted full.
+fn smear_much(u: [f32; 4], v: [f32; 4]) -> f32 {
+    let a = clampf((v[3] - u[3]) / fmax(1.0 - u[3], 0.001), 0.0, 1.0)
+    for c in 0..3u64 {
+        if u[c] > 0.001 { a = fmax(a, 1.0 - v[c] / u[c]) }
+        a = fmax(a, (v[c] - u[c]) / fmax(1.0 - u[c], 0.001))
+    }
+    a = clampf(a, 0.0, 1.0)
+    let full = clampf((v[3] - 0.75) / 0.2, 0.0, 1.0)
+    let seen = clampf((gap4(u, v) - 0.008) / 0.08, 0.0, 1.0)
+    fmax(a, full * seen)
+}
+/// A step without corners.
+fn veil_step(t: f32) -> f32 {
+    let f = clampf(t, 0.0, 1.0)
+    f * f * (3.0 - 2.0 * f)
+}
+/// How strong a smudge is on the canvas: a picture of one byte per place; and how far inside it every place lies, 0 at its rim. takes: paint below it is taken
+/// away, so all that is there in the end is its own.
+fn smear_strength(base: Shot, done: Shot, ways: Vec<SmearWay>, takes: bool) -> (Vec<u8>, Shot, Vec<f32>) {
+    let lo = pt(1.0e9, 1.0e9)
+    let hi = pt(-1.0e9, -1.0e9)
+    for w in ways { for e in w.r {
+        lo = pt(fmin(lo.x, e.p.x - e.h), fmin(lo.y, e.p.y - e.h))
+        hi = pt(fmax(hi.x, e.p.x + e.h), fmax(hi.y, e.p.y + e.h))
+    } }
+    let z = Shot { bad: true }
+    if hi.x <= lo.x || hi.y <= lo.y || done.k <= 0.0 { return ([], z, []) }
+    let k = fmin(done.k, VEIL_SIDE / fmax(hi.x - lo.x, hi.y - lo.y))
+    z = Shot { w: std.f32.ceil((hi.x - lo.x) * k).to_u64() + 1, h: std.f32.ceil((hi.y - lo.y) * k).to_u64() + 1, x: lo.x, y: lo.y, k: k }
+    // How far inside the smudge every place lies, in half widths of the nearest pass: 0 at its rim.
+    let deep: Vec<f32> = Vec.filled(z.w * z.h, 0.0)
+    for w in ways {
+        if w.r.len() == 0 { continue }
+        let len = w.r[w.r.len() - 1].s
+        let s: f32 = 0.0
+        let hint: u64 = 0
+        while true {
+            let e = along(w.r, fmin(s, len), mut hint)
+            let far = e.h * k
+            let x = (e.p.x - z.x) * k
+            let y = (e.p.y - z.y) * k
+            let x0 = fmax(std.f32.floor(x - far), 0.0).to_u64()
+            let y0 = fmax(std.f32.floor(y - far), 0.0).to_u64()
+            for j in y0..fmin(y + far + 1.0, z.h.to_f32()).to_u64() { for i in x0..fmin(x + far + 1.0, z.w.to_f32()).to_u64() {
+                let d = 1.0 - pt(i.to_f32() + 0.5 - x, j.to_f32() + 0.5 - y).len() / fmax(far, 0.0001)
+                if d > deep[j * z.w + i] { deep[j * z.w + i] = d }
+            } }
+            if s >= len { break }
+            s += fmax(e.h * 0.12, len / 3000.0)
+        }
+    }
+    let out: Vec<u8> = Vec.filled(z.w * z.h, 0)
+    let below: Vec<f32> = Vec.filled(z.w * z.h, 0.0)
+    let full: Vec<f32> = Vec.filled(z.w * z.h, 0.0)
+    let r = 0.45 / k
+    for j in 0..z.h { for i in 0..z.w {
+        let d = deep[j * z.w + i]
+        if d <= 0.0 { continue }
+        let p = pt(z.x + (i.to_f32() + 0.5) / k, z.y + (j.to_f32() + 0.5) / k)
+        let v = paint_near(done, p, r)
+        let u = paint_near(base, p, r)
+        let a = smear_much(u, v)
+        if takes { a = fmax(clampf((v[3] - u[3]) / fmax(1.0 - u[3], 0.001), 0.0, 1.0), v[3] * clampf((gap4(u, v) - 0.008) / 0.08, 0.0, 1.0)) }
+        a *= veil_step(d / VEIL_RIM)
+        below[j * z.w + i] = u[3]
+        full[j * z.w + i] = v[3]
+        out[j * z.w + i] = clampf(a * 255.0 + 0.5, 0.0, 255.0).to_u8()
+    } }
+    // Along an edge of the paint below the smudge begins a little earlier, on that paint, where it does not show: where the one ends just as the other begins
+    // both are half there, and together that is not all of it. A thin light line.
+    let had = out.clone()
+    for j in 1..z.h { for i in 1..z.w {
+        let at = j * z.w + i
+        if j + 1 == z.h || i + 1 == z.w || std.f32.abs(below[at - 1] - below[at + 1]) + std.f32.abs(below[at - z.w] - below[at + z.w]) < 0.3 { continue }
+        let top: u8 = 0
+        let x0 = if i > EDGE_UNDER { i - EDGE_UNDER } else { 0 }
+        let y0 = if j > EDGE_UNDER { j - EDGE_UNDER } else { 0 }
+        for y in y0..fmin((j + EDGE_UNDER + 1).to_f32(), z.h.to_f32()).to_u64() { for x in x0..fmin((i + EDGE_UNDER + 1).to_f32(), z.w.to_f32()).to_u64() { if had[y * z.w + x] > top { top = had[y * z.w + x] } } }
+        for y in y0..fmin((j + EDGE_UNDER + 1).to_f32(), z.h.to_f32()).to_u64() { for x in x0..fmin((i + EDGE_UNDER + 1).to_f32(), z.w.to_f32()).to_u64() {
+            let n = y * z.w + x
+            // Never more than there is in the end, and nothing past its own rim.
+            let a = fmin(top.to_f32(), full[n] * 255.0) * veil_step(deep[n] / HOLE_OVER)
+            if a > out[n].to_f32() { out[n] = (a + 0.5).to_u8() }
+        } }
+    } }
+    (out, z, deep)
+}
+/// The outlines of equal strength, the weakest first. As many strengths as there is room for.
+fn veil_tones(a: Vec<u8>, z: Shot, most: u64, tones: u64) -> Vec<VeilTone> { veil_and_tones(a, z, most, tones).0 }
+/// The same, and the picture as soft as it had to become for them.
+fn veil_and_tones(a: Vec<u8>, z: Shot, most: u64, tones: u64) -> (Vec<VeilTone>, Vec<u8>) {
+    let out: Vec<VeilTone> = []
+    if a.len() == 0 || z.bad { return (out, a.clone()) }
+    let top: u8 = 0
+    for e in a { if e > top { top = e } }
+    if top < 3 { return (out, a.clone()) }
+    let m = a.clone()
+    let n = clampf(std.f32.ceil(top.to_f32() / 255.0 * tones.to_f32()), fmin(VEIL_LEAST.to_f32(), tones.to_f32()), tones.to_f32()).to_u64()
+    for turn in 0..10u64 {
+        out = []
+        // Too many points: it gets softer, not angular. Streaks melt into each other before anything has corners.
+        let r = [1u64, 1, 1, 2, 2, 3, 3, 4, 6, 9][turn]
+        let soft = blurred(m, z.w, z.h, r)
+        for i in 0..m.len() { m[i] = clampf(soft[i] + 0.5, 0.0, 255.0).to_u8() }
+        let off: f32 = if turn < 2 { 0.25 } else { 0.4 }
+        let all: u64 = 0
+        for t in 0..n {
+            let at = fmax((t.to_f32() + 0.5) / n.to_f32() * top.to_f32(), 1.0)
+            let g = borders(over_tone(m, z.w, z.h, at), m, Shot { w: z.w, h: z.h }, Tinted {}, 4.0)
+            let one = VeilTone { a: (t.to_f32() + 1.0) / n.to_f32() * top.to_f32() / 255.0 }
+            let from: u64 = 0
+            for e in g.ends {
+                let ring: Vec<P> = []
+                for i in from..e { ring.push(g.p[i]) }
+                from = e
+                let q = ring_path(thin_ring(ring, off), off * 1.6)
+                if q.a.len() < 3 { continue }
+                all += q.a.len()
+                q.map(Mat { a: 1.0 / z.k, d: 1.0 / z.k, e: z.x, f: z.y })
+                one.q.push(move q)
+            }
+            if one.q.len() > 0 { out.push(move one) }
+        }
+        if all <= most { break }
+        if turn > 3 { n = fmax(n.to_f32() * 0.88, fmin(VEIL_LEAST.to_f32(), tones.to_f32())).to_u64() }
+    }
+    (out, m)
+}
+/// The colours of a band painted full. Where there was next to nothing the colour says nothing either: that of the nearest place with paint is taken.
+fn full_stops(v: Vec<(f32, Col)>) -> Vec<(f32, Col)> {
+    let out: Vec<(f32, Col)> = []
+    for i in 0..v.len() {
+        let c = v[i].1
+        if c.a < 0.02 {
+            let far: f32 = 1.0e9
+            for q in v { if q.1.a >= 0.02 && std.f32.abs(q.0 - v[i].0) < far {
+                far = std.f32.abs(q.0 - v[i].0)
+                c = q.1
+            } }
+        }
+        out.push((v[i].0, Col { a: 1.0, ..c }))
+    }
+    out
+}
+/// What is looked at of a smudge, row by row (the outermost first) and along the way: the colours alone. Premultiplied paint comes in; it goes out full, and
+/// where there was next to none it has the colour of the row further in, or of the nearest place along.
+fn full_rows(mut want: Vec<Vec<[f32; 4]>>, rows: u64) {
+    // Of paint that is hardly there the colour is a guess out of a few rounded numbers, and may be any: only where there is a fair part of the most it counts.
+    let top: f32 = 0.0
+    for v in want { for e in v { top = fmax(top, e[3]) } }
+    let least = clampf(top * 0.4, 0.02, 0.15)
+    for side in 0..2u64 { for back in 0..rows {
+        let j = side * rows + rows - 1 - back
+        let n = want[j].len()
+        let ok: Vec<bool> = []
+        for i in 0..n {
+            let a = want[j][i][3]
+            if a > least {
+                for c in 0..3u64 { want[j][i][c] = clampf(want[j][i][c] / a, 0.0, 1.0) }
+                want[j][i][3] = 1.0
+                ok.push(true)
+            } else {
+                if back > 0 { want[j][i] = want[j + 1][i] }
+                ok.push(back > 0 && want[j + 1][i][3] > 0.5)
+            }
+        }
+        // Along the way, from the nearest there is.
+        for i in 0..n { if !ok[i] {
+            let far: u64 = 1
+            while far < n {
+                if i + far < n && ok[i + far] {
+                    want[j][i] = want[j][i + far]
+                    break
+                }
+                if i >= far && ok[i - far] {
+                    want[j][i] = want[j][i - far]
+                    break
+                }
+                far += 1
+            }
+        } }
+    } }
+}
+/// Hangs the mask on the group that was opened before the lines.
+fn AiFile.put_veil(mut w: AiFile, v: Vec<VeilTone>, name: str) {
+    w.mask_open_as(false)
+    // Black all around: outside of the smudge nothing shows.
+    let lo = pt(1.0e9, 1.0e9)
+    let hi = pt(-1.0e9, -1.0e9)
+    for t in v { for q in t.q { for a in q.a {
+        lo = pt(fmin(lo.x, a.p.x), fmin(lo.y, a.p.y))
+        hi = pt(fmax(hi.x, a.p.x), fmax(hi.y, a.p.y))
+    } } }
+    let far = fmax(hi.x - lo.x, hi.y - lo.y) * 0.5 + 40.0
+    let s = AiWay { pre: "%_" }
+    w.box_on(mut s, (lo.x - far).to_f64(), (lo.y - far).to_f64(), (hi.x - lo.x + far * 2.0).to_f64(), (hi.y - lo.y + far * 2.0).to_f64())
+    w.put_way(mut s, (0.0, 0.0, 0.0), 1.0, false)
+    for t in v {
+        let g = clampf(t.a, 0.0, 1.0).to_f64()
+        for q in t.q { w.path_on(mut s, q) }
+        w.put_way(mut s, (g, g, g), 1.0, false)
+    }
+    w.mask_shut_as(name, 0)
+}
+/// What a smudge takes away, in a mask that is open: black that gets stronger step by step. See-through, for more than one may take from the same place.
+fn AiFile.put_gone(mut w: AiFile, v: Vec<VeilTone>) {
+    let s = AiWay { pre: "%_" }
+    let was: f32 = 0.0
+    for t in v {
+        let a = clampf(t.a, 0.0, 1.0)
+        let op = if was >= 0.999 { 0.0 } else { clampf(1.0 - (1.0 - a) / (1.0 - was), 0.0, 1.0) }
+        was = a
+        if op <= 0.0 { continue }
+        for q in t.q { w.path_on(mut s, q) }
+        w.put_way(mut s, (0.0, 0.0, 0.0), op.to_f64(), false)
+    }
+    put_name(mut w.o, "Smudge")
+}
+/// Where to cut a part of a layer so that a smudge that takes paint away is the first of the later half: the middle one of them. .None when there is none
+/// but at the start, where there is nothing it could take from, or in a group of the drawing.
+fn App.take_cut(a: App, j: StrokeJob, l: u64, items: Vec<u64>, from: u64, to: u64, within: bool) -> Option<u64> {
+    let gs = a.nest_of(j, l, items, from, to, [], within).gs
+    let v: Vec<u64> = []
+    for i in from + 1..to {
+        if rubs_out(a.pool[items[i]].sh) || !j.takes(items[i]) { continue }
+        let loose = true
+        for g in gs { if i >= g.0 && i < g.1 { loose = false } }
+        if loose { v.push(i) }
+    }
+    if v.len() == 0 { .None } else { .Some(v[v.len() / 2]) }
+}
+/// How much of what lies below a smudge is taken away, when its own paint is as strong as `own` says in the end (as soft as its mask became, or the two would
+/// not fit). Right at an edge of the paint below it there is hardly any, and past it none: there it goes on as it was, a little way, or that edge would stay
+/// as a dark line.
+fn smear_gone(base: Shot, done: Shot, z: Shot, own: Vec<u8>, deep: Vec<f32>) -> Vec<u8> {
+    let n = z.w * z.h
+    if own.len() != n || deep.len() != n || z.bad { return [] }
+    let r = 0.45 / z.k
+    let below: Vec<f32> = Vec.filled(n, 0.0)
+    let take: Vec<f32> = Vec.filled(n, 0.0)
+    for j in 0..z.h { for i in 0..z.w { if deep[j * z.w + i] > 0.0 {
+        let p = pt(z.x + (i.to_f32() + 0.5) / z.k, z.y + (j.to_f32() + 0.5) / z.k)
+        let b = paint_near(base, p, r)[3]
+        let t = paint_near(done, p, r)[3]
+        let s = own[j * z.w + i].to_f32() / 255.0
+        below[j * z.w + i] = b
+        if b > 0.02 { take[j * z.w + i] = 1.0 - (if s > 0.996 { 1.0 } else { clampf((t - s) / (1.0 - s) / b, 0.0, 1.0) }) }
+    } } }
+    // What is known: where the paint below is as full as anywhere close by.
+    let sure: Vec<bool> = Vec.filled(n, false)
+    let edge: Vec<u64> = []
+    for j in 0..z.h { for i in 0..z.w {
+        let at = j * z.w + i
+        if deep[at] <= 0.0 { continue }
+        let top: f32 = 0.0
+        for y in (if j > 2 { j - 2 } else { 0 })..fmin((j + 3).to_f32(), z.h.to_f32()).to_u64() { for x in (if i > 2 { i - 2 } else { 0 })..fmin((i + 3).to_f32(), z.w.to_f32()).to_u64() { top = fmax(top, below[y * z.w + x]) } }
+        sure[at] = below[at] > 0.02 && below[at] >= top * 0.9
+        if !sure[at] { edge.push(at) }
+    } }
+    for _ in 0..12u64 {
+        let next: Vec<u64> = []
+        let got: Vec<(u64, f32)> = []
+        for at in edge {
+            let i = at % z.w
+            let j = at / z.w
+            let sum: f32 = 0.0
+            let many: f32 = 0.0
+            for q in [(i > 0, at - (if i > 0 { 1 } else { 0 })), (i + 1 < z.w, at + 1), (j > 0, at - (if j > 0 { z.w } else { 0 })), (j + 1 < z.h, at + z.w)] { if q.0 { if sure[q.1] {
+                sum += take[q.1]
+                many += 1.0
+            } } }
+            if many > 0.0 { got.push((at, sum / many)) } else { next.push(at) }
+        }
+        if got.len() == 0 { break }
+        for q in got {
+            take[q.0] = q.1
+            sure[q.0] = true
+        }
+        edge = move next
+    }
+    let out: Vec<u8> = Vec.filled(n, 0)
+    for i in 0..n { if sure[i] { out[i] = clampf(take[i] * veil_step(deep[i] / HOLE_OVER) * 255.0 + 0.5, 0.0, 255.0).to_u8() } }
+    out
+}
+/// Under the lines of a smudge: all of it in one plain colour. A wide line that turns within its own width is folded by Illustrator and has holes there; with
+/// this below it a hole has the colour of the smudge, and not that of the page.
+fn AiFile.put_ground(mut w: AiFile, v: Vec<VeilTone>, bands: Vec<Vec<SmearBand>>) {
+    if v.len() == 0 { return }
+    let c = Col { r: 0.0, g: 0.0, b: 0.0 }
+    let n: f32 = 0.0
+    for b in bands { for e in b { for q in full_stops(e.stops) {
+        c = Col { r: c.r + q.1.r, g: c.g + q.1.g, b: c.b + q.1.b }
+        n += 1.0
+    } } }
+    if n <= 0.0 { return }
+    let s = AiWay {}
+    for q in v[0].q { w.path_on(mut s, q) }
+    w.put_way(mut s, ai_unit(Col { r: c.r / n, g: c.g / n, b: c.b / n }), 1.0, false)
+}

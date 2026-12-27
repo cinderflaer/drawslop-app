@@ -1,0 +1,786 @@
+/// How the paper shows through one stroke, place by place. In the app the middle of a stroke can be closed while its rims are open weave: one share of
+/// bare paper for all of it is wrong nearly everywhere. So the stroke is looked at as it was painted: at every place how much of the paper around it is
+/// bare, and what the paint would be without that. The first gives areas, each with the swatch that is as bare (their specks lie within one another, so no
+/// border shows); the second is what the artwork has to be. The two together make the stroke again, which is worked out here to see how close it comes.
+namespace drawslop
+
+/// A piece of paper as a picture: 255 where it holds paint back most. left: how much of the paint every tone of it keeps, for every share there is a
+/// swatch of, as the swatch shows it.
+pub struct PaperTile { px: Vec<u8> = [], w: u64 = 0, h: u64 = 0, per: f32 = 1.0, left: Vec<Vec<f32>> = [], words: Vec<str> = [], means: Vec<f32> = [], fine: f32 = 1.0, shares: Vec<f32> = [] }
+/// even: the paint without its grain, share: how much of the paper is bare around every pixel, as parts of 255; kind: which swatch lies there.
+pub struct Weave { along: bool = false, w: u64 = 0, h: u64 = 0, lo: P = P {}, k: f32 = 1.0, even: Vec<u8> = [], share: Vec<u8> = [], kind: Vec<u8> = [], m: Mat = Mat {}, mean: f32 = 1.0, faint: f32 = 0.0, plain: bool = false, sift: Sifted = Sifted {}, cut: bool = false }
+/// How many points the areas of one stroke may have.
+const WEAVE_POINTS: u64 = 1100
+
+/// Bare from this share on, halfway to the one before as the eye counts.
+fn PaperTile.steps(t: PaperTile) -> u64 { if t.shares.len() > 0 { t.shares.len() } else { SHARES.len() } }
+fn PaperTile.from(t: PaperTile, i: u64) -> f32 { if t.shares.len() > 0 { share_among(t.shares, i) } else { share_among(SHARES, i) } }
+fn PaperTile.kind_of(t: PaperTile, s: f32) -> u64 { if t.shares.len() > 0 { kind_among(t.shares, s) } else { kind_among(SHARES, s) } }
+fn share_among(v: [f32], i: u64) -> f32 {
+    if i == 0 { return 0.0 }
+    let e = (std.f32.sqrt(v[i - 1]) + std.f32.sqrt(v[i])) * 0.5
+    e * e
+}
+fn kind_among(v: [f32], s: f32) -> u64 {
+    let i: u64 = 0
+    while i + 1 < v.len() && s >= share_among(v, i + 1) { i += 1 }
+    i
+}
+/// How bare paper is told apart in samples of a brush: in fewer steps than it is drawn in, so that there is enough of each.
+const SEEN_SHARES: [f32; 7] = [0.0, 0.03, 0.08, 0.16, 0.3, 0.5, 0.72]
+/// The strongest paint within `r` pixels, across and down. The strongest of a stretch is that of its two halves: so stretches of two, four, eight are had
+/// from one another, sixteen pixels at a time, and any longer one is two of those.
+fn tops_near(a: Vec<u8>, w: u64, h: u64, r: u64) -> Vec<u8> {
+    let run = r * 2 + 1
+    let half: u64 = 1
+    while half * 2 <= run { half = half * 2 }
+    let out: Vec<u8> = Vec.filled(w * h, 0)
+    if w == 0 || h == 0 { return out }
+    // Room for nothing on all sides.
+    let tall = h + r * 2
+    let mid: Vec<u8> = Vec.filled(w * tall + 16, 0)
+    let row: Vec<u8> = Vec.filled(w + r * 2 + half + 32, 0)
+    for y in 0..h {
+        for x in 0..row.len() { row[x] = 0 }
+        for x in 0..w { row[r + x] = a[y * w + x] }
+        tops_grow(mut row, w + r * 2, 1, half)
+        tops_two(row, 0, run - half, w, mut mid, (y + r) * w)
+    }
+    tops_grow(mut mid, w * tall, w, half)
+    tops_two(mid, 0, (run - half) * w, w * h, mut out, 0)
+    out
+}
+/// Every one of the first n becomes the strongest of itself and the ones after it, `half` in all and `apart` from each other. Past the end is nothing.
+fn tops_grow(mut v: Vec<u8>, n: u64, apart: u64, half: u64) {
+    let d: u64 = 1
+    while d < half {
+        let far = d * apart
+        let to = if n > far { n - far } else { 0 }
+        let i: u64 = 0
+        while i + 16 <= to {
+            std.simd.u8x16.load_slice(v, i).max(std.simd.u8x16.load_slice(v, i + far)).store_slice(mut v, i)
+            i += 16
+        }
+        while i < to {
+            if v[i + far] > v[i] { v[i] = v[i + far] }
+            i += 1
+        }
+        d = d * 2
+    }
+}
+/// The stronger of two places, n times.
+fn tops_two(v: Vec<u8>, a: u64, b: u64, n: u64, mut out: Vec<u8>, to: u64) {
+    let i: u64 = 0
+    while i + 16 <= n {
+        std.simd.u8x16.load_slice(v, a + i).max(std.simd.u8x16.load_slice(v, b + i)).store_slice(mut out, to + i)
+        i += 16
+    }
+    while i < n {
+        out[to + i] = if v[b + i] > v[a + i] { v[b + i] } else { v[a + i] }
+        i += 1
+    }
+}
+/// Which part of the paper is counted together, from its deepest places on.
+const DEPTHS: u64 = 24
+/// What samples of a brush on a paper tell about it: how much of the paint every part of the paper keeps, the deepest first, compared to where it keeps
+/// most. One such row for every share of bare paper; where no sample had that, all that is bare keeps `faint` and the rest is whole.
+pub fn paper_rows(v: Vec<Shot>, t: PaperTile, faint: f32) -> Vec<Vec<f32>> { rows_seen(v, t, faint).0 }
+/// And whether the paint cared for this paper at all: some brushes carry their grain with them, and then no place of the paper keeps more than another.
+fn rows_seen(v: Vec<Shot>, t: PaperTile, faint: f32) -> (Vec<Vec<f32>>, bool) {
+    let with: u64 = 0
+    let without: u64 = 0
+    // How deep every tone is.
+    let count: Vec<f32> = Vec.filled(256, 0.0)
+    for e in t.px { count[e.to_u64()] += 1.0 / t.px.len().to_f32() }
+    let deep: Vec<u64> = Vec.filled(256, 0)
+    let sum: f32 = 0.0
+    for i in 0..256u64 {
+        let q = 255 - i
+        deep[q] = fmin((sum + count[q] * 0.5) * DEPTHS.to_f32(), DEPTHS.to_f32() - 1.0).to_u64()
+        sum += count[q]
+    }
+    let rows: Vec<Vec<f32>> = []
+    let many: Vec<Vec<f32>> = []
+    for _ in SEEN_SHARES {
+        rows.push(Vec.filled(DEPTHS, 0.0))
+        many.push(Vec.filled(DEPTHS, 0.0))
+    }
+    for z in v {
+        if z.w == 0 || z.h == 0 { continue }
+        let p = paint_and_paper(z, t.fine)
+        for y in 0..z.h { for x in 0..z.w {
+            let i = y * z.w + x
+            if p.mean[i] < 6.0 { continue }
+            let a = ((z.x + (x.to_f32() + 0.5) / z.k) / t.per).to_u64() % t.w
+            let b = ((z.y + (y.to_f32() + 0.5) / z.k) / t.per).to_u64() % t.h
+            let d = deep[t.px[b * t.w + a].to_u64()]
+            let k = kind_among(SEEN_SHARES, p.share[i])
+            // Only how it differs from what is around it: bristles are no paper.
+            rows[k][d] += fmin(z.px[i * 4 + 3].to_f32() / p.mean[i], 3.0)
+            many[k][d] += 1.0
+        } }
+    }
+    let out: Vec<Vec<f32>> = []
+    for k in 0..SEEN_SHARES.len() {
+        let row: Vec<f32> = []
+        let least: f32 = 1.0e9
+        for d in 0..DEPTHS {
+            least = fmin(least, many[k][d])
+            row.push(rows[k][d] / fmax(many[k][d], 1.0))
+        }
+        // The higher the paper, the more paint: what goes against that is chance.
+        for _ in 0..DEPTHS { for d in 1..DEPTHS { if row[d] < row[d - 1] {
+            let e = (row[d] + row[d - 1]) * 0.5
+            row[d] = e
+            row[d - 1] = e
+        } } }
+        let top = row[DEPTHS - 1]
+        if least >= 40.0 && top > 0.0 && k > 1 { if row[0] > top * 0.985 { without += 1 } else { with += 1 } }
+        if least < 40.0 || top <= 0.0 || row[0] > top * 0.985 {
+            row = []
+            for d in 0..DEPTHS { row.push(if (d.to_f32() + 0.5) / DEPTHS.to_f32() < SEEN_SHARES[k] { faint } else { 1.0 }) }
+        } else { for d in 0..DEPTHS { row[d] = row[d] / top } }
+        // What is barer lets no more paint through anywhere.
+        if k > 0 { for d in 0..DEPTHS { row[d] = fmin(row[d], out[k - 1][d]) } }
+        out.push(move row)
+    }
+    (out, without >= with)
+}
+/// The same for these shares of bare paper: the ones between lie between.
+fn rows_at(v: Vec<Vec<f32>>, shares: [f32]) -> Vec<Vec<f32>> {
+    let all: Vec<Vec<f32>> = []
+    for s in shares {
+        let k: u64 = 0
+        while k + 2 < SEEN_SHARES.len() && SEEN_SHARES[k + 1] <= s { k += 1 }
+        let t = clampf((s - SEEN_SHARES[k]) / (SEEN_SHARES[k + 1] - SEEN_SHARES[k]), 0.0, 1.0)
+        let row: Vec<f32> = []
+        for d in 0..DEPTHS { row.push(mixf(v[k][d], v[k + 1][d], t)) }
+        all.push(move row)
+    }
+    all
+}
+/// How bare the swatches of a paper are, so that each lets about as much less paint through than the one before. With fixed shares some papers lose half
+/// of what is left in one step, and that is a hard edge in the middle of a soft stroke.
+pub fn even_shares(v: Vec<Vec<f32>>) -> Vec<f32> {
+    let keeps: Vec<f32> = []
+    for row in v {
+        let sum: f32 = 0.0
+        for e in row { sum += e / fmax(row.len().to_f32(), 1.0) }
+        keeps.push(sum)
+    }
+    let out: Vec<f32> = [0.0]
+    let last = keeps.len() - 1
+    let low = keeps[last]
+    let first = keeps[0] - fmin(0.03, (keeps[0] - low) * 0.5)
+    let n = clampf(std.f32.ceil((first - low) / KEEP_STEP), 1.0, 14.0)
+    for i in 0..=n.to_u64() {
+        let want = mixf(first, low, i.to_f32() / n)
+        let k: u64 = 0
+        while k + 1 < last && keeps[k + 1] > want { k += 1 }
+        let gap = keeps[k] - keeps[k + 1]
+        let s = mixf(SEEN_SHARES[k], SEEN_SHARES[k + 1], if gap > 0.0001 { clampf((keeps[k] - want) / gap, 0.0, 1.0) } else { 1.0 })
+        // Whole parts of a hundred: that is what they are called by, and no two by one name.
+        s = std.f32.round(s * 100.0) / 100.0
+        if s > out[out.len() - 1] + 0.005 { out.push(s) }
+    }
+    if out.len() < 2 { out.push(SEEN_SHARES[last]) }
+    out
+}
+/// How much less paint a swatch lets through than the one before.
+const KEEP_STEP: f32 = 0.06
+pub fn paper_keeps(v: Vec<Shot>, t: PaperTile, faint: f32) -> Vec<Vec<f32>> { rows_at(paper_rows(v, t, faint), SHARES) }
+/// Such a row in at most three steps: how much of the paper, from its deepest places on, keeps how much. The widest step first.
+pub fn keep_steps(row: Vec<f32>) -> Vec<(f32, f32)> {
+    let low = row[0]
+    let out: Vec<(f32, f32)> = []
+    if low > 0.985 { return out }
+    let ends: Vec<u64> = []
+    for i in 0..3u64 {
+        // Where it falls below the first, the middle and the last third.
+        let at = 1.0 - (1.0 - low) * (i.to_f32() * 2.0 + 1.0) / 6.0
+        let n: u64 = 0
+        while n < row.len() && row[n] < at { n += 1 }
+        ends.push(n)
+    }
+    for i in 0..3u64 {
+        let from = if i < 2 { ends[i + 1] } else { 0 }
+        if ends[i] <= from { continue }
+        let sum: f32 = 0.0
+        for d in from..ends[i] { sum += row[d] / (ends[i] - from).to_f32() }
+        out.push((ends[i].to_f32() / row.len().to_f32(), sum))
+    }
+    out
+}
+fn smoothed(v: Vec<u8>, w: u64, h: u64, r: u64) -> Vec<f32> { smoothed_on(blurred(v, w, h, r), w, h, r) }
+/// The second half of it, for what was blurred over `r` already.
+fn smoothed_on(v: Vec<f32>, w: u64, h: u64, r: u64) -> Vec<f32> {
+    let once: Vec<u8> = Vec.filled(v.len(), 0)
+    for i in 0..v.len() { once[i] = clampf(v[i] + 0.5, 0.0, 255.0).to_u8() }
+    blurred(once, w, h, fmax(r.to_f32() * 0.6, 1.0).to_u64())
+}
+/// The strength of the paint around every pixel, and the share of the paper there that is bare.
+struct Around { mean: Vec<f32> = [], share: Vec<f32> = [] }
+fn paint_and_paper(z: Shot, fine: f32) -> Around {
+    let a = alpha_of(z)
+    // As far as the paper takes to repeat a thread or a speck, and a little more.
+    let r = clampf(std.f32.round(fine * 5.0 * z.k), 3.0, 16.0).to_u64()
+    let tops = tops_near(a, z.w, z.h, r)
+    let most: u8 = 0
+    for e in a { if e > most { most = e } }
+    let least = fmax(most.to_f32() * 0.08, 5.0)
+    let on: Vec<u8> = Vec.filled(a.len(), 0)
+    let paint: Vec<u8> = Vec.filled(a.len(), 0)
+    for i in 0..a.len() { if tops[i].to_f32() >= least {
+        on[i] = 255
+        paint[i] = a[i]
+    } }
+    let all = blurred(on, z.w, z.h, r)
+    let full = blurred(paint, z.w, z.h, r)
+    // How far the paint falls short of what there is around it: on the whole that is just the share that is bare, where it is there or not; and where a
+    // weave only shows faintly it is a little. A rim where all of it runs thin does not count.
+    let bare: Vec<u8> = []
+    for i in 0..a.len() {
+        let v = if on[i] > 0 { a[i].to_f32() * all[i] / fmax(full[i] * 255.0, 1.0) } else { 1.0 }
+        bare.push(clampf((1.0 - v) * 255.0, 0.0, 255.0).to_u8())
+    }
+    // Twice, so that no squares show.
+    let open = smoothed(bare, z.w, z.h, r)
+    let near = smoothed_on(all, z.w, z.h, r)
+    let wide = blurred(on, z.w, z.h, r * 3)
+    let far = blurred(bare, z.w, z.h, r * 3)
+    let o = Around {}
+    for i in 0..a.len() {
+        o.mean.push(if on[i] > 0 && all[i] > 1.0 { full[i] / all[i] * 255.0 } else { 0.0 })
+        o.share.push(if near[i] > 24.0 { open[i] / near[i] } else { if wide[i] > 3.0 { far[i] / wide[i] } else { 0.0 } })
+    }
+    o
+}
+/// How much paler a stroke may get for its grain.
+const PALER: f32 = 1.03
+/// Takes a stroke apart in paint and paper. `m`: from the swatch to the canvas.
+pub fn weave_of(z: Shot, t: PaperTile, m: Mat) -> Weave {
+    let n = z.w * z.h
+    let o = Weave { w: z.w, h: z.h, lo: pt(z.x, z.y), k: z.k, m: m }
+    let v = paint_and_paper(z, t.fine)
+    let solid: f32 = 0.0
+    for i in 0..n { solid = fmax(solid, z.px[i * 4 + 3].to_f32()) }
+    let sum: f32 = 0.0
+    let got: f32 = 0.0
+    for i in 0..n {
+        let s = v.share[i]
+        let k = t.kind_of(s)
+        // Never so bare that solid paint would not be enough any more to make it as strong as it was. But a hair paler is seen by nobody, and a
+        // patch without any grain amid grain by everybody: what has a little keeps the faintest there is.
+        while k > 1 && v.mean[i] > t.means[k] * solid * PALER {
+            k -= 1
+            s = t.from(k + 1) - 0.004
+        }
+        o.share.push(clampf(s * 255.0, 0.0, 255.0).to_u8())
+        o.kind.push(k.to_u8())
+        // As strong as it was on the whole, when that much of it is taken away again.
+        let e = fmin(v.mean[i] / fmax(t.means[k], 0.05), 255.0)
+        o.even.push(e.to_u8())
+        sum += e
+        got += e * t.means[k]
+    }
+    o.mean = if sum > 0.0 { clampf(got / sum, 0.05, 1.0) } else { 1.0 }
+    o
+}
+/// How much of this paint is left in `z` around every spot.
+fn keeps_of(z: Shot, paint: Vec<u8>, fine: f32) -> Vec<f32> {
+    let r = clampf(std.f32.round(fine * 5.0 * z.k), 3.0, 16.0).to_u64()
+    let a = alpha_of(z)
+    // Slowly from one strength to the next, without squares; where there is nothing near, as it is further on.
+    let with_it = smoothed(a, z.w, z.h, r * 2)
+    let without = smoothed(paint, z.w, z.h, r * 2)
+    let far_with = blurred(a, z.w, z.h, r * 5)
+    let far_without = blurred(paint, z.w, z.h, r * 5)
+    let out: Vec<f32> = Vec.with_capacity(a.len())
+    for i in 0..a.len() {
+        let e = clampf(without[i] / 12.0, 0.0, 1.0)
+        out.push(mixf(if far_without[i] > 0.3 { far_with[i] / far_without[i] } else { 1.0 }, with_it[i] / fmax(without[i], 0.01), e))
+    }
+    out
+}
+/// The same for a stroke that was also painted without its paper, `b`. Then its bristles need not be told from the paper: what is thin in both is theirs,
+/// and stays in the paint as fine as it is; the paper is what the one has less than the other.
+pub fn weave_from(z: Shot, b: Shot, t: PaperTile, m: Mat) -> Weave {
+    let o = Weave { w: z.w, h: z.h, lo: pt(z.x, z.y), k: z.k, m: m, plain: true, even: alpha_of(b) }
+    let v = keeps_of(z, o.even, t.fine)
+    let barest = t.means[t.means.len() - 1]
+    let sum: f32 = 0.0
+    let got: f32 = 0.0
+    for i in 0..v.len() {
+        let keeps = v[i]
+        let s = t.share_that_keeps(keeps)
+        let k = t.kind_of(s)
+        o.share.push(clampf(s * 255.0, 0.0, 255.0).to_u8())
+        o.kind.push(k.to_u8())
+        sum += o.even[i].to_f32()
+        got += o.even[i].to_f32() * t.means[k]
+        // Barer than the barest swatch: only paler paint can make up for that, and then it is a grey haze and no specks any more.
+        if keeps < barest * 0.85 { o.faint += o.even[i].to_f32() }
+    }
+    o.mean = if sum > 0.0 { clampf(got / sum, 0.05, 1.0) } else { 1.0 }
+    o.faint = o.faint / fmax(sum, 1.0)
+    o
+}
+/// How near to the first swatch paint has to be to go without any grain, as a part of how much that takes: an island of bare paint amid grain is seen
+/// at once, and makes all around it paler, as the whole has to be as dark as it was.
+const NO_GRAIN: f32 = 0.12
+/// From how much paint is kept to the share of bare paper, without steps: halfway between two swatches it is on the border of the two.
+fn PaperTile.share_that_keeps(t: PaperTile, keeps: f32) -> f32 {
+    let last = t.steps() - 1
+    let above: f32 = 1.0
+    for k in 1..=last {
+        // Hardly anything is too little to leave a patch without grain amid grain.
+        let edge = if k == 1 { 1.0 - (1.0 - t.means[1]) * NO_GRAIN } else { (t.means[k - 1] + t.means[k]) * 0.5 }
+        if keeps >= edge { return mixf(t.from(k), t.from(k - 1), clampf((keeps - edge) / fmax(above - edge, 0.0001), 0.0, 0.98)) }
+        above = edge
+    }
+    t.from(last) + 0.1
+}
+/// How much of the paint is left at a spot of the canvas.
+fn Weave.left(o: Weave, t: PaperTile, p: P) -> f32 {
+    let x = (p.x - o.lo.x) * o.k
+    let y = (p.y - o.lo.y) * o.k
+    if x < 0.0 || y < 0.0 || x >= o.w.to_f32() || y >= o.h.to_f32() { return 1.0 }
+    let k = o.kind[y.to_u64() * o.w + x.to_u64()].to_u64()
+    if k == 0 { return 1.0 }
+    let det = o.m.a * o.m.d - o.m.b * o.m.c
+    if std.f32.abs(det) < 1.0e-12 { return 1.0 }
+    let e = p.x - o.m.e
+    let f = p.y - o.m.f
+    let u = (o.m.d * e - o.m.c * f) / det / t.per
+    let v = (o.m.a * f - o.m.b * e) / det / t.per
+    let w = t.w.to_f32()
+    let h = t.h.to_f32()
+    let i = fmin(u - std.f32.floor(u / w) * w, w - 1.0).to_u64()
+    let j = fmin(v - std.f32.floor(v / h) * h, h - 1.0).to_u64()
+    t.left[k][t.px[j * t.w + i].to_u64()]
+}
+/// How strong the paint is in every pixel of `z` without its grain; nothing where it is so thin that nobody misses it. A rim where little of it is left on
+/// its paper counts as painted.
+fn Weave.around(o: Weave, t: PaperTile, z: Seen) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(z.w * z.h, 0)
+    let top: u8 = 0
+    for e in o.even { if e > top { top = e } }
+    for y in 0..z.h { for x in 0..z.w {
+        let u = (z.lo.x + (x.to_f32() + 0.5) / z.k - o.lo.x) * o.k
+        let v = (z.lo.y + (y.to_f32() + 0.5) / z.k - o.lo.y) * o.k
+        if u < 0.0 || v < 0.0 || u >= o.w.to_f32() || v >= o.h.to_f32() { continue }
+        let i = v.to_u64() * o.w + u.to_u64()
+        if o.even[i].to_f32() * t.means[o.kind[i].to_u64()] > top.to_f32() * 0.2 { out[y * z.w + x] = o.even[i] }
+    } }
+    out
+}
+/// How much of the paint is left in every pixel of a picture that lies like `z`: four looks at each. The paper lies still, so all artwork that is tried for
+/// a stroke shares it.
+struct Sifted { w: u64 = 0, h: u64 = 0, lo: P = P {}, k: f32 = 1.0, v: Vec<f32> = [] }
+fn Weave.kept_in(o: Weave, t: PaperTile, z: Seen) -> Sifted {
+    let v: Vec<f32> = Vec.filled(z.w * z.h, 1.0)
+    for y in 0..z.h { for x in 0..z.w {
+        let sum: f32 = 0.0
+        for q in 0..4u64 { sum += o.left(t, pt(z.lo.x + (x.to_f32() + 0.25 + (q % 2).to_f32() * 0.5) / z.k, z.lo.y + (y.to_f32() + 0.25 + (q / 2).to_f32() * 0.5) / z.k)) * 0.25 }
+        v[y * z.w + x] = sum
+    } }
+    Sifted { w: z.w, h: z.h, lo: z.lo, k: z.k, v: move v }
+}
+/// What a picture becomes when the paper is taken out of it.
+fn Weave.through(o: Weave, t: PaperTile, z: Seen) -> Seen { if o.sift.fits(z) { o.sift.through(z) } else { o.kept_in(t, z).through(z) } }
+/// Whether it was made for a picture that lies just so.
+fn Sifted.fits(o: Sifted, z: Seen) -> bool { o.v.len() > 0 && o.w == z.w && o.h == z.h && o.k == z.k && o.lo.x == z.lo.x && o.lo.y == z.lo.y }
+fn Sifted.through(o: Sifted, z: Seen) -> Seen {
+    let out = z.clone()
+    for y in 0..z.h { for x in 0..z.w {
+        let i = y * z.w + x
+        if z.a[i] == 0 { continue }
+        let sum = o.v[i]
+        out.a[i] = (z.a[i].to_f32() * sum + 0.5).to_u8()
+        for c in 0..3u64 { out.c[c][i] = clampf(z.c[c][i].to_f32() * sum + 255.0 * z.ground * (1.0 - sum) + 0.5, 0.0, 255.0).to_u8() }
+    } }
+    out
+}
+fn Weave.even_at(o: Weave, u: f32, v: f32) -> f32 {
+    let x = clampf(u, 0.0, fmax(o.w.to_f32() - 1.001, 0.0))
+    let y = clampf(v, 0.0, fmax(o.h.to_f32() - 1.001, 0.0))
+    let i = y.to_u64() * o.w + x.to_u64()
+    let right = if o.w > 1 { 1 } else { 0u64 }
+    let down = if o.h > 1 { o.w } else { 0 }
+    let fx = x - std.f32.floor(x)
+    mixf(mixf(o.even[i].to_f32(), o.even[i + right].to_f32(), fx), mixf(o.even[i + down].to_f32(), o.even[i + down + right].to_f32(), fx), y - std.f32.floor(y))
+}
+/// The picture of a stroke, with how much of the paint its paper leaves around every pixel instead of its red, and where there is any instead of green:
+/// so that both are laid straight along with it. Blue is the stroke as it is on its paper, when the paint itself was seen without it.
+fn Weave.with_paper(o: Weave, t: PaperTile, z: Shot) -> Shot {
+    let out = z.clone()
+    for y in 0..z.h { for x in 0..z.w {
+        let i = (y * z.w + x) * 4
+        let u = (z.x + (x.to_f32() + 0.5) / z.k - o.lo.x) * o.k
+        let v = (z.y + (y.to_f32() + 0.5) / z.k - o.lo.y) * o.k
+        let at = if u < 0.0 || v < 0.0 || u >= o.w.to_f32() || v >= o.h.to_f32() { o.kind.len() } else { v.to_u64() * o.w + u.to_u64() }
+        let is_on = at < o.kind.len() && o.even[at] > 0
+        out.px[i] = if is_on { clampf(t.means[o.kind[at].to_u64()] * 255.0, 1.0, 255.0).to_u8() } else { 0 }
+        out.px[i + 1] = if is_on { 255 } else { 0 }
+        out.px[i + 2] = 0
+        // Between four spots of it, as this picture may be the larger one.
+        if o.plain { out.px[i + 2] = z.px[i + 3] }
+        if o.plain { out.px[i + 3] = (o.even_at(u - 0.5, v - 0.5) + 0.5).to_u8() }
+    } }
+    out
+}
+/// The paint of a stroke that lies straight, without the grain of its paper: the mean along it, `far` pixels to both sides, so that every bristle stays
+/// where it is; and as strong as it has to be for its paper to take that part away.
+pub fn even_paint(u: Shot, far: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(u.w * u.h, 0)
+    // Whole numbers, far below what a number with a point holds exactly.
+    let paint: Vec<f32> = Vec.filled(u.w + 1, 0.0)
+    let left: Vec<f32> = Vec.filled(u.w + 1, 0.0)
+    let n: Vec<f32> = Vec.filled(u.w + 1, 0.0)
+    for y in 0..u.h {
+        let of_paint: f32 = 0.0
+        let of_left: f32 = 0.0
+        let of_n: f32 = 0.0
+        for x in 0..u.w {
+            let i = (y * u.w + x) * 4
+            if u.px[i + 1] > 127 {
+                of_paint += u.px[i + 3].to_f32()
+                of_left += u.px[i].to_f32()
+                of_n += 1.0
+            }
+            paint[x + 1] = of_paint
+            left[x + 1] = of_left
+            n[x + 1] = of_n
+        }
+        // Nothing in the whole row.
+        if of_n < 1.0 { continue }
+        for x in 0..u.w {
+            if u.px[(y * u.w + x) * 4 + 1] < 128 { continue }
+            let a = if x > far { x - far } else { 0 }
+            let b = if x + far + 1 < u.w { x + far + 1 } else { u.w }
+            if n[b] - n[a] < 1.0 { continue }
+            out[y * u.w + x] = clampf((paint[b] - paint[a]) * 255.0 / fmax(left[b] - left[a], 1.0) + 0.5, 0.0, 255.0).to_u8()
+        }
+    }
+    out
+}
+/// The paint of a stroke that lies straight, seen without its paper, with the streaks its paper brings out: bristles that press a little harder leave more
+/// on paper, and without paper nothing tells them apart. Along the line, `far` pixels to both sides, there is so much paint on paper, and so much is left of
+/// this paint by its swatch: only what these differ goes into the paint, so everything else in it stays as fine as it is.
+pub fn streaked_paint(u: Shot, far: u64) -> Vec<u8> {
+    let w = u.w + 1
+    let on: Vec<f32> = Vec.filled(w * u.h, 0.0)
+    let left: Vec<f32> = Vec.filled(w * u.h, 0.0)
+    for y in 0..u.h { for x in 0..u.w {
+        let i = (y * u.w + x) * 4
+        let to = y * w + x + 1
+        let there = u.px[i + 1] > 127
+        on[to] = on[to - 1] + (if there { u.px[i + 2].to_f32() } else { 0.0 })
+        left[to] = left[to - 1] + (if there { u.px[i + 3].to_f32() * u.px[i].to_f32() / 255.0 } else { 0.0 })
+    } }
+    let out: Vec<u8> = Vec.filled(u.w * u.h, 0)
+    for y in 0..u.h { for x in 0..u.w {
+        let i = (y * u.w + x) * 4
+        if u.px[i + 3] == 0 { continue }
+        let a = if x > far { x - far } else { 0 }
+        let b = fmin((x + far + 1).to_f32(), u.w.to_f32()).to_u64()
+        // Together with the rows next to it, half as much: one row alone is as rough as the paper.
+        let p = (on[y * w + b] - on[y * w + a]) * 2.0
+        let q = (left[y * w + b] - left[y * w + a]) * 2.0
+        if y > 0 {
+            p += on[(y - 1) * w + b] - on[(y - 1) * w + a]
+            q += left[(y - 1) * w + b] - left[(y - 1) * w + a]
+        }
+        if y + 1 < u.h {
+            p += on[(y + 1) * w + b] - on[(y + 1) * w + a]
+            q += left[(y + 1) * w + b] - left[(y + 1) * w + a]
+        }
+        let part = if q > (b - a).to_f32() * 4.0 { clampf(p / q, 0.3, 1.8) } else { 1.0 }
+        out[y * u.w + x] = clampf(u.px[i + 3].to_f32() * part + 0.5, 0.0, 255.0).to_u8()
+    } }
+    out
+}
+/// The areas for the mask: where the paper is this bare or more, from the most closed to the barest, each laid over the one before.
+pub fn Weave.areas(o: Weave, t: PaperTile) -> Vec<(str, Vec<Path>)> {
+    // Shares change slowly: a coarse picture of them has all there is.
+    let f = clampf(1.0 / fmax(t.fine * 1.8 * o.k, 0.01), 0.05, 1.0)
+    let w = fmax(std.f32.round(o.w.to_f32() * f), 2.0).to_u64()
+    let h = fmax(std.f32.round(o.h.to_f32() * f), 2.0).to_u64()
+    let v = shrink(o.share, o.w, o.h, w, h)
+    let kx = o.w.to_f32() / w.to_f32() / o.k
+    let ky = o.h.to_f32() / h.to_f32() / o.k
+    let out: Vec<(str, Vec<Path>)> = []
+    let tol: f32 = 0.4
+    let least: f32 = 8.0
+    for _ in 0..6u64 {
+        out = []
+        let points: u64 = 0
+        for i in 1..t.steps() {
+            let r = borders(over_tone(v, w, h, fmax(t.from(i) * 255.0, 1.0)), v, Shot { w: w, h: h }, Tinted {}, least)
+            let q: Vec<Path> = []
+            let from: u64 = 0
+            for e in r.ends {
+                let ring: Vec<P> = []
+                for n in from..e { ring.push(pt(o.lo.x + r.p[n].x * kx, o.lo.y + r.p[n].y * ky)) }
+                from = e
+                // Bent, not in straight pieces: corners show where two strengths of grain meet.
+                let line = ring_path(thin_ring(ring, tol * kx * 0.3), tol * kx)
+                if line.a.len() < 3 { continue }
+                points += line.a.len()
+                q.push(move line)
+            }
+            if q.len() > 0 { out.push((t.words[i].clone(), move q)) }
+        }
+        if points <= WEAVE_POINTS { break }
+        tol = tol * 1.5
+        least = least * 1.8
+    }
+    // Where the stroke is not there at all, whatever its brush does: black, over all of it. And so is all beyond what was looked at.
+    let none: Vec<Path> = []
+    if o.cut {
+        let r = borders(over_tone(v, w, h, 249.0), v, Shot { w: w, h: h }, Tinted {}, 4.0)
+        let from: u64 = 0
+        for e in r.ends {
+            let ring: Vec<P> = []
+            for n in from..e { ring.push(pt(o.lo.x + r.p[n].x * kx, o.lo.y + r.p[n].y * ky)) }
+            from = e
+            let line = ring_path(thin_ring(ring, 0.12 * kx), 0.4 * kx)
+            if line.a.len() >= 3 { none.push(move line) }
+        }
+    }
+    // Each lies over the one before, and a swatch is drawn dot by dot also where it is covered: ten of them deep that is slow. So each has a hole where
+    // the one after the next begins; the next one lies over the rim of that.
+    for i in 0..out.len() { if i + 2 < out.len() { for q in out[i + 2].1.clone() { out[i].1.push(q.clone()) } } }
+    if o.cut {
+        let all: Vec<(str, Vec<Path>)> = [("", [poly_path([o.lo, pt(o.lo.x + o.w.to_f32() / o.k, o.lo.y), pt(o.lo.x + o.w.to_f32() / o.k, o.lo.y + o.h.to_f32() / o.k), pt(o.lo.x, o.lo.y + o.h.to_f32() / o.k)])])]
+        for e in out { all.push(e.clone()) }
+        out = move all
+        if none.len() > 0 { out.push((SHOWS_NOTHING.clone(), move none)) }
+    }
+    out
+}
+/// The name of a tone in a mask that shows nothing.
+const SHOWS_NOTHING: str = "=0"
+/// How many strokes are painted for that before they are worked out, all at once.
+const WEAVES_TOGETHER: u64 = 24
+/// How close to look at a stroke to see its paper; .None when it is too large for that, or too fine.
+fn weave_look(size: P, fine: f32, at_most: f32) -> Option<f32> {
+    let k = fmin(1.0 / fmax(fine, 0.01), at_most)
+    let most = fmin(2000.0 / fmax(fmax(size.x, size.y), 1.0), std.f32.sqrt(3000000.0 / fmax(size.x * size.y, 1.0)))
+    // Threads and specks are some six times as wide as the finest there is in the paper: they have to be more than two pixels.
+    if most * fine < 0.4 && most < 0.8 { return .None }
+    .Some(fmin(k, most))
+}
+/// A stroke by itself where it lies, close enough to see its paper.
+fn weave_ask(s: Shape, q: Path, fine: f32, at_most: f32) -> Option<Asked> {
+    let r = paint_run(q, s.brush)
+    if r.len() == 0 { return .None }
+    let lo = r[0].p
+    let hi = r[0].p
+    for e in r {
+        let far = e.h * 1.6 + 3.0
+        lo = pt(fmin(lo.x, e.p.x - far), fmin(lo.y, e.p.y - far))
+        hi = pt(fmax(hi.x, e.p.x + far), fmax(hi.y, e.p.y + far))
+    }
+    let k = weave_look(hi.sub(lo), fine, at_most) ?? return .None
+    .Some(Asked { s: Shape { paths: [q.clone()], fill: false, stroke: true, atop: false, area: [], own: [], bit: false, wipe: false, brush: Brush { dab: Dab { blend: 0, ..s.brush.dab }, ..s.brush }, ..s.clone() }, lo: lo, hi: hi, k: k })
+}
+/// The same without its paper; .None when it can not be had without.
+fn weave_ask_plain(s: Shape, q: Path, fine: f32, at_most: f32) -> Option<Asked> {
+    if s.brush.mode != MODE_DAB { return .None }
+    weave_ask(Shape { brush: Brush { dab: Dab { main: Tip { grain: 0, ..s.brush.dab.main }, ..s.brush.dab }, ..s.brush }, ..s.clone() }, q, fine, at_most)
+}
+/// Takes a stroke apart by one picture or by two.
+fn weave_told(z: Shot, plain: Option<Shot>, t: PaperTile, m: Mat) -> Weave {
+    if plain is .Some(b) { if b.w == z.w && b.h == z.h { return weave_from(z, b, t, m) } }
+    weave_of(z, t, m)
+}
+/// From how strong a brush is without its paper, pressed firmly, all that is lighter in its strokes can be left to its paper. Washes never get there.
+const FIRM_LEAST: f32 = 0.7
+/// Looks which brushes on paper are as good as solid when they are pressed firmly: one small picture of each.
+fn App.firm_kinds(mut a: App, mut j: StrokeJob) needs { Host, std.tasks.Tasks } {
+    let asks: Vec<Asked> = []
+    let of: Vec<(u64, Vec<R>, Vec<R>)> = []
+    for i in 0..j.kinds.len() {
+        let k = j.kinds[i].clone()
+        if !k.paper.weaves() || k.marks || k.how != LIVE_ART || k.b.mode != MODE_DAB || k.b.dab.tool != 0 { continue }
+        let b = sample_brush(k.b)
+        b.dab.main.grain = 0
+        let line = Path { a: [Anchor { f: 1.0, t: k.lean, ..corner_at(pt(0.0, 0.0)) }, Anchor { f: 1.0, t: k.lean, ..corner_at(pt(b.size * 3.0, 0.0)) }] }
+        let r = paint_run(line, b)
+        if r.len() < 2 { continue }
+        let far = b.size * 1.5 + 2.0
+        asks.push(Asked { s: Shape { paths: [line], brush: b, seed: 0.37 }, lo: pt(0.0 - far, 0.0 - far), hi: pt(b.size * 3.0 + far, far), k: clampf(60.0 / fmax(b.size, 0.01), 0.05, 20.0) })
+        // On its paper as it is mostly pressed, slanting, so that no thread of the paper goes along with it.
+        let on = sample_brush(k.b)
+        let slant = pt(0.891, 0.454)
+        let q = Path { a: [Anchor { f: k.force, t: k.lean, ..corner_at(pt(0.0, 0.0)) }, Anchor { f: k.force, t: k.lean, ..corner_at(slant.mul(b.size * 4.0)) }] }
+        let w = paint_run(q, on)
+        asks.push(Asked { s: Shape { paths: [q], brush: on, seed: 0.37 }, lo: pt(0.0 - far, 0.0 - far), hi: slant.mul(b.size * 4.0).add(pt(far, far)), k: clampf(60.0 / fmax(b.size, 0.01), 0.05, 20.0) })
+        of.push((i, move r, move w))
+    }
+    if asks.len() == 0 { return }
+    let zs = a.samples(asks)
+    for n in 0..of.len() { if zs[n * 2] is .Some(z) {
+        let i = of[n].0
+        let solid = cover_along(z, of[n].1)
+        let lines = if zs[n * 2 + 1] is .Some(y) { streaks_in(y, of[n].2) } else { 0.0 }
+        j.own_told = "${j.own_told}B $i solid $solid streaks $lines clean ${j.kinds[i].paper.clean} ${j.kinds[i].name}\n"
+        if solid < FIRM_LEAST { continue }
+        j.kinds[i].firm = true
+        j.kinds[i].passes = 1
+        // Bristles that leave lines along strokes as light as these: its artwork has them, and the paper only the rest. Pressed firmly they close up.
+        j.kinds[i].lined = lines > STREAKS_FROM && !j.kinds[i].paper.clean
+        if !j.kinds[i].lined { j.kinds[i].force = 1.0 }
+    } }
+}
+/// What the quick export made of the strokes, in one line; it says so loudly when brushes on paper ended up without any.
+fn StrokeJob.quick_count(j: StrokeJob) -> str {
+    let firm: u64 = 0
+    let paper: u64 = 0
+    let with: u64 = 0
+    for q in j.mixed { if j.of.lookup(q.1) is .Some(i) {
+        if j.kinds[i].firm { firm += 1 }
+        if j.kinds[i].paper.on() { paper += 1 }
+        if j.weaves.contains(way_key(q.1, 0)) { with += 1 }
+    } }
+    let lost = firm > 0 && with < firm / 2
+    "QUICK strokes ${j.mixed.len()} on paper $paper firm $firm with a swatch of their own $with${if lost { " !!! STROKES WITHOUT THEIR GRAIN !!!" } else { "" }}\n"
+}
+/// From how much the lines along a stroke differ from those next to them, against how strong it is, they are bristles.
+const STREAKS_FROM: f32 = 0.24
+fn streaks_in(z: Shot, r: Vec<R>) -> f32 {
+    if r.len() < 2 || z.w == 0 { return 0.0 }
+    let a = r[0].p
+    let d = r[r.len() - 1].p.sub(a).unit()
+    let len = r[r.len() - 1].p.dist(a)
+    let half = r[r.len() / 2].h * 0.65
+    let n = clampf(half * 2.0 * z.k, 4.0, 200.0).to_u64()
+    let sum: Vec<f32> = Vec.filled(n, 0.0)
+    let many: Vec<f32> = Vec.filled(n, 0.0)
+    for y in 0..z.h { for x in 0..z.w {
+        let p = pt(z.x + (x.to_f32() + 0.5) / z.k - a.x, z.y + (y.to_f32() + 0.5) / z.k - a.y)
+        let s = p.x * d.x + p.y * d.y
+        let t = p.y * d.x - p.x * d.y
+        if s < len * 0.15 || s > len * 0.85 || t <= 0.0 - half || t >= half { continue }
+        let i = fmin((t + half) / (half * 2.0) * n.to_f32(), n.to_f32() - 1.0).to_u64()
+        sum[i] += z.px[(y * z.w + x) * 4 + 3].to_f32()
+        many[i] += 1.0
+    } }
+    let mean: f32 = 0.0
+    for i in 0..n {
+        sum[i] = sum[i] / fmax(many[i], 1.0)
+        mean += sum[i] / n.to_f32()
+    }
+    // Against the two beside each: that a stroke is stronger in its middle and runs thin at its rims is no bristle, and an even slope counts for nothing.
+    let off: f32 = 0.0
+    let step = n / 30 + 1
+    for i in step..n - step {
+        let e = sum[i] - (sum[i - step] + sum[i + step]) * 0.5
+        off += e * e / (n - step * 2).to_f32()
+    }
+    std.f32.sqrt(off) / fmax(mean, 1.0)
+}
+/// The paper of a stroke whose brush is solid by itself: as bare everywhere as it takes to make of that what the stroke is there. And by how much its
+/// strength has to go down, when even where it is firmest it is lighter than the barest swatch; and how much ink it has.
+fn weave_firm(z: Shot, l: SharedLook, t: PaperTile, m: Mat) -> (Weave, f32, f32) {
+    let real = seen_shot(z)
+    let got = shared_seen(real, l, l.r)
+    let v = keeps_of(shot_of(real), got.a, t.fine)
+    let some: Vec<f32> = []
+    let want: f32 = 0.0
+    for i in 0..v.len() {
+        if got.a[i] > 40 { some.push(v[i]) }
+        want += real.a[i].to_f32()
+    }
+    let barest = t.means[t.means.len() - 1]
+    let paler = if some.len() > 0 { clampf(barest / fmax(rank_at(some, 0.9), 0.01), 1.0, 8.0) } else { 1.0 }
+    let o = Weave { w: real.w, h: real.h, lo: real.lo, k: real.k, m: m, plain: true, even: got.a.clone(), cut: true }
+    for e in v {
+        // Hardly any of it left: the brush is wider there than the stroke was.
+        if e < CUT_BELOW {
+            o.share.push(255)
+            o.kind.push((t.steps() - 1).to_u8())
+            continue
+        }
+        let s = fmin(t.share_that_keeps(e * paler), 0.96)
+        o.share.push(clampf(s * 255.0, 0.0, 244.0).to_u8())
+        o.kind.push(t.kind_of(s).to_u8())
+    }
+    (o, paler, want / 255.0 / fmax(real.k * real.k, 0.000001))
+}
+/// Where less than this of a solid brush is left there is no stroke at all.
+const CUT_BELOW: f32 = 0.05
+/// The strengths of a picture as a picture again.
+fn shot_of(e: Seen) -> Shot {
+    let o = Shot { w: e.w, h: e.h, x: e.lo.x, y: e.lo.y, k: e.k, px: Vec.filled(e.w * e.h * 4, 0) }
+    for i in 0..e.a.len() { o.px[i * 4 + 3] = e.a[i] }
+    o
+}
+/// Measures the paper under the next few strokes that have none of their own artwork or keep the shared brush; false when all are done.
+fn App.weave_step(mut a: App, mut j: StrokeJob) -> bool needs { Host, std.tasks.Tasks } {
+    let v: Vec<(u64, Shot, PaperTile, Mat, Option<Shot>, Option<SharedLook>)> = []
+    let cost: Vec<u64> = []
+    let asks: Vec<Asked> = []
+    let of: Vec<(u64, u64, u64, u64, bool)> = []
+    let size: u64 = 0
+    let room = at_once(EASEL_BYTES)
+    j.few_weaves.begin()
+    while j.weave_at < j.mixed.len() && asks.len() < WEAVES_TOGETHER && of.len() < j.few_weaves.n && size < room {
+        let id = j.mixed[j.weave_at].1
+        j.weave_at += 1
+        if j.own_pens.contains(id) { continue }
+        let i = j.of.lookup(id) ?? continue
+        if !j.kinds[i].paper.weaves() { continue }
+        let s = a.pool[id].sh.clone()
+        for n in 0..s.paths.len() {
+            if j.weaves.contains(way_key(id, n)) { continue }
+            if weave_ask(s, s.paths[n], j.kinds[i].paper.fine, a.look_most(id)) is .Some(q) {
+                if j.kinds[i].firm { q.k = fmin(q.k, 1.0) }
+                size += q.bytes()
+                let at = asks.len()
+                asks.push(move q)
+                // Against a firm brush it is held as that will lie there: no need to paint it without its paper.
+                let plain = if j.kinds[i].firm { Option<Asked>.None } else { weave_ask_plain(s, s.paths[n], j.kinds[i].paper.fine, a.look_most(id)) }
+                of.push((id, n, i, at, plain.is_some()))
+                if plain is .Some(e) {
+                    size += e.bytes()
+                    asks.push(e.clone())
+                }
+            }
+        }
+    }
+    let zs = a.samples(asks)
+    for n in 0..of.len() { if std.mem.replace(mut zs[of[n].3], .None) is .Some(z) {
+        cost.push(z.px.len())
+        let look: Option<SharedLook> = .None
+        let i = of[n].2
+        if j.kinds[i].firm {
+            let s = a.pool[of[n].0].sh.clone()
+            let p = a.pen_of(j, of[n].0, s.paths[of[n].1], .None)
+            if p.0.k.is_some() && p.1.len() > 1 { look = .Some(SharedLook { k: .Some(j.kinds[i].clone()), r: p.1.clone(), closed: s.paths[of[n].1].closed, seed: s.seed, op: p.0.op.to_f32(), c: p.0.c }) }
+        }
+        v.push((way_key(of[n].0, of[n].1), move z, j.kinds[of[n].2].paper.tile.clone(), j.kinds[of[n].2].paper.under(a.pool[of[n].0].sh), if of[n].4 { std.mem.replace(mut zs[of[n].3 + 1], .None) } else { .None }, move look))
+    } }
+    if v.len() > 0 {
+        let hands = std.tasks.par_map_dynamic(dealt(cost, std.tasks.Tasks.width()), 1, { hand =>
+            let out: Vec<(u64, AiSheet, f32, f32)> = []
+            for i in hand {
+                if v[i].5 is .Some(l) {
+                    let e = weave_firm(v[i].1, l, v[i].2, v[i].3)
+                    out.push((v[i].0, AiSheet { m: v[i].3, whole: SHOWS_NOTHING.clone(), areas: e.0.areas(v[i].2) }, e.1, e.2))
+                    continue
+                }
+                let o = weave_told(v[i].1, v[i].4, v[i].2, v[i].3)
+                out.push((v[i].0, AiSheet { m: v[i].3, areas: o.areas(v[i].2) }, o.mean, 0.0))
+            }
+            out
+        })
+        for h in hands { for e in h {
+            if e.3 > 0.0 { j.own_told = "${j.own_told}F ${e.0 / 1048576} ink ${e.3} paler ${e.2}\n" }
+            j.weaves.insert(e.0, (e.1.clone(), e.2))
+        } }
+    }
+    if of.len() > 0 { j.few_weaves.end() }
+    j.weave_at < j.mixed.len()
+}

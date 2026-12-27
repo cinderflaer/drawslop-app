@@ -1,0 +1,29 @@
+/// The autosave on its own thread: the same file, and never an older one over a newer one.
+namespace drawslop
+
+pub test "an autosave written elsewhere is the same file, and one that comes in late is dropped" {
+    provide { Host, std.sys.Host } {
+        let a = small_drawing()
+        a.data = "${test_room()}/scribe-test"
+        let _ = try std.sys.Fs.create_dir(a.data)
+        let to = "${a.data}/autosave.slop"
+        let _ = try std.sys.Fs.write(to, [1])
+        a.scribe.there = true
+        a.autosave_soon()
+        let want = a.encode(false)
+        let .Some(q) = std.mem.replace(mut a.scribe.post, .None) else { assert false }
+        // Nothing is in place before the app says so.
+        let w = write_down(move q)
+        assert w.ok && ((try std.sys.Fs.read(to)).ok() ?? []).len() == 1
+        a.written_down(w)
+        assert ((try std.sys.Fs.read_text(to)).ok() ?? "") == want && a.scribe.n == 0
+        // A stroke more, saved at once while the one before is still being written.
+        a.autosave_soon()
+        let .Some(old) = std.mem.replace(mut a.scribe.post, .None) else { assert false }
+        let _ = a.add(Shape { paths: [poly_path([pt(1.0, 1.0), pt(5.0, 5.0)])] })
+        a.autosave()
+        let new = a.encode(false)
+        a.written_down(write_down(move old))
+        assert new != want && ((try std.sys.Fs.read_text(to)).ok() ?? "") == new
+    }
+}

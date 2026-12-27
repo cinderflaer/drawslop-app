@@ -1,0 +1,336 @@
+/// The painting as true vector for a PDF: square by square, each looked at closely and then made into meshes and outlines (smooth.blood).
+/// A layer is its colours, solid all over, seen through a mask of greys that says how strong the paint is. Squares share the corners of
+/// their meshes, so there is no seam to see, in any viewer.
+namespace drawslop
+
+/// One square: its colours, how strong they are, and what is cut out of clean shapes under them.
+pub struct PdfTile { tint: Skin = Skin {}, tones: Skin = Skin {}, cuts: Skin = Skin {} }
+pub fn PdfTile.is_empty(t: PdfTile) -> bool { t.tones.is_empty() && t.cuts.is_empty() }
+pub const TILE_WIDE: f32 = 96.0
+/// How much more than the square is looked at: far enough to see every edge whose sides reach into it.
+const ROOM: f32 = 4.0
+/// The same for every square of a painting, or one would look different from the next.
+const CLOSE: f32 = 8.0
+/// The part of the canvas that squares are for.
+pub struct Cover { from: P = P {}, to: P = P {} }
+/// Whether the part is so large that places on it take three bytes.
+pub fn wide_page(w: f32, h: f32) -> bool { fmax(w, h) > 7900.0 }
+fn Cover.wide(c: Cover) -> bool { wide_page(c.to.x - c.from.x, c.to.y - c.from.y) }
+
+/// The squares of a layer that have something in them, within a part of the canvas. They lie on one grid, whatever is painted.
+pub fn App.squares(a: App, v: [Piece], items: Vec<u64>, from: P, to: P) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    if v.len() == 0 { return out }
+    let lo = v[0].lo
+    let hi = v[0].hi
+    for q in v {
+        lo = pt(fmin(lo.x, q.lo.x), fmin(lo.y, q.lo.y))
+        hi = pt(fmax(hi.x, q.hi.x), fmax(hi.y, q.hi.y))
+    }
+    lo = pt(from.x + std.f32.floor(fmax(lo.x - 1.0 - from.x, 0.0) / TILE_WIDE) * TILE_WIDE, from.y + std.f32.floor(fmax(lo.y - 1.0 - from.y, 0.0) / TILE_WIDE) * TILE_WIDE)
+    hi = pt(fmin(hi.x + 1.0, to.x), fmin(hi.y + 1.0, to.y))
+    let y = lo.y
+    while y < hi.y {
+        let x = lo.x
+        while x < hi.x {
+            let p = Piece { lo: pt(x, y), hi: pt(x + TILE_WIDE, y + TILE_WIDE), way: .Alone, whole: true }
+            // All of the layer goes along, not only what touches the square: a smear carries colour from far outside it.
+            let any = false
+            for i in items { if a.pool[i].lo.x < p.hi.x + 2.0 && a.pool[i].hi.x > p.lo.x - 2.0 && a.pool[i].lo.y < p.hi.y + 2.0 && a.pool[i].hi.y > p.lo.y - 2.0 { any = true } }
+            if any { p.ids = items.clone() }
+            if p.ids.len() > 0 { out.push(move p) }
+            x += TILE_WIDE
+        }
+        y += TILE_WIDE
+    }
+    out
+}
+/// Paints a square and measures it. .None when it could not be painted; empty when nothing is there. `by`: what it is clipped to, and how that looks.
+pub fn App.square_of(a: App, p: Piece, look: GLayer, by: Option<([u64], GLayer)>, c: Cover) -> Option<PdfTile> needs { Host } {
+    a.tile_raw(p, look, [], by, c).map { move r => measured(r).tile }
+}
+/// A square that is painted but not yet measured. Painting takes the graphics chip and goes one by one; measuring is thinking alone, so many
+/// squares are measured at once.
+pub struct RawTile { flat: bool = false, two: bool = false, s: Shot = Shot {}, u: Shot = Shot {}, p: Piece = Piece {}, c: Cover = Cover {}, k: f32 = CLOSE, own: Vec<Col> = [] }
+pub struct Traced { is_flat: bool = false, flat: FlatTile = FlatTile {}, tile: PdfTile = PdfTile {} }
+/// Paints a square. `base`: clean shapes that go in as themselves; `by`: what it is clipped to, and how that looks.
+fn App.tile_raw(a: App, p: Piece, look: GLayer, base: [u64], by: Option<([u64], GLayer)>, c: Cover) -> Option<RawTile> needs { Host } { a.raw_of(p, look, base, by, c, false, ROOM, CLOSE) }
+fn App.flat_raw(a: App, p: Piece, look: GLayer, base: [u64], by: Option<([u64], GLayer)>) -> Option<RawTile> needs { Host } { a.raw_of(p, look, base, by, Cover {}, true, FLAT_ROOM, FLAT_CLOSE) }
+fn App.raw_of(a: App, p: Piece, look: GLayer, base: [u64], by: Option<([u64], GLayer)>, c: Cover, flat: bool, room: f32, k: f32) -> Option<RawTile> needs { Host } {
+    a.raw_go(p, a.draws_of(p.ids, false), look, if by is .Some(q) { a.draws_of(q.0, false) } else { a.draws_of(base, false) }, by, base.len() > 0, c, flat, room, k).landed()
+}
+/// The same while it is still being painted: many are asked for, and fetched afterwards. ds, us: what is painted for the square, and for what it is
+/// cut by or lies over; that is the same for all squares of a layer.
+struct GoingTile { r: RawTile = RawTile {}, s: Going = Going {}, u: Option<Going> = .None, cut: bool = false }
+fn App.raw_go(a: App, p: Piece, ds: Vec<GDraw>, look: GLayer, us: Vec<GDraw>, by: Option<([u64], GLayer)>, two: bool, c: Cover, flat: bool, room: f32, k: f32) -> GoingTile needs { Host } {
+    let lo = p.lo.sub(pt(room, room))
+    let hi = p.hi.add(pt(room, room))
+    let r = RawTile { flat: flat, p: p.clone(), c: Cover { from: c.from, to: c.to }, k: k }
+    if flat { r.own = a.own_colours(p.ids) }
+    let g = GoingTile { s: draws_go(ds, lo, hi, k, look) }
+    if by is .Some(q) {
+        g.u = .Some(draws_go(us, lo, hi, k, q.1))
+        g.cut = true
+    } else { if two {
+        g.u = .Some(draws_go(us, lo, hi, k, GLayer {}))
+        r.two = true
+    } }
+    g.r = move r
+    g
+}
+fn GoingTile.landed(g: GoingTile) -> Option<RawTile> needs { Host } {
+    let r = g.r.clone()
+    r.s = landed(g.s)
+    let bad = r.s.bad
+    if g.u is .Some(e) {
+        let u = landed(e)
+        bad = bad || u.bad
+        if g.cut { if !bad { clip_shot(mut r.s, u) } } else { r.u = move u }
+    }
+    if bad { .None } else { .Some(r) }
+}
+fn measured(r: RawTile) -> Traced {
+    if r.flat { return Traced { is_flat: true, flat: if r.two { flat_over(r.s, r.u, r.p, r.own.clone()) } else { flat_from(r.s, r.p, r.k, r.own.clone()) } } }
+    Traced { tile: if r.two { square_over(r.s, r.u, r.c) } else { square_from(r.s, r.c) } }
+}
+/// Squares that lie together, painted as one block: around each by itself nearly as much is painted again as there is in it. at: which ones they are.
+struct GoingStrip { v: Vec<GoingTile> = [], at: Vec<u64> = [], s: Going = Going {}, u: Option<Going> = .None }
+/// How many squares a block has at most, side by side and in rows. Of four by two a seventh is painted twice, of two by two a fifth, but that is half
+/// the picture: the chip holds several of its size, and memory is what an iPad has least of.
+const STRIP: u64 = 2
+const BLOCK_ROWS: u64 = 2
+/// The squares that are painted together with the first one that has not been yet, `at`; `had` tells which have. They lie in rows, from left to right.
+fn block_of(v: Vec<Piece>, had: Vec<bool>, at: u64) -> Vec<u64> {
+    let out: Vec<u64> = [at]
+    let a = v[at].clone()
+    if a.flat { return out }
+    let far = a.lo.x + TILE_WIDE * STRIP.to_f32()
+    let low = a.lo.y + TILE_WIDE * BLOCK_ROWS.to_f32()
+    for i in at + 1..v.len() {
+        if v[i].flat || !v[i].whole || v[i].lo.y >= low || v[i].lo.y < a.lo.y { break }
+        if !had[i] && !v[i].gone && v[i].lo.x >= a.lo.x && v[i].lo.x < far { out.push(i) }
+    }
+    out
+}
+/// Asks for the pictures of a block whose squares are known.
+fn GoingStrip.go(mut g: GoingStrip, ds: Vec<GDraw>, look: GLayer, us: Vec<GDraw>, by: Option<GLayer>, two: bool, room: f32, k: f32) needs { Host } {
+    let lo = g.v[0].r.p.lo
+    let hi = g.v[0].r.p.hi
+    for t in g.v {
+        lo = pt(fmin(lo.x, t.r.p.lo.x), fmin(lo.y, t.r.p.lo.y))
+        hi = pt(fmax(hi.x, t.r.p.hi.x), fmax(hi.y, t.r.p.hi.y))
+    }
+    lo = lo.sub(pt(room, room))
+    hi = hi.add(pt(room, room))
+    let block = !g.v[0].r.flat
+    g.s = draws_as(ds, lo, hi, k, look, block, [], true)
+    if by is .Some(q) { g.u = .Some(draws_as(us, lo, hi, k, q, block, [], true)) } else { if two { g.u = .Some(draws_as(us, lo, hi, k, GLayer {}, block, [], true)) } }
+}
+/// The squares of it, cut out of the block.
+fn GoingStrip.landed(g: GoingStrip, cut: bool, room: f32, k: f32) -> Option<Vec<RawTile>> needs { Host } {
+    let s = landed(g.s)
+    if s.bad { return .None }
+    let u: Option<Shot> = if g.u is .Some(e) { .Some(landed(e)) } else { .None }
+    if u is .Some(e) { if e.bad { return .None } }
+    let out: Vec<RawTile> = []
+    for t in g.v {
+        let r = t.r.clone()
+        let lo = r.p.lo.sub(pt(room, room))
+        let hi = r.p.hi.add(pt(room, room))
+        r.s = cut_out(s, lo, hi, k)
+        if u is .Some(e) {
+            let q = cut_out(e, lo, hi, k)
+            if cut { clip_shot(mut r.s, q) } else {
+                r.u = move q
+                r.two = true
+            }
+        }
+        out.push(move r)
+    }
+    .Some(out)
+}
+/// A part of a picture, as if it had been painted by itself.
+fn cut_out(s: Shot, lo: P, hi: P, k: f32) -> Shot {
+    let w = std.f32.ceil((hi.x - lo.x) * k).to_u64()
+    let h = std.f32.ceil((hi.y - lo.y) * k).to_u64()
+    if w == s.w && h == s.h { return s.clone() }
+    let x = std.f32.round((lo.x - s.x) * k).to_u64()
+    let y = std.f32.round((lo.y - s.y) * k).to_u64()
+    let o = Shot { px: Vec.filled(w * h * 4, 0), w: w, h: h, x: lo.x, y: lo.y, k: k }
+    for v in 0..h {
+        let from = ((y + v) * s.w + x) * 4
+        let to = v * w * 4
+        let i: u64 = 0
+        while i + 16 <= w * 4 {
+            std.simd.u8x16.load_slice(s.px, from + i).store_slice(mut o.px, to + i)
+            i += 16
+        }
+        while i < w * 4 {
+            o.px[to + i] = s.px[from + i]
+            i += 1
+        }
+    }
+    o
+}
+/// Many at once, on every core there is; in the order they came.
+fn traced_all(v: Vec<RawTile>) -> Vec<Traced> needs { std.tasks.Tasks } { std.tasks.par_map_dynamic(v, 1, { r => measured(r) }) }
+/// Whether a stroke or fill is nothing but its outline: that goes into the file as itself, with the nodes it was made with.
+pub fn is_solid(s: Shape) -> bool {
+    if s.burn.len() > 0 || s.wipe || s.atop || s.area.len() > 0 || !s.tex.is_empty() || s.fill && s.grad.kind > 0 { return false }
+    if way_of(s) == .Plain { return (s.fill || s.stroke) && (!s.stroke || s.brush.opacity > 0.99) }
+    if s.fill || !s.stroke || s.brush.mode != MODE_DAB { return false }
+    let d = s.brush.dab
+    let .Some(q) = d.ps else { return false }
+    d.tool == 0 && d.blend == 0 && d.dual == 0 && d.main.grain == 0 && q.a.hard > 0.97 && q.a.scat <= 0.0 && d.main.flow > 0.95 && s.brush.opacity > 0.99 && q.size.jit <= 0.0 && q.op.c == 0 && q.fl.c == 0
+        && q.rnd.c == 0 && q.rnd.jit <= 0.0 && (d.main.round > 0.99 || q.ang.c == 0 && q.ang.jit <= 0.0) && !q.noise && !q.wetedge && d.main.spacing < 0.15
+}
+/// Such a stroke or fill as a filled outline. A flat nib is a round one in a drawing that was squeezed: stretched, outlined and squeezed again.
+pub fn solid_shape(s: Shape) -> Shape {
+    if !s.stroke || s.brush.mode != MODE_DAB { return s.clone() }
+    let m = s.brush.dab.main
+    let round = clampf(m.round, 0.05, 1.0)
+    let c = std.f32.cos(0.0 - m.angle)
+    let n = std.f32.sin(0.0 - m.angle)
+    let there = Mat { a: c, b: 0.0 - n / round, c: n, d: c / round }
+    let back = Mat { a: c, b: n, c: 0.0 - n * round, d: c * round }
+    let q = s.clone()
+    for p in mut q.paths { p.map(there) }
+    q.brush = Brush { size: s.brush.size * m.size, min_size: s.brush.min_size, smooth: s.brush.smooth }
+    let out = solid_paths(q)
+    for p in mut out { p.map(back) }
+    Shape { paths: out, fill: true, stroke: false, fc: s.sc }
+}
+/// A square of a layer whose clean shapes go in as themselves (`base`): what has to be cut out of those, and the paint that lies over them.
+fn square_over(s: Shot, u: Shot, c: Cover) -> PdfTile {
+    let n = s.w * s.h
+    // Where paint of another colour lies, or more than the shapes have: there it is outlined as it is seen.
+    // So it is where paint is half gone: a border between the two ways never runs through see-through paint, where both would show.
+    let other: Vec<u8> = Vec.filled(n, 0)
+    let any = false
+    let seen: Vec<u8> = Vec.filled(n, 0)
+    for i in 0..n { seen[i] = s.px[i * 4 + 3] }
+    let soft = crisped(seen, s.w, s.h)
+    for i in 0..n {
+        let z = i * 4
+        let t = s.px[z + 3].to_i64()
+        let b = u.px[z + 3].to_i64()
+        if t < 3 && b < 3 { continue }
+        let bad = t > b + 7 || (soft[i] > 10 && soft[i] < 242)
+        if !bad && t > 24 { for j in 0..3u64 {
+            let e = s.px[z + j].to_i64() * 255 / t - (if b > 0 { u.px[z + j].to_i64() * 255 / b } else { 0 })
+            if (e > 9 || e < -9) && (e * t / 255 > 7 || e * t / 255 < -7) { bad = true }
+        } }
+        if bad { other[i] = 1 }
+    }
+    // Lone pixels along an edge are no paint.
+    let core = shrunk(other, s.w, s.h, 1)
+    for i in 0..n { if core[i] == 1 { any = true } }
+    let t = PdfTile {}
+    let over = if any { grown(core, s.w, s.h, 7) } else { core.clone() }
+    if any {
+        let v = s.clone()
+        for i in 0..n { if over[i] == 0 { for j in 0..4u64 { v.px[i * 4 + j] = 0 } } }
+        t = square_from(v, c)
+    }
+    // What is cut out of the shapes: grain, erasing, and what lies well under other paint.
+    let deep = if any { shrunk(over, s.w, s.h, 3) } else { core }
+    let cut = Shot { px: Vec.filled(n * 4, 0), w: s.w, h: s.h, x: s.x, y: s.y, k: s.k }
+    let some = false
+    for i in 0..n {
+        let b = u.px[i * 4 + 3].to_i64()
+        if b < 6 && deep[i] != 1 { continue }
+        let q = s.px[i * 4 + 3].to_i64()
+        let v = if deep[i] == 1 { 255 } else { if q >= b { 0 } else { 255 - q * 255 / b } }
+        if v < 6 { continue }
+        cut.px[i * 4 + 3] = v.to_u8()
+        some = true
+    }
+    // What is cut away at the very edge of a shape is cut a little past it too, or a hairline of the edge would stay.
+    if some { for _ in 0..3u64 {
+        let was = cut.clone()
+        for y in 1..s.h - 1 { for x in 1..s.w - 1 {
+            let i = y * s.w + x
+            if was.px[i * 4 + 3] > 0 || u.px[i * 4 + 3] > 250 { continue }
+            let m = was.px[i * 4 - 1]
+            for j in [i + 1, i - s.w, i + s.w] { if was.px[j * 4 + 3] > m { m = was.px[j * 4 + 3] } }
+            if m > 40 { cut.px[i * 4 + 3] = m }
+        } }
+    } }
+    if some { t.cuts = strength_skin(cut, inner(cut), c, true) }
+    t
+}
+fn grown(a: Vec<u8>, w: u64, h: u64, r: u64) -> Vec<u8> { spun(a, w, h, r, 1) }
+fn shrunk(a: Vec<u8>, w: u64, h: u64, r: u64) -> Vec<u8> { spun(a, w, h, r, 0) }
+/// Every pixel that has `what` within `r` to the side or above and below becomes that too.
+fn spun(a: Vec<u8>, w: u64, h: u64, r: u64, what: u8) -> Vec<u8> {
+    let v = a.clone()
+    for along in [true, false] {
+        let was = v.clone()
+        let lines = if along { h } else { w }
+        let n = if along { w } else { h }
+        let step = if along { 1u64 } else { w }
+        for l in 0..lines {
+            let from = if along { l * w } else { l }
+            let last: i64 = -100000
+            for i in 0..n {
+                if was[from + i * step] == what { last = i.to_i64() }
+                if i.to_i64() - last <= r.to_i64() { v[from + i * step] = what }
+            }
+            last = 100000000
+            let i = n
+            while i > 0 {
+                i -= 1
+                if was[from + i * step] == what { last = i.to_i64() }
+                if last - i.to_i64() <= r.to_i64() { v[from + i * step] = what }
+            }
+        }
+    }
+    v
+}
+/// What was painted of a square, as meshes. Nothing when nothing is there.
+pub fn square_from(s: Shot, c: Cover) -> PdfTile {
+    let b = inner(s)
+    let t = PdfTile { tones: strength_skin(s, b, c, false) }
+    if !t.tones.is_empty() { t.tint = colour_skin(s, b, c) }
+    t
+}
+/// The square itself in the picture of it.
+fn inner(s: Shot) -> [u64; 4] {
+    let r = (ROOM * CLOSE).to_u64()
+    [r, r, s.w - r, s.h - r]
+}
+/// Strengths with every steep border pulled together to one line, where it crosses half way. What runs gently stays as it is.
+fn crisped(a: Vec<u8>, w: u64, h: u64) -> Vec<u8> {
+    let o = a.clone()
+    // The least and the most around every pixel. Mostly they are close to each other: sixteen pixels that need nothing are passed over at once.
+    let low = reach_out(a, w, h, 1, false)
+    let top = reach_out(a, w, h, 1, true)
+    let n = w * h
+    let i: u64 = 0
+    while i < n {
+        if i + 16 <= n {
+            let steep = std.simd.u8x16.load_slice(top, i).sat_sub(std.simd.u8x16.load_slice(low, i)).in_range(48, 255)
+            if std.simd.u8x16.select(steep, std.simd.u8x16.splat(1), std.simd.u8x16.splat(0)).reduce_add() > 0 { for k in i..i + 16 { o[k] = crisp_dot(a[k], low[k], top[k]) } }
+            i += 16
+            continue
+        }
+        o[i] = crisp_dot(a[i], low[i], top[i])
+        i += 1
+    }
+    o
+}
+/// One pixel of it, between the least and the most around it.
+@inline fn crisp_dot(c: u8, lo: u8, hi: u8) -> u8 {
+    let run = hi.to_f32() - lo.to_f32()
+    if run < 48.0 { return c }
+    // Between 48 and 110 the change comes by degrees, so there is no jump from soft to crisp either.
+    let k = 1.0 + 7.0 * clampf((run - 48.0) / 62.0, 0.0, 1.0)
+    let r = clampf(((c.to_f32() - lo.to_f32()) / run - 0.5) * k + 0.5, 0.0, 1.0)
+    (lo.to_f32() + run * r + 0.5).to_u8()
+}
+fn put_outline(mut o: std.bytes.Bytes, r: Rings, m: f32, tol: f32, at: (f64, f64)) {
+    let w = std.bytes.Bytes.new()
+    put_rings(mut w, r, m, tol)
+    let b = std.bytes.Bytes.into_vec(move w)
+    put_way_at(mut o, b, (0, b.len()), std.f64.round(at.0), std.f64.round(at.1))
+}

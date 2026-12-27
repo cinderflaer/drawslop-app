@@ -1,0 +1,196 @@
+namespace drawslop
+
+priv fn page() -> App needs { Host } {
+    let a = App {}
+    a.presets = presets()
+    a.brush = a.presets[0].b
+    a.w = 1200.0
+    a.h = 800.0
+    a.font = Vec.filled(380, Glyph {})
+    Host.glyphs(mut a.font)
+    a.sync_dirty()
+    a.reset()
+    a.fit_view()
+    a
+}
+priv fn swipe(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    let at = a.screen(pt(400.0, 400.0))
+    let _ = a.event(Ev { kind: 1, x: at.x, y: at.y, p: 0.5, dev: 1, id: 7 })
+    for i in 1..40u64 { let _ = a.event(Ev { kind: 2, x: at.x + i.to_f32() * 5.0, y: at.y, p: 0.5, dev: 1, id: 7, t: i.to_u32() * 8 }) }
+    let _ = a.event(Ev { kind: 3, x: at.x + 195.0, y: at.y, p: 0.0, dev: 1, id: 7, t: 330 })
+}
+test "a stroke inside its layer keeps that through undo and a file" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = page()
+        swipe(mut a)
+        a.inp.layer = true
+        swipe(mut a)
+        let ids = a.doc.layers[0].items.clone()
+        assert ids.len() == 2
+        assert !a.pool[ids[0]].sh.atop && a.pool[ids[1]].sh.atop
+        a.do_undo()
+        a.do_redo()
+        assert a.pool[a.doc.layers[0].items[1]].sh.atop
+        let t = a.encode(true)
+        let b = page()
+        assert b.load_text(t)
+        assert !b.pool[b.doc.layers[0].items[0]].sh.atop && b.pool[b.doc.layers[0].items[1]].sh.atop
+    }
+}
+test "textured strokes inside read what is under them; water and blending brushes never do" {
+    let m = shape_mesh(Shape { paths: [poly_path([pt(0.0, 0.0), pt(50.0, 0.0), pt(50.0, 50.0)])], brush: Brush { mode: MODE_DAB }, atop: true }, 900, [])
+    assert m.segs.len() > 0 && (m.segs[0].row & 0x40000000) != 0
+    assert !can_inside(Brush { mode: MODE_WATER }) && !can_inside(Brush { mode: MODE_DAB, dab: Dab { tool: 1 } }) && can_inside(Brush {})
+}
+test "fill lands on the chosen layer and leaves the lines alone" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = page()
+        a.new_layer("Lines")
+        let line = Shape { paths: [poly_path([pt(300.0, 300.0), pt(700.0, 300.0), pt(700.0, 700.0), pt(300.0, 700.0)])], brush: Brush { size: 20.0, min_size: 1.0 } }
+        let id = a.add(move line)
+        a.cur = 0
+        a.tool = .Fill
+        a.inp.here = true
+        a.inp.tuck = 0.3
+        let at = a.screen(pt(500.0, 500.0))
+        let _ = a.event(Ev { kind: 1, x: at.x, y: at.y, p: 0.5, dev: 1, id: 7 })
+        let _ = a.event(Ev { kind: 3, x: at.x, y: at.y, dev: 1, id: 7, t: 50 })
+        assert a.doc.layers[0].items.len() == 1
+        assert a.doc.layers[1].items.len() == 1 && a.doc.layers[1].items[0] == id && !a.pool[id].sh.fill
+        // The line's inner edge is at 310; three tenths of its width further is 304.
+        let f = a.pool[a.doc.layers[0].items[0]].sh.clone()
+        let b = bounds(rings(f, 0.05))
+        assert std.f32.abs(b.0.x - 304.0) < 0.6
+    }
+}
+priv fn hoop(c: P, r: f32) -> Shape { Shape { paths: [ellipse_path(c, r, r)], brush: Brush { size: 8.0, min_size: 1.0 } } }
+priv fn pull_line(mut a: App, u: P, v: P) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    let p = a.screen(u)
+    let q = a.screen(v)
+    let _ = a.event(Ev { kind: 1, x: p.x, y: p.y, p: 0.5, dev: 1, id: 7 })
+    for i in 1..30u64 { let _ = a.event(Ev { kind: 2, x: mixf(p.x, q.x, i.to_f32() / 29.0), y: mixf(p.y, q.y, i.to_f32() / 29.0), p: 0.5, dev: 1, id: 7, t: i.to_u32() * 8 }) }
+    let _ = a.event(Ev { kind: 3, x: q.x, y: q.y, dev: 1, id: 7, t: 250 })
+}
+test "area keeps a stroke in the eye it began in, through undo, a move and a file" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = page()
+        for s in [hoop(pt(1000.0, 800.0), 600.0), hoop(pt(700.0, 700.0), 150.0), hoop(pt(1300.0, 700.0), 150.0)] { let _ = a.add(s.clone()) }
+        a.inp.area = true
+        pull_line(mut a, pt(700.0, 700.0), pt(1300.0, 700.0))
+        pull_line(mut a, pt(720.0, 720.0), pt(1300.0, 720.0))
+        assert a.doc.layers[0].items.len() == 5
+        let id = a.doc.layers[0].items[3]
+        let s = a.pool[id].sh.clone()
+        assert s.area.len() == 1 && inside(s.area[0], pt(700.0, 700.0)) && !inside(s.area[0], pt(1000.0, 700.0))
+        let b = bounds(s.area)
+        // The line's inner edge is at 146 from the middle: the outline and its extra width reach just that far.
+        assert std.f32.abs(1.0 * (b.1.x - 700.0) + s.grow - 146.0) < 1.0
+        // Two strokes in one eye share one outline on the graphics card and one in the file.
+        assert a.pool[id].mask == a.pool[a.doc.layers[0].items[4]].mask && a.pool[id].mask.is_some()
+        let t = a.encode(true)
+        let c = page()
+        assert c.load_text(t)
+        let z = c.pool[c.doc.layers[0].items[3]].sh.clone()
+        assert z.area.len() == 1 && z.area[0].len() == s.area[0].len() && z.area[0][5].dist(s.area[0][5]) < 0.001 && z.grow == s.grow
+        a.do_undo()
+        a.do_redo()
+        a.sel = [id]
+        a.map_sel(Mat.shift(50.0, 0.0))
+        assert inside(a.pool[a.sel[0]].sh.area[0], pt(840.0, 700.0)) && !inside(a.pool[id].sh.area[0], pt(860.0, 700.0))
+        // Outside everything there is no area, so there is no stroke, and the app says why.
+        let n = a.doc.layers[0].items.len()
+        pull_line(mut a, pt(100.0, 100.0), pt(300.0, 100.0))
+        assert a.doc.layers[0].items.len() == n && a.toast.contains("Nothing closes")
+    }
+}
+test "area on a flat shape is that shape without what lies on top; rubbed out lines close nothing in" {
+    provide { Host, std.sys.Host } {
+        let a = page()
+        let box = Shape { paths: [poly_path([pt(200.0, 200.0), pt(800.0, 200.0), pt(800.0, 800.0), pt(200.0, 800.0)])], fill: true, stroke: false }
+        let dot = Shape { paths: [ellipse_path(pt(500.0, 500.0), 60.0, 60.0)], fill: true, stroke: false }
+        let _ = a.add(move box)
+        let _ = a.add(move dot)
+        let _ = a.fence_step(-1.0)
+        let r = a.area_at(pt(300.0, 300.0))
+        assert r.0.len() == 2 && !inside_all(r.0, pt(500.0, 500.0)) && inside_all(r.0, pt(700.0, 700.0)) && !inside_all(r.0, pt(900.0, 500.0))
+        assert a.area_at(pt(1200.0, 1200.0)).0.len() == 0
+        let ring = a.add(hoop(pt(1500.0, 800.0), 200.0))
+        let _ = a.fence_step(-1.0)
+        assert a.area_at(pt(1500.0, 800.0)).0.len() == 1
+        let gone = Shape { paths: [poly_path([pt(1690.0, 600.0), pt(1690.0, 1000.0)])], brush: rubber(120.0) }
+        gone.paths[0].closed = false
+        let _ = a.add(move gone)
+        let _ = a.fence_step(-1.0)
+        assert a.area_at(pt(1500.0, 800.0)).0.len() == 0
+        let _ = ring
+    }
+}
+priv fn stick(u: P, v: P) -> Shape {
+    let q = poly_path([u, v])
+    q.closed = false
+    Shape { paths: [move q], brush: Brush { size: 6.0, min_size: 1.0 } }
+}
+test "a swipe takes the piece between two crossings, a tail up to one, and nothing where nothing crosses" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = page()
+        let line = a.add(stick(pt(100.0, 500.0), pt(1100.0, 500.0)))
+        for x in [400.0f32, 700.0] { let _ = a.add(stick(pt(x, 200.0), pt(x, 800.0))) }
+        let _ = line
+        a.tool = .Cut
+        pull_line(mut a, pt(550.0, 450.0), pt(550.0, 550.0))
+        let ids = a.doc.layers[0].items.clone()
+        assert ids.len() == 4
+        let l = a.pool[ids[0]].sh.paths[0].clone()
+        let r = a.pool[ids[1]].sh.paths[0].clone()
+        assert std.f32.abs(l.a[l.a.len() - 1].p.x - 400.0) < 0.1 && std.f32.abs(r.a[0].p.x - 700.0) < 0.1 && std.f32.abs(r.a[r.a.len() - 1].p.x - 1100.0) < 0.1
+        // The end that sticks out goes up to its one crossing, which the first swipe left as a touch.
+        pull_line(mut a, pt(900.0, 450.0), pt(900.0, 550.0))
+        assert a.doc.layers[0].items.len() == 3
+        a.do_undo()
+        assert a.doc.layers[0].items.len() == 4
+        let _ = a.add(stick(pt(1500.0, 200.0), pt(1500.0, 800.0)))
+        pull_line(mut a, pt(1450.0, 500.0), pt(1550.0, 500.0))
+        assert a.doc.layers[0].items.len() == 5 && a.toast.contains("Nothing crosses")
+        // A tap still cuts in two.
+        let p = a.screen(pt(1500.0, 500.0))
+        let _ = a.event(Ev { kind: 1, x: p.x, y: p.y, p: 0.5, dev: 1, id: 7 })
+        let _ = a.event(Ev { kind: 3, x: p.x, y: p.y, dev: 1, id: 7, t: 40 })
+        assert a.doc.layers[0].items.len() == 6
+    }
+}
+test "trimming a circle leaves one open arc" {
+    let c = ellipse_path(pt(0.0, 0.0), 100.0, 100.0)
+    let m = c.segs().to_f64()
+    let v = trimmed(c, [0.02], [m - 0.5, 0.5]) ?? []
+    assert v.len() == 1 && !v[0].closed && std.f64.abs(v[0].segs().to_f64() - m) < 1.1
+    assert trimmed(c, [0.5], []).is_none()
+}
+test "oil kept inside something leaves and finds no paint outside it" {
+    let g: Vec<u8> = Vec.filled(100, 0)
+    mark_cells(mut g, 10, 10, 2.0, [[pt(4.0, 4.0), pt(14.0, 4.0), pt(14.0, 14.0), pt(4.0, 14.0)], [pt(8.0, 8.0), pt(8.0, 10.0), pt(10.0, 10.0), pt(10.0, 8.0)]], 1)
+    assert g[2 * 10 + 2] == 1 && g[6 * 10 + 6] == 1 && g[1 * 10 + 3] == 0 && g[7 * 10 + 3] == 0 && g[4 * 10 + 4] == 0
+    let q = Bed.sized(1100.0, 1100.0)
+    q.only = Vec.filled(q.w * q.h, 0)
+    let b = Brush { mode: MODE_OIL, size: 40.0 }
+    let r = spine([S { p: pt(100.0, 100.0), f: 1.0 }, S { p: pt(400.0, 100.0), f: 1.0 }], b, false)
+    replay(mut q, r, b, rgb(0xff0000), [])
+    let sum: f32 = 0.0
+    for k in 0..q.w * q.h { sum += q.c[k * 4 + 3] }
+    assert sum == 0.0
+}
+test "a hidden base layer still clips, and nothing is drawn on it by accident" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = page()
+        let _ = a.add(hoop(pt(500.0, 500.0), 100.0))
+        a.new_layer("Grain")
+        a.doc.layers[1].clip = true
+        assert a.has_clipped(0) && !a.has_clipped(1)
+        a.toggle_ghost(0)
+        a.cur = 0
+        assert a.doc.layers[0].ghost && !a.can_draw()
+        let b = page()
+        assert b.load_text(a.encode(true)) && b.doc.layers[0].ghost
+        a.do_undo()
+        assert !a.doc.layers[0].ghost
+    }
+}

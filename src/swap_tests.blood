@@ -1,0 +1,25 @@
+namespace drawslop
+
+test "a line gets another brush and keeps its size, strength, colour and place" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = sheet()
+        a.presets = presets()
+        let q = poly_path([pt(10.0, 10.0), pt(300.0, 80.0), pt(500.0, 20.0)])
+        q.closed = false
+        let id = a.add(Shape { paths: [q], stroke: true, sc: rgb(0x2b7bf3), brush: Brush { size: 23.0, opacity: 0.6 } })
+        a.tool = .Select
+        a.sel = [id]
+        a.swap_open()
+        assert a.pop == .Brushes && a.swap
+        let to: u64 = 0
+        for i in 0..a.presets.len() { if a.presets[i].name == "Rough Inker" { to = i } }
+        a.pick_brush(to)
+        assert a.tool == .Select && a.pop == .Brushes
+        a.swap_do()
+        let s = a.pool[a.sel[0]].sh.clone()
+        assert s.brush.mode == MODE_DAB && s.brush.size == 23.0 && s.brush.opacity == 0.6 && s.sc.pack() == rgb(0x2b7bf3).pack()
+        assert s.paths[0].a[0].p.dist(pt(10.0, 10.0)) < 0.01
+        a.do_undo()
+        assert a.pool[a.doc.layers[0].items[0]].sh.brush.mode == MODE_RIBBON
+    }
+}

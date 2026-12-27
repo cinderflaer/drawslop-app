@@ -1,0 +1,512 @@
+/// Inside: Area. Paint stays in the closed space, or on the shape, where the stroke began.
+///
+/// What the lines close in is worked out in small steps while Area is chosen (all strokes welded into one outline),
+/// so that the pen, when it comes down, only has to pick a ring. The ring goes along with the stroke as its `area`.
+namespace drawslop
+
+/// Outlines in the vertex buffer that strokes are kept within. Strokes with the same area share one.
+/// users: how many shapes show only within it.
+pub struct Mask { users: u64 = 0, key: u64 = 0, start: u64 = 0, cap: u64 = 0, count: u64 = 0, ver: u32 = 0 }
+pub const K_MASK: u32 = 8
+/// The outline of one shape, kept for as long as the shape stays as it is.
+pub struct Kept { ver: u32 = 0, rings: Vec<Vec<P>> = [], own: Vec<Vec<P>> = [] }
+pub struct Fence {
+    ids: Vec<u64> = [], rubs: Vec<(u64, u64, u64)> = [], vers: Vec<u32> = [], at: u64 = 0, laid: bool = false, ready: bool = false, weld: Weld = Weld {}, rings: Vec<Vec<P>> = [], sizes: Vec<f32> = []
+    kept: Vec<Kept> = []
+    // The stroke under the pen: where it began, whether its area is still to be found, and that area
+    asked: bool = false, from: P = P {}, area: Vec<Vec<P>> = [], grow: f32 = 0.0, mask: Option<u64> = .None
+}
+/// Live water runs through a pool, so its strokes can't be kept apart.
+pub fn can_area(b: Brush) -> bool { b.mode != MODE_WATER }
+pub fn App.area_now(a: App) -> bool { a.inp.area && !a.lent && can_area(a.brush) }
+/// Lines this much apart, twice, count as closed.
+priv fn fence_gap(a: App) -> f32 { 2.0 * clampf(a.doc.long() / 2400.0, 0.02, 4.0) }
+
+// ---- Steps
+/// What closes a space in: painted lines, but not paint that was itself kept inside something.
+priv fn App.walls(a: App) -> Vec<u64> {
+    let v: Vec<u64> = []
+    for l in a.doc.layers {
+        if !l.visible || l.ghost { continue }
+        for id in l.items { if a.pool[id].sh.stroke && !a.pool[id].sh.atop && !a.pool[id].sh.penned() && a.pool[id].sh.tex.is_empty() && !a.pool[id].sh.wipe && (a.pool[id].sh.fill || !erases(a.pool[id].sh) && !smears(a.pool[id].sh)) { v.push(id) } }
+    }
+    v
+}
+/// The exact outline of a stroke, for when paint is to stay on that stroke.
+priv fn App.keep_own(mut a: App, id: u64) {
+    a.keep_rings(id)
+    if a.fence.kept[id].own.len() > 0 { return }
+    let s = a.pool[id].sh.clone()
+    let v: Vec<Vec<P>> = []
+    for r in ink_rings_by(s, 0.0, 0.12, 2) { v.push(thinned(r, 0.04)) }
+    a.fence.kept[id].own = move v
+}
+/// Strokes that rub out, each with its layer and its place there.
+priv fn App.rubs(a: App) -> Vec<(u64, u64, u64)> {
+    let v: Vec<(u64, u64, u64)> = []
+    for l in 0..a.doc.layers.len() { for k in 0..a.doc.layers[l].items.len() {
+        let id = a.doc.layers[l].items[k]
+        if erases(a.pool[id].sh) && a.pool[id].sh.brush.opacity > 0.5 && a.pool[id].sh.area.len() == 0 { v.push((l, k, id)) }
+    } }
+    v
+}
+/// The outline of shape `id`'s stroke, and of its fill, from memory when it is there.
+pub fn App.keep_rings(mut a: App, id: u64) {
+    while a.fence.kept.len() <= id { a.fence.kept.push(Kept {}) }
+    if a.fence.kept[id].ver == a.pool[id].ver { return }
+    let s = a.pool[id].sh.clone()
+    let g = if erases(s) { 0.0 } else { fence_gap(a) }
+    let r: Vec<Vec<P>> = if s.stroke { ink_rings_by(s, g, 0.12, 2) } else { tidy(rings(s, 0.12)) }
+    if s.bit && s.area.len() > 0 { r = weld_rings(r, around_of(s.area, 9000.0)).0 }
+    a.fence.kept[id] = Kept { ver: a.pool[id].ver, rings: move r }
+}
+/// Works for about `ms`; true when every ring is known. `ms` below zero: until it is done.
+pub fn App.fence_step(mut a: App, ms: f32) -> bool needs { Host } {
+    let ids = a.walls()
+    let rubs = a.rubs()
+    let same = ids.len() == a.fence.ids.len() && rubs.len() == a.fence.rubs.len()
+    if same { for k in 0..rubs.len() { if rubs[k] != a.fence.rubs[k] { same = false } } }
+    if same { for k in 0..ids.len() { if ids[k] != a.fence.ids[k] || a.pool[ids[k]].ver != a.fence.vers[k] { same = false } } }
+    if !same {
+        let vers: Vec<u32> = []
+        for i in ids { vers.push(a.pool[i].ver) }
+        a.fence.ids = move ids
+        a.fence.rubs = move rubs
+        a.fence.vers = move vers
+        a.fence.at = 0
+        a.fence.ready = false
+        a.fence.laid = false
+        a.fence.weld = Weld {}
+    }
+    if a.fence.ready { return true }
+    let info = GInfo {}
+    Host.info(mut info)
+    let until = info.ms + ms
+    while true {
+        if a.fence.at < a.fence.ids.len() {
+            let id = a.fence.ids[a.fence.at]
+            a.keep_rings(id)
+            a.fence.weld.add(a.left_of(id), false)
+            a.fence.at += 1
+        } else { if a.fence.weld.step(3000) {
+            a.fence.rings = std.mem.replace(mut a.fence.weld.out, [])
+            a.fence.weld = Weld {}
+            a.fence.sizes.clear()
+            for r in a.fence.rings { a.fence.sizes.push(area(r)) }
+            a.fence.ready = true
+            a.fence.at = 0
+            return true
+        } }
+        Host.info(mut info)
+        if ms >= 0.0 && info.ms > until { return false }
+    }
+    false
+}
+
+/// What is left of a line after everything that was rubbed out of it later.
+priv fn App.left_of(mut a: App, id: u64) -> Vec<Vec<P>> {
+    let cut: Vec<Vec<P>> = []
+    let l = a.layer_of(id) ?? 0
+    let mine: u64 = 0
+    for k in 0..a.doc.layers[l].items.len() { if a.doc.layers[l].items[k] == id { mine = k } }
+    for r in a.fence.rubs.clone() {
+        if r.0 != l || r.1 < mine || a.pool[r.2].lo.x > a.pool[id].hi.x || a.pool[r.2].hi.x < a.pool[id].lo.x || a.pool[r.2].lo.y > a.pool[id].hi.y || a.pool[r.2].hi.y < a.pool[id].lo.y { continue }
+        a.keep_rings(r.2)
+        for q in a.fence.kept[r.2].rings { cut.push(q.clone()) }
+    }
+    if cut.len() == 0 { a.fence.kept[id].rings.clone() } else { weld_rings(a.fence.kept[id].rings, cut).0 }
+}
+
+// ---- Picking
+/// The smallest closed space around `p`: its border and the islands in it, as ring numbers.
+priv fn App.face(a: App, p: P) -> Vec<u64> {
+    let n = a.fence.rings.len()
+    let at = n
+    let best: f32 = 1.0e30
+    for k in 0..n {
+        let c = std.f32.abs(a.fence.sizes[k])
+        if c < best && inside(a.fence.rings[k], p) {
+            best = c
+            at = k
+        }
+    }
+    if at == n || a.fence.sizes[at] > 0.0 { return [] }
+    let out: Vec<u64> = [at]
+    for k in 0..n {
+        if a.fence.sizes[k] <= 0.0 || a.fence.sizes[k] > best || !inside(a.fence.rings[at], a.fence.rings[k][0]) { continue }
+        let deep = false
+        for j in 0..n { if j != at && a.fence.sizes[j] < 0.0 && 0.0 - a.fence.sizes[j] < best && 0.0 - a.fence.sizes[j] > a.fence.sizes[k] && inside(a.fence.rings[j], a.fence.rings[k][0]) { deep = true } }
+        if !deep { out.push(k) }
+    }
+    out
+}
+/// Fewer points where a border runs nearly straight, on a grid of hundredths: these are kept with every stroke.
+pub fn thinned(r: [P], tol: f32) -> Vec<P> {
+    let out = fewer(r, tol)
+    if r.len() < 5 { return out }
+    for e in mut out { e = pt(std.f32.round(e.x * 100.0) / 100.0, std.f32.round(e.y * 100.0) / 100.0) }
+    out
+}
+/// The same, with every point exactly where it was.
+pub fn fewer(r: [P], tol: f32) -> Vec<P> {
+    let n = r.len()
+    if n < 5 { return r.to_vec() }
+    let out: Vec<P> = [r[0]]
+    let i: u64 = 0
+    while i + 1 < n {
+        let j = i + 1
+        while j + 1 < n && j < i + 60 {
+            let ok = true
+            for k in i + 1..=j { if seg_dist(r[k], r[i], r[j + 1]) > tol { ok = false } }
+            if !ok { break }
+            j += 1
+        }
+        out.push(r[j])
+        i = j
+    }
+    out
+}
+/// The area around `p`, and how much wider it is than its outline. Empty when nothing closes it in.
+pub fn App.area_at(mut a: App, p: P) -> (Vec<Vec<P>>, f32) {
+    let g = fence_gap(a)
+    let px = a.px() * a.dpi
+    // What lies on top under the pen: a line, a broad stroke or a filled shape.
+    let top: Option<u64> = .None
+    let above = false
+    let walls = a.ticked(a.fence.ids)
+    for l in 0..a.doc.layers.len() {
+        if !a.doc.layers[l].visible || a.doc.layers[l].ghost { continue }
+        for id in a.doc.layers[l].items.clone() {
+            if top.is_some() && erases(a.pool[id].sh) && hits(a, id, p, 0.0) {
+                // Rubbed out here again.
+                if a.layer_of(top ?? 0) == .Some(l) { top = .None }
+                continue
+            }
+            let s = a.pool[id].sh.fill || walls[id]
+            if s && l > a.cur { above = true }
+            if !s || a.pool[id].sh.atop || a.pool[id].sh.penned() || !a.pool[id].sh.tex.is_empty() || a.pool[id].sh.wipe { continue }
+            if p.x < a.pool[id].lo.x - g || p.y < a.pool[id].lo.y - g || p.x > a.pool[id].hi.x + g || p.y > a.pool[id].hi.y + g { continue }
+            if hits(a, id, p, 0.0) { top = .Some(id) }
+        }
+    }
+    let f = a.face(p)
+    let grow = g + (if above { 1.5 * px } else { 0.0 })
+    let line = false
+    if f.len() == 0 { if top is .Some(id) { line = !a.pool[id].sh.fill && a.pool[id].sh.brush.size * a.zoom < 16.0 * a.dpi } else { line = true } }
+    if f.len() == 0 && line {
+        // On a line, or a hair beside one: the smallest space next to it is meant.
+        let size: f32 = 1.0e30
+        for r in [3.0f32, 7.0, 12.0] {
+            for k in 0..8u64 {
+                let d = k.to_f32() * 0.7853982
+                let v = a.face(p.add(pt(std.f32.cos(d), std.f32.sin(d)).mul(r * px)))
+                if v.len() > 0 && 0.0 - a.fence.sizes[v[0]] < size {
+                    size = 0.0 - a.fence.sizes[v[0]]
+                    f = move v
+                }
+            }
+            if f.len() > 0 { break }
+        }
+    }
+    let out: Vec<Vec<P>> = []
+    let size: f32 = if f.len() > 0 { 0.0 - a.fence.sizes[f[0]] } else { 1.0e30 }
+    if top is .Some(id) { if f.len() == 0 && !line || a.pool[id].sh.fill {
+        // The shape itself, when that is the smaller of the two. Fills on top of it stay as they are.
+        let s = a.pool[id].sh.clone()
+        let flat = s.fill && inside_all(rings(s, 0.12), p)
+        if !flat { a.keep_own(id) }
+        let own: Vec<Vec<P>> = if flat { tidy(rings(s, 0.12)) } else { a.fence.kept[id].own.clone() }
+        let c: f32 = 0.0
+        for r in own { c += area(r) }
+        if c < size * 0.98 {
+            for r in own { out.push(if flat { thinned(r, 0.04) } else { r.clone() }) }
+            return (a.less_fills(move out, p, id), 0.0)
+        }
+    } }
+    if f.len() == 0 { return ([], 0.0) }
+    for k in f {
+        let r = thinned(a.fence.rings[k], 0.06)
+        r.reverse()
+        out.push(move r)
+    }
+    (a.less_fills(move out, p, top ?? 999999999), grow)
+}
+/// Takes away flat shapes drawn above `on` that `p` is not on. Left out where that would take long.
+priv fn App.less_fills(a: App, move v: Vec<Vec<P>>, p: P, on: u64) -> Vec<Vec<P>> {
+    let bb = bounds(v)
+    let n: u64 = 0
+    for r in v { n += r.len() }
+    let cut: Vec<Vec<P>> = []
+    let past = on == 999999999
+    for l in a.doc.layers {
+        if !l.visible || l.ghost { continue }
+        for id in l.items {
+            if id == on {
+                past = true
+                continue
+            }
+            if !past || !a.pool[id].sh.fill || a.pool[id].sh.wipe || a.pool[id].sh.atop || a.pool[id].sh.area.len() > 0 || !a.pool[id].sh.tex.is_empty() { continue }
+            if a.pool[id].lo.x > bb.1.x || a.pool[id].hi.x < bb.0.x || a.pool[id].lo.y > bb.1.y || a.pool[id].hi.y < bb.0.y { continue }
+            for r in tidy(rings(a.pool[id].sh, 0.12)) {
+                n += r.len()
+                cut.push(r.clone())
+            }
+        }
+    }
+    if cut.len() == 0 || n > 2500 { return v }
+    let out: Vec<Vec<P>> = []
+    for r in weld_rings(v, cut).0 { out.push(thinned(r, 0.04)) }
+    // Only what is still in one piece with the start.
+    let at = out.len()
+    let best: f32 = 1.0e30
+    for k in 0..out.len() { if area(out[k]) > 0.0 && area(out[k]) < best && inside(out[k], p) {
+        at = k
+        best = area(out[k])
+    } }
+    if at == out.len() { return v }
+    let one: Vec<Vec<P>> = []
+    for k in 0..out.len() { if k == at || area(out[k]) < 0.0 && inside(out[at], out[k][0]) { one.push(out[k].clone()) } }
+    one
+}
+
+// ---- The stroke under the pen
+pub fn App.ask_area(mut a: App, p: P) needs { Host } {
+    a.fence.area.clear()
+    a.fence.mask = .None
+    a.fence.asked = a.area_now()
+    a.fence.from = p
+    if a.fence.asked { let _ = a.find_area(3.0) }
+}
+/// Finds the area once the outlines are there. False when the stroke has to go: nothing closes it in.
+pub fn App.find_area(mut a: App, ms: f32) -> bool needs { Host } {
+    if !a.fence.asked || !a.fence_step(ms) { return true }
+    a.fence.asked = false
+    let all: Vec<Vec<P>> = []
+    let grow: f32 = 0.0
+    let nth: u64 = 0
+    for m in a.mirrors() {
+        let p = m.apply(a.fence.from)
+        nth += 1
+        if nth > 1 && inside_all(all, p) { continue }
+        let r = a.area_at(p)
+        if r.0.len() == 0 && nth == 1 {
+            a.say("Nothing closes this spot in. Close the line, or set Inside to Off")
+            if a.drag == .Ink {
+                a.drag = .None
+                a.ink.on = false
+            }
+            return false
+        }
+        grow = fmax(grow, r.1)
+        for q in r.0 { all.push(q.clone()) }
+    }
+    a.fence.mask = .Some(a.mask_of(all, grow, 999999999))
+    a.fence.area = move all
+    a.fence.grow = grow
+    true
+}
+/// Keeps the outlines up to date while Area is chosen, a few milliseconds per frame.
+pub fn App.fence_idle(mut a: App) needs { Host } {
+    if a.fence.asked {
+        let _ = a.find_area(8.0)
+        a.frames = 3
+        return
+    }
+    if a.inp.layer && a.brush.mode == MODE_OIL && a.drag == .None {
+        // Live oil has to know what its layer covers.
+        for id in a.doc.layers[a.cur].items.clone() { if a.fence.kept.len() <= id || a.fence.kept[id].ver != a.pool[id].ver {
+            a.keep_rings(id)
+            a.frames = 3
+            return
+        } }
+    }
+    if !a.inp.area || a.drag != .None || a.tool != .Brush && a.tool != .Shape { return }
+    if !a.fence_step(4.0) {
+        a.frames = 3
+        return
+    }
+    // Then the outlines of single strokes, so that starting on one doesn't wait either.
+    if a.fence.at < a.fence.ids.len() {
+        a.keep_own(a.fence.ids[a.fence.at])
+        a.fence.at += 1
+        a.frames = 3
+    }
+}
+
+// ---- For live oil
+/// Marks the cells of a grid whose middle lies within the rings, however often they wind around it.
+pub fn mark_cells(mut g: Vec<u8>, w: u64, h: u64, cell: f32, rs: Vec<Vec<P>>, v: u8) {
+    if w == 0 || h == 0 || rs.len() == 0 { return }
+    let bb = bounds(rs)
+    let y0 = clampf(std.f32.floor(bb.0.y / cell), 0.0, h.to_f32()).to_u64()
+    let y1 = clampf(std.f32.ceil(bb.1.y / cell), 0.0, h.to_f32()).to_u64()
+    if y1 <= y0 { return }
+    let rows: Vec<Vec<(f32, i64)>> = []
+    for _ in y0..y1 { rows.push([]) }
+    for r in rs { for i in 0..r.len() {
+        let a = r[i]
+        let b = r[if i + 1 < r.len() { i + 1 } else { 0 }]
+        if a.y == b.y { continue }
+        let s: i64 = if a.y < b.y { 1 } else { -1 }
+        // Rows whose middle lies between the ends.
+        let from = clampf(std.f32.ceil(fmin(a.y, b.y) / cell - 0.5), y0.to_f32(), y1.to_f32()).to_u64()
+        let to = clampf(std.f32.ceil(fmax(a.y, b.y) / cell - 0.5), y0.to_f32(), y1.to_f32()).to_u64()
+        for y in from..to { rows[y - y0].push((a.x + (b.x - a.x) * ((y.to_f32() + 0.5) * cell - a.y) / (b.y - a.y), s)) }
+    } }
+    for y in y0..y1 {
+        rows[y - y0].sort_by { p, q => if p.0 < q.0 { Ordering.Less } else { if p.0 > q.0 { Ordering.Greater } else { Ordering.Equal } } }
+        let n: i64 = 0
+        let l = rows[y - y0].len()
+        for k in 0..l {
+            n += rows[y - y0][k].1
+            if n == 0 || k + 1 >= l { continue }
+            let x0 = clampf(std.f32.ceil(rows[y - y0][k].0 / cell - 0.5), 0.0, w.to_f32()).to_u64()
+            let x1 = clampf(std.f32.ceil(rows[y - y0][k + 1].0 / cell - 0.5), 0.0, w.to_f32()).to_u64()
+            for x in x0..x1 { g[y * w + x] = v }
+        }
+    }
+}
+/// Rings as seen from another corner.
+fn moved(rs: Vec<Vec<P>>, o: P) -> Vec<Vec<P>> {
+    let v = rs.clone()
+    if o.x != 0.0 || o.y != 0.0 { for i in 0..v.len() { for k in 0..v[i].len() { v[i][k] = v[i][k].sub(o) } } }
+    v
+}
+/// Keeps the next oil stroke in the bed to what will show of it.
+pub fn App.bed_limits(mut a: App, atop: bool, v: Vec<Vec<P>>) {
+    a.bed.only.clear()
+    if !atop && v.len() == 0 || a.bed.w == 0 { return }
+    let g: Vec<u8> = Vec.filled(a.bed.w * a.bed.h, 0)
+    let w = a.bed.w
+    let h = a.bed.h
+    let cell = a.bed.cell
+    let o = a.bed.o
+    if v.len() > 0 { mark_cells(mut g, w, h, cell, moved(v, o), 1) } else {
+        for id in a.doc.layers[a.cur].items.clone() {
+            let s = a.pool[id].sh.clone()
+            if s.atop || smears(s) || s.area.len() > 0 || !s.tex.is_empty() { continue }
+            a.keep_rings(id)
+            mark_cells(mut g, w, h, cell, moved(a.fence.kept[id].rings, o), if erases(s) { 0 } else { 1 })
+            if s.fill && s.stroke { mark_cells(mut g, w, h, cell, moved(tidy(rings(s, 0.2)), o), 1) }
+        }
+    }
+    a.bed.only = move g
+}
+
+// ---- On the graphics card
+priv fn mask_edges(mut m: Mesh, r: [P], up: bool) {
+    let n = r.len()
+    if n < 3 { return }
+    let o = r[0]
+    for i in 0..=n {
+        let p = if up { r[i % n] } else { r[(n - i) % n] }
+        m.v.push(Vtx { x: p.x, y: p.y, u: o.x, v: o.y, w: if i == n { 0.0 } else { 1.0 } })
+    }
+}
+pub fn mask_mesh(v: Vec<Vec<P>>, grow: f32) -> Mesh {
+    let m = Mesh {}
+    let sum: f32 = 0.0
+    for r in v { sum += area(r) }
+    for r in v { mask_edges(mut m, r, sum >= 0.0) }
+    if grow <= 0.0 { return m }
+    // Wider by a band and round corners along the border; all of it turns the way paint does, so it only adds.
+    for r in v { for k in 0..r.len() {
+        let a = r[k]
+        let b = r[(k + 1) % r.len()]
+        let u = b.sub(a).unit().perp().mul(grow)
+        if u.len() < grow * 0.5 { continue }
+        mask_edges(mut m, [a.sub(u), b.sub(u), b.add(u), a.add(u)], true)
+        let c: Vec<P> = []
+        for i in 0..8u64 { c.push(a.add(pt(std.f32.cos(i.to_f32() * 0.7853982), std.f32.sin(i.to_f32() * 0.7853982)).mul(grow))) }
+        mask_edges(mut m, c, true)
+    } }
+    m
+}
+@overflow(wrap) fn mask_key(v: Vec<Vec<P>>, grow: f32) -> u64 {
+    let h: u64 = 1469598103934665603
+    for r in v {
+        for p in r { h = (((h ^ std.f32.to_bits(p.x).to_u64()) * 1099511628211) ^ std.f32.to_bits(p.y).to_u64()) * 1099511628211 }
+        h = (h ^ r.len()) * 1099511628211
+    }
+    (h ^ std.f32.to_bits(grow).to_u64()) * 1099511628211
+}
+/// The place of an area's outline in the vertex buffer. `of`: the shape that asks; when it alone used its last one, that place is used again.
+pub fn App.mask_of(mut a: App, v: Vec<Vec<P>>, grow: f32, of: u64) -> u64 needs { Host } {
+    let key = mask_key(v, grow)
+    if a.mask_at.lookup(key) is .Some(k) { return k }
+    let m = mask_mesh(v, grow)
+    let n = m.v.len()
+    let at = a.masks.len()
+    if of < a.pool.len() { if a.pool[of].mask is .Some(k) {
+        if a.masks[k].users < 2 { at = k }
+    } }
+    if at == a.masks.len() { a.masks.push(Mask {}) } else { let _ = a.mask_at.remove(a.masks[at].key) }
+    a.mask_at.insert(key, at)
+    if n > a.masks[at].cap {
+        a.masks[at].start = a.end
+        a.masks[at].cap = n + n / 4
+        a.end += n + n / 4
+    }
+    if n > 0 { let _ = Host.verts(a.masks[at].start, m.v, 0) }
+    a.made += 1
+    a.masks[at].key = key
+    a.masks[at].count = n
+    a.masks[at].ver = a.made
+    at
+}
+/// Finds or makes the outline a shape shows within, and notes that it uses it.
+pub fn App.put_mask(mut a: App, i: u64, v: Vec<Vec<P>>, grow: f32) needs { Host } {
+    let k = a.mask_of(v, grow, i)
+    let was = a.pool[i].mask
+    if was == .Some(k) { return }
+    if was is .Some(o) { if o < a.masks.len() && a.masks[o].users > 0 { a.masks[o].users -= 1 } }
+    a.masks[k].users += 1
+    a.pool[i].mask = .Some(k)
+}
+/// Lays the outline before a shape's own draws; those carry the flag 2.
+pub fn App.mask_draw(a: App, mask: Option<u64>, src: u32, lo: P, hi: P, mut ds: Vec<GDraw>) {
+    if mask is .Some(k) { ds.push(GDraw { kind: K_MASK, start: a.masks[k].start.to_u32(), count: a.masks[k].count.to_u32(), src: src, row: 0, ver: a.masks[k].ver, x0: lo.x, y0: lo.y, x1: hi.x, y1: hi.y }) }
+}
+/// The part of a solid that shows.
+pub fn within_area(s: Shape, move v: Vec<Path>) -> Vec<Path> {
+    if s.area.len() == 0 { return v }
+    let c: Vec<Path> = []
+    for r in s.area { c.push(poly_path(r)) }
+    combine_paths(v, c, .Intersect, true)
+}
+/// Gives a shape the area that was found for the stroke under the pen.
+pub fn App.keep_within(a: App, mut s: Shape) {
+    s.area = a.fence.area.clone()
+    s.grow = a.fence.grow
+}
+/// Whether it is paint that was kept within a space, not a line with a piece rubbed out.
+pub fn Shape.penned(s: Shape) -> bool { s.area.len() > 0 && !s.bit }
+/// The same space, wider by a band and round corners.
+pub fn wider(v: Vec<Vec<P>>, by: f32) -> Vec<Vec<P>> {
+    let out = v.clone()
+    for r in v { for k in 0..r.len() {
+        let a = r[k]
+        let b = r[(k + 1) % r.len()]
+        let u = b.sub(a).unit().perp().mul(by)
+        let q: Vec<P> = [a.sub(u), b.sub(u), b.add(u), a.add(u)]
+        if area(q) < 0.0 { q.reverse() }
+        if u.len() > by * 0.5 { out.push(move q) }
+        out.push(disc(a, by, 1.0))
+    } }
+    weld_rings(out, []).0
+}
+/// What the host has to know: 1 only where its layer has paint, 2 only within the outline before it.
+pub fn Shape.inside_code(s: Shape) -> u32 { (if s.atop { 1u32 } else { 0u32 }) | (if s.area.len() > 0 { 2u32 } else { 0u32 }) }
+/// In a file every area is written once, whatever number of strokes share it.
+pub fn stow_area(mut s: Shape, mut all: Vec<Vec<Vec<P>>>, mut keys: Vec<u64>) {
+    if s.area.len() == 0 { return }
+    let k = mask_key(s.area, 0.0)
+    let at = keys.len()
+    for i in 0..keys.len() { if keys[i] == k { at = i } }
+    if at == keys.len() {
+        keys.push(k)
+        all.push(s.area.clone())
+    }
+    s.area.clear()
+    s.area_at = at + 1
+}

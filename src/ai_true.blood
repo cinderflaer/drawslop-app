@@ -1,0 +1,61 @@
+/// How dark a grainy stroke really is. The app does not paint the same amount of grain at every size: close by, a pencil comes out up to a third darker
+/// than at 100% (measured on 27 Dec: nine pencil strokes 9 to 32% darker at twice the size, brushes without grain 0 to 3%). Artwork is made from close by,
+/// to have every speck, but what was drawn is what it looks like at 100%. So such a stroke is painted once more at that size, and the picture from
+/// close by gets as much paint as that has: its pits get wider, its darkest specks stay as dark as they are.
+namespace drawslop
+
+/// Whether the size a brush is painted at changes how much paint there is.
+fn fills_up(b: Brush) -> bool { b.grainy() || b.mode == MODE_DAB && b.dab.dual > 0 }
+/// The same picture at 100%, when it was asked for from closer by.
+fn Asked.at_full(q: Asked) -> Option<Asked> { if q.k > 1.12 { .Some(Asked { k: 1.0, ..q.clone() }) } else { .None } }
+/// All the paint in a picture: how large a solid patch of it would be on the canvas.
+fn ink_in(z: Shot) -> f32 {
+    let sum: u64 = 0
+    for i in 0..z.px.len() / 4 { sum += z.px[i * 4 + 3].to_u64() }
+    sum.to_f32() / 255.0 / fmax(z.k * z.k, 0.000001)
+}
+/// What every strength becomes when `cut` of it goes: nothing up to there, and the strongest stays what it is.
+fn cut_table(cut: f32, top: f32, part: f32) -> Vec<f32> {
+    let t: Vec<f32> = []
+    for i in 0..256u64 {
+        let v = i.to_f32()
+        t.push(clampf((v - cut) * top / fmax(top - cut, 1.0), 0.0, 255.0) * part)
+    }
+    t
+}
+/// Gives a picture as much paint as `want`. Only ever less: what is too pale from close by was not seen, and paler grain has nothing to be made darker from.
+fn Shot.with_ink(mut z: Shot, want: f32) {
+    let have = ink_in(z)
+    if have <= 0.0 || want <= 0.0 || want > have * 0.98 { return }
+    let count: Vec<u64> = Vec.filled(256, 0)
+    let top: u64 = 0
+    for i in 0..z.px.len() / 4 {
+        let a = z.px[i * 4 + 3].to_u64()
+        count[a] += 1
+        if a > top { top = a }
+    }
+    let goal = want / have
+    let all: f32 = 0.0
+    for i in 0..256u64 { all += count[i].to_f32() * i.to_f32() }
+    let lo: f32 = 0.0
+    // No further than half: grain with hard edges has no weaker rims to give.
+    let hi = top.to_f32() * 0.5
+    for _ in 0..12u64 {
+        let m = (lo + hi) * 0.5
+        if share_left(count, cut_table(m, top.to_f32(), 1.0), all) > goal { lo = m } else { hi = m }
+    }
+    let part = clampf(goal / fmax(share_left(count, cut_table(hi, top.to_f32(), 1.0), all), 0.001), 0.3, 1.0)
+    let t = cut_table(hi, top.to_f32(), part)
+    for i in 0..z.px.len() / 4 {
+        let a = z.px[i * 4 + 3].to_u64()
+        if a == 0 { continue }
+        // Colours lie in it as strong as the paint is.
+        let g = t[a] / a.to_f32()
+        for c in 0..4u64 { z.px[i * 4 + c] = clampf(z.px[i * 4 + c].to_f32() * g + 0.5, 0.0, 255.0).to_u8() }
+    }
+}
+fn share_left(count: Vec<u64>, t: Vec<f32>, all: f32) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..256u64 { sum += count[i].to_f32() * t[i] }
+    sum / fmax(all, 1.0)
+}

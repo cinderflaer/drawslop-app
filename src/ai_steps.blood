@@ -1,0 +1,254 @@
+/// Writing the strokes of an Illustrator file a little at a time. A layer with hundreds of strokes takes seconds on a tablet: in one go the bar would
+/// stand still and nobody could stop it. So what is left to do is a list, last in first out, and each piece is short: a few strokes, one hole, one
+/// mask. Whatever order the pieces are asked for in, the file is the same.
+namespace drawslop
+
+/// A piece of the work. kind: see DO_SPAN; items from..to of layer l with the masks that end in there; n, z, k, at: how far a walk is; ids: strokes for a mask.
+struct Todo { kind: u64 = 0, l: u64 = 0, items: Vec<u64> = [], from: u64 = 0, to: u64 = 0, masks: Vec<(u64, Vec<u64>)> = [], within: bool = false, n: Nest = Nest {}, z: u64 = 0, k: u64 = 0, at: u64 = 0, name: str = "", ids: Vec<u64> = [] }
+/// A part of a layer: looks how deep it gets, and cuts it when that is too deep.
+const DO_SPAN: u64 = 0
+/// Goes along it.
+const DO_WALK: u64 = 1
+/// The end of a group of the drawing.
+const DO_NAME: u64 = 2
+/// The mask of an older part: its beginning, one stroke that takes something away, its end, and grain burnt in later.
+const DO_HOLES: u64 = 3
+const DO_HOLE: u64 = 4
+const DO_SHUT: u64 = 5
+const DO_GRAIN: u64 = 6
+/// How many strokes at once at most.
+const FEW_STROKES: u64 = 4
+
+/// The next piece; false when there is none.
+fn App.write_next(a: App, mut w: AiFile, j: StrokeJob, mut v: Vec<Todo>) -> bool {
+    let .Some(t) = (try v.pop()).ok() else { return false }
+    match t.kind {
+        DO_SPAN => a.write_span(mut w, j, move t, mut v)
+        DO_WALK => a.write_walk(mut w, j, move t, mut v)
+        DO_NAME => w.name_group(t.name)
+        DO_HOLES => a.write_holes(mut w, j, t, mut v)
+        DO_HOLE => a.write_hole(mut w, j, t.ids[0])
+        DO_SHUT => w.mask_shut("Taken away later")
+        _ => { for id in t.ids { if burnt_screen(a.pool[id].sh) is .Some(s) { w.put_screen_mask(s, burn_way(a.pool[id].sh), 0) } } }
+    }
+    true
+}
+fn App.write_span(a: App, mut w: AiFile, j: StrokeJob, move t: Todo, mut v: Vec<Todo>) {
+    // What a smudge takes away is a mask on all before it.
+    if a.take_cut(j, t.l, t.items, t.from, t.to, t.within) is .Some(c) { return a.write_parts(mut w, j, t, c, mut v) }
+    t.n = a.nest_of(j, t.l, t.items, t.from, t.to, t.masks, t.within)
+    if t.n.deep > a.nest_most(t.l, t.within) { if a.nest_cut(j, t.l, t.items, t.from, t.to, t.masks, t.within) is .Some(c) { return a.write_parts(mut w, j, t, c, mut v) } }
+    for _ in t.n.ends { w.o.push_str("u\n") }
+    t.kind = DO_WALK
+    t.at = t.from
+    v.push(move t)
+}
+/// The older part, seen through what is taken from it later on, and then the rest.
+fn App.write_parts(a: App, mut w: AiFile, j: StrokeJob, t: Todo, cut: u64, mut v: Vec<Todo>) {
+    // Grain that is burnt in later has a mask to itself.
+    let grain: Vec<u64> = []
+    let off: Vec<u64> = []
+    for i in cut..t.to {
+        let id = t.items[i]
+        if burnt_screen(a.pool[id].sh).is_some() {
+            grain.push(id)
+            continue
+        }
+        if !rubs_out(a.pool[id].sh) && !j.takes(id) { continue }
+        let met = false
+        for k in t.from..cut { if !met && !rubs_out(a.pool[t.items[k]].sh) && a.nearby(id, t.items[k]) { met = true } }
+        if met { off.push(id) }
+    }
+    for _ in grain { w.o.push_str("u\n") }
+    if off.len() > 0 { w.o.push_str("u\n") }
+    // The last of these comes first.
+    v.push(Todo { l: t.l, items: t.items.clone(), from: cut, to: t.to, masks: masks_in(t.items, cut, t.to, t.masks), within: t.within })
+    if grain.len() > 0 { v.push(Todo { kind: DO_GRAIN, ids: move grain }) }
+    if off.len() > 0 { v.push(Todo { kind: DO_HOLES, ids: move off }) }
+    v.push(Todo { l: t.l, items: t.items.clone(), from: t.from, to: cut, masks: masks_in(t.items, t.from, cut, t.masks), within: t.within })
+}
+/// All of these in a mask, in black: erasers as they rub, smudges as wide as they are.
+fn App.write_holes(a: App, mut w: AiFile, j: StrokeJob, t: Todo, mut v: Vec<Todo>) {
+    w.mask_open_as(false)
+    v.push(Todo { kind: DO_SHUT })
+    for n in 0..t.ids.len() {
+        v.push(Todo { kind: DO_HOLE, ids: [t.ids[t.ids.len() - 1 - n]] })
+    }
+}
+fn App.write_hole(a: App, mut w: AiFile, j: StrokeJob, id: u64) {
+    if rubs_out(a.pool[id].sh) { return a.put_shades(mut w, j, [id]) }
+    let .Some(m) = j.smears.lookup(id) else { return }
+    // Nothing is taken outside the area it was kept in.
+    let s = a.pool[id].sh.clone()
+    if area_key(s) > 0 { w.o.push_str("%_q\n") }
+    if m.gone.len() > 0 { w.put_gone(m.gone) } else { for k in 0..m.bands.len() { if m.bands[k].len() > 0 { w.put_hole(j.holes.lookup(way_key(id, k)) ?? hole_rings(m.ways[k].r, m.bands[k], m.flat)) } } }
+    if area_key(s) > 0 { w.put_cut(w.area_cut(s), false, "%_", "") }
+}
+/// Whether the strokes before and after this place have nothing to do with each other: neither lies in an area nor only on paint.
+fn App.parts_at(a: App, items: Vec<u64>, i: u64) -> bool {
+    for n in [i - 1, i] { if a.pool[items[n]].sh.atop || area_key(a.pool[items[n]].sh) > 0 { return false } }
+    true
+}
+/// On to the next place where a mask ends, a group begins, or smudges begin or end that take paint away; or a few strokes further.
+fn App.write_walk(a: App, mut w: AiFile, j: StrokeJob, move t: Todo, mut v: Vec<Todo>) {
+    if t.z < t.n.runs.len() && t.at == t.n.runs[t.z].1 {
+        w.end_knock("Smudged")
+        t.z += 1
+    }
+    while t.k < t.n.ends.len() && t.n.ends[t.k].0 == t.at {
+        let grain = a.pool[t.n.ends[t.k].1[0]].sh.clone()
+        if burnt_screen(grain) is .Some(s) {
+            w.put_screen_mask(s, burn_way(grain), 0)
+            t.k += 1
+            continue
+        }
+        w.o.push_str("$MASK_OPEN%_0 /Bool (Clipping) ,\n%_0 /Bool (Disabled) ,\n%_X=\n%_0 Ae\n%_u\n")
+        a.put_shades(mut w, j, t.n.ends[t.k].1)
+        w.mask_shut("Erased")
+        t.k += 1
+    }
+    if t.at >= t.to { return }
+    for b in t.n.begins { if b == t.at { w.o.push_str("u\nu\n") } }
+    if t.z < t.n.runs.len() && t.at == t.n.runs[t.z].0 {
+        // Said out loud that in here nothing replaces anything, or it would do as the group around it.
+        w.o.push_str("U\n0 1 0 0 0 Xy\n0 0 Xd\n6 () XW\n")
+    }
+    let whole: Option<(u64, u64, str)> = .None
+    for g in t.n.gs { if g.0 == t.at { whole = .Some((g.0, g.1, g.2.clone())) } }
+    if whole is .Some(g) {
+        let own: Vec<(u64, Vec<u64>)> = []
+        for m in t.masks { if m.0 > g.0 && m.0 < g.1 { own.push((m.0, m.1.clone())) } }
+        let fast = false
+        for q in a.doc.layers[t.l].groups { if q.lock && !q.hide && q.items.contains(t.items[g.0]) { fast = true } }
+        w.o.push_str(if fast { "1 A\nu\n0 A\n" } else { "u\n" })
+        let part = Todo { l: t.l, items: t.items.clone(), from: g.0, to: g.1, masks: move own, within: true }
+        t.at = g.1
+        v.push(move t)
+        v.push(Todo { kind: DO_NAME, name: g.2.clone() })
+        v.push(move part)
+        return
+    }
+    let stop = t.to
+    if t.k < t.n.ends.len() && t.n.ends[t.k].0 < stop { stop = t.n.ends[t.k].0 }
+    for g in t.n.gs { if g.0 > t.at && g.0 < stop { stop = g.0 } }
+    for b in t.n.begins { if b > t.at && b < stop { stop = b } }
+    if t.z < t.n.runs.len() { for e in [t.n.runs[t.z].0, t.n.runs[t.z].1] { if e > t.at && e < stop { stop = e } } }
+    for g in a.doc.layers[t.l].groups { if j.hidden && g.hide {
+        if g.gap == t.items[t.at] { a.put_unseen(mut w, j, t.l, g) }
+        for i in t.at + 1..stop { if g.gap == t.items[i] { stop = i } }
+    } }
+    let few = t.at + FEW_STROKES
+    while few < stop && !a.parts_at(t.items, few) { few += 1 }
+    if few < stop { stop = few }
+    a.put_stretch(mut w, j, t.items, t.at, stop)
+    t.at = stop
+    v.push(move t)
+}
+
+// ---- The whole drawing
+/// A file being written: which layer, and what is left to do in it. kinds: how many brushes are in it; blocks: what is written, to be packed.
+struct Writing { w: AiFile = AiFile {}, v: Vec<Todo> = [], n: u64 = 0, open: bool = false, cut: bool = false, edge: Option<(Vec<Path>, bool)> = .None, under: Vec<u64> = [], kinds: u64 = 0, done: bool = false, raw: Vec<Vec<u8>> = [], packed: Vec<Vec<u8>> = [] }
+/// Begins one: the paper.
+fn App.writing_of(a: App, set: ExportSet, z: Zone) -> Writing {
+    let q = Writing { w: AiFile { later: true } }
+    q.w.x = z.x.to_f64()
+    q.w.top = (z.y + z.h).to_f64()
+    q.w.zone = z
+    if set.paper && !a.doc.clear {
+        // The paper is not in the way when things are selected.
+        ai_layer(mut q.w.o, "Paper", true, true)
+        let s = AiWay {}
+        q.w.box_on(mut s, z.x.to_f64(), z.y.to_f64(), z.w.to_f64(), z.h.to_f64())
+        let c = a.paper_shade()
+        q.w.put_way(mut s, ai_unit(c), 1.0, false)
+        put_name(mut q.w.o, "Paper")
+        ai_layer_end(mut q.w.o, 0, 1.0, false)
+    }
+    q
+}
+fn App.layer_opens(a: App, mut q: Writing, j: StrokeJob, l: u64) {
+    ai_layer(mut q.w.o, a.doc.layers[l].name, a.doc.layers[l].visible, a.doc.layers[l].locked)
+    let on = a.lies_on(l)
+    q.cut = a.doc.layers[l].clip && on < l && !a.doc.layers[on].clip
+    q.under = if q.cut { a.doc.layers[on].items.clone() } else { [] }
+    q.edge = if q.cut { a.solid_cut(q.under) } else { .None }
+    if q.cut { if q.edge.is_some() { q.w.cut_open() } else { q.w.o.push_str("u\n") } }
+    // Grain that is only switched on, not burnt in, lies over the whole layer.
+    if screen_of(a.grain_of(l).0.to_u64()).is_some() { q.w.o.push_str("u\n") }
+    let items = a.behind_first(l)
+    q.v = [Todo { l: l, items: items.clone(), to: items.len(), masks: a.mask_ends(items) }]
+}
+/// The layer a clipped one is clipped to.
+fn App.lies_on(a: App, l: u64) -> u64 {
+    let on = l
+    while on > 0 && a.doc.layers[on].clip { on -= 1 }
+    on
+}
+fn App.layer_shuts(a: App, mut q: Writing, j: StrokeJob, l: u64) {
+    if screen_of(a.grain_of(l).0.to_u64()) is .Some(s) { q.w.put_screen_mask(s, Mat {}, 0) }
+    if q.cut { a.put_seen_end(mut q.w, j, std.mem.replace(mut q.edge, .None), std.mem.replace(mut q.under, []), "On ${a.doc.layers[a.lies_on(l)].name}") }
+    let mixes = false
+    for i in a.doc.layers[l].items { if a.pool[i].sh.stroke && a.pool[i].sh.brush.mode == MODE_DAB && a.pool[i].sh.brush.dab.tool == 0 && a.pool[i].sh.brush.dab.blend > 0 && !rubs_out(a.pool[i].sh) { mixes = true } }
+    ai_layer_end(mut q.w.o, a.doc.layers[l].blend, a.doc.layers[l].opacity.to_f64(), mixes)
+}
+/// How many blocks are packed at once: about what every core can do in a moment.
+const PACKS: u64 = 3
+/// The next bit; false when the file is complete, in `packed`.
+fn App.writing_step(a: App, mut q: Writing, j: StrokeJob, pw: f32, ph: f32) -> bool needs { std.tasks.Tasks } {
+    if q.n < j.layers.len() {
+        let l = j.layers[q.n]
+        if !q.open {
+            q.open = true
+            a.layer_opens(mut q, j, l)
+            return true
+        }
+        if a.write_next(mut q.w, j, mut q.v) { return true }
+        a.layer_shuts(mut q, j, l)
+        q.open = false
+        q.n += 1
+        return true
+    }
+    // Strokes with artwork of their own leave the brush they shared, and its grain, without anyone who has it: only what is used goes in,
+    // and what smudged, which can be put on a line.
+    if q.kinds < j.kinds.len() {
+        let i = q.kinds
+        q.kinds += 1
+        if q.w.on.contains(i) || a.only_smears(j, i) { q.w.put_kind(j.kinds[i], i + 1) }
+        return true
+    }
+    if !q.done {
+        q.done = true
+        // Only the swatches that some stroke is seen through.
+        // They come before the brushes: Illustrator refuses the file otherwise.
+        let brushes = std.mem.replace(mut q.w.pats, std.bytes.Bytes.new())
+        let papers: Vec<str> = []
+        for k in j.kinds { if k.paper.on() && !papers.contains(k.paper.name) {
+            papers.push(k.paper.name.clone())
+            for i in 0..k.paper.kinds.len() { if q.w.seen.contains(k.paper.word(i)) { q.w.put_paper(k.paper, if k.paper.sheet_at > 0 { j.swatches[k.paper.sheet_at - 1] } else { k.paper }, i) } }
+        } }
+        q.w.pats.push_bytes(brushes.view_of())
+        q.raw = q.w.finish(pw, ph)
+        return true
+    }
+    if q.packed.len() >= q.raw.len() { return false }
+    let some: Vec<Vec<u8>> = []
+    for i in q.packed.len()..q.raw.len() { if some.len() < PACKS { some.push(std.mem.replace(mut q.raw[i], [])) } }
+    for e in packed_all(some) { q.packed.push(e.clone()) }
+    true
+}
+/// How far it is, 0 to 1.
+fn Writing.part(q: Writing, j: StrokeJob) -> f32 {
+    let layers = fmax(j.layers.len().to_f32(), 1.0)
+    // Of the layer at hand: what lies behind the place where it is.
+    let here: f32 = 0.0
+    if q.open { for t in q.v { if t.kind == DO_WALK && !t.within && t.items.len() > 0 { here = fmax(here, t.at.to_f32() / t.items.len().to_f32()) } } }
+    let kinds = q.kinds.to_f32() / fmax(j.kinds.len().to_f32(), 1.0)
+    let packs = if q.done { q.packed.len().to_f32() / fmax(q.raw.len().to_f32(), 1.0) } else { 0.0 }
+    fmin((q.n.to_f32() + here) / layers, 1.0) * 0.6 + kinds * 0.1 + packs * 0.3
+}
+/// The whole drawing as live strokes, in Illustrator's words, packed in pieces, all in one go.
+pub fn App.stroke_blocks(a: App, j: StrokeJob, set: ExportSet, z: Zone, pw: f32, ph: f32) -> Vec<Vec<u8>> needs { std.tasks.Tasks } {
+    let q = a.writing_of(set, z)
+    while a.writing_step(mut q, j, pw, ph) {}
+    std.mem.replace(mut q.packed, [])
+}

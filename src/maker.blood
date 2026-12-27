@@ -1,0 +1,236 @@
+/// Making brushes: tips and grains from drawings and photos, starting points and lucky dips.
+namespace drawslop
+
+/// Outlines of a shape as one part, solid rings one way and holes the other.
+fn shape_part(s: Shape, c: P, k: f32) -> Vec<Part> {
+    let out: Vec<Part> = []
+    if s.fill {
+        let rs = if s.tex.is_empty() { rings(s, 0.05) } else { stamp_rings(s) }
+        if rs.len() < 200 { orient_odd(mut rs) } else { rs = combine(rs, [], .Unite) }
+        out.push(to_part(rs, c, k, clampf(ink_of(s.fc.r, s.fc.g, s.fc.b) * s.fc.a, 0.0, 1.0)))
+    }
+    if s.stroke {
+        let rs = solid_stroke(s)
+        orient_odd(mut rs)
+        out.push(to_part(rs, c, k, clampf(ink_of(s.sc.r, s.sc.g, s.sc.b) * s.sc.a * s.brush.opacity, 0.0, 1.0)))
+    }
+    out
+}
+/// Turns artwork into a new brush in Mine: a tip that is stamped, a stroke that is stretched, or a repeating pattern.
+pub fn App.brush_from(mut a: App, shapes: Vec<Shape>, mode: u64, name: str) -> bool needs { std.tasks.Tasks } {
+    let all: Vec<Vec<P>> = []
+    for s in shapes {
+        if s.fill { for r in (if s.tex.is_empty() { rings(s, 0.15) } else { stamp_rings(s) }) { all.push(r.clone()) } }
+        if s.stroke { for r in outline(s) { all.push(r.clone()) } }
+    }
+    if all.len() == 0 { return false }
+    let bb = bounds(all)
+    let w = bb.1.x - bb.0.x
+    let h = bb.1.y - bb.0.y
+    if w < 0.01 || h < 0.01 { return false }
+    let mid = bb.0.mix(bb.1, 0.5)
+    let stamp = mode == MODE_STAMP || mode == MODE_DAB
+    let side = fmax(w, h)
+    let k = if stamp { 15360.0 / side } else { ART_Q * 2.0 / h }
+    let c = if stamp { pt(mid.x - 8000.0 / k, mid.y - 8000.0 / k) } else { mid }
+    let parts: Vec<Part> = []
+    let best: f32 = 0.0
+    // Every core takes the next one.
+    for q in std.tasks.par_map_dynamic(shapes, 1, { s => shape_part(s, c, k) }) { for p in q { if p.n.len() > 0 {
+        best = fmax(best, p.tone)
+        parts.push(p.clone())
+    } } }
+    if parts.len() == 0 { return false }
+    // White artwork still makes a full-strength brush.
+    for p in mut parts { p.tone = if best < 0.05 { 1.0 } else { fmax(p.tone / best, 0.04) } }
+    let b = if stamp {
+        let t = a.take_tip(Pic { name: name.clone(), parts: move parts })
+        Brush { size: clampf(side, 12.0, 160.0), min_size: 0.5, mode: MODE_DAB, smooth: 0.4, dab: Dab { p_grain: 0.0, main: Tip { tip: t, spacing: 0.9 } } }
+    } else {
+        let t = a.take_art(Art { name: name.clone(), parts: move parts, aspect: w / h })
+        Brush { size: clampf(h, 12.0, 80.0), min_size: 0.5, mode: mode, tip: t, spacing: 0.0, smooth: 0.45 }
+    }
+    a.new_preset(name, b)
+    true
+}
+pub fn App.new_preset(mut a: App, name: str, b: Brush) {
+    a.presets.push(Preset { name: name.clone(), group: 5, b: homed(b) })
+    a.remember()
+    a.preset = a.presets.len() - 1
+    a.held = a.key_of(a.preset)
+    a.group = 5
+    a.brush = homed(b)
+    a.tool = .Brush
+}
+fn median_edge(px: Vec<u8>) -> f32 {
+    let bins: Vec<u64> = Vec.filled(256, 0)
+    for i in 0..TILE {
+        bins[px[i].to_u64()] += 1
+        bins[px[(TILE - 1) * TILE + i].to_u64()] += 1
+        bins[px[i * TILE].to_u64()] += 1
+        bins[px[i * TILE + TILE - 1].to_u64()] += 1
+    }
+    let sum: u64 = 0
+    for i in 0..256u64 {
+        sum += bins[i]
+        if sum >= TILE * 2 { return i.to_f32() }
+    }
+    128.0
+}
+/// A photo of a mark becomes a tip: whatever differs from the background is ink, stretched to full strength.
+pub fn photo_tip(px: Vec<u8>) -> Vec<u8> {
+    let bg = median_edge(px)
+    let v: Vec<f32> = []
+    let bins: Vec<u64> = Vec.filled(256, 0)
+    for c in px {
+        let q = std.f32.abs(c.to_f32() - bg)
+        v.push(q)
+        bins[q.to_u64()] += 1
+    }
+    // The strongest two hundredths set full ink, so one stray dark speck can't.
+    let hi: u64 = 255
+    let sum: u64 = 0
+    while hi > 12 {
+        sum += bins[hi]
+        if sum > px.len() / 50 { break }
+        hi -= 1
+    }
+    let out: Vec<u8> = []
+    for y in 0..TILE {
+        for x in 0..TILE {
+            let t = clampf((v[y * TILE + x] / hi.to_f32() - 0.10) / 0.80, 0.0, 1.0)
+            let e = fmin(fmin(x.to_f32(), 511.0 - x.to_f32()), fmin(y.to_f32(), 511.0 - y.to_f32()))
+            out.push((t * clampf(e / 14.0, 0.0, 1.0) * 255.0 + 0.5).to_u8())
+        }
+    }
+    out
+}
+/// Asks for a photo. Returns the new tip's number.
+pub fn App.photo_to_tip(mut a: App) -> Option<u64> needs { Host, std.sys.Fs } {
+    let .Some(p) = a.ask(5) else { return .None }
+    let px: Vec<u8> = Vec.filled(TILE * TILE, 0)
+    if Host.image(0, p, mut px) == 0 {
+        a.say("Could not read that image")
+        return .None
+    }
+    a.say("New tip made from the photo")
+    .Some(a.take_tip(Pic { name: file_name(p), data: pack_px(photo_tip(px)) }))
+}
+pub fn App.photo_to_grain(mut a: App) -> Option<u64> needs { Host, std.sys.Fs } {
+    let .Some(p) = a.ask(5) else { return .None }
+    let px: Vec<u8> = Vec.filled(TILE * TILE, 0)
+    if Host.image(1, p, mut px) == 0 {
+        a.say("Could not read that image")
+        return .None
+    }
+    a.say("New seamless grain made from the photo")
+    .Some(a.take_grain(Pic { name: file_name(p), data: pack_px(even_out(seamless(px))) }))
+}
+/// The tip's strengths as they are now, built in or your own.
+pub fn App.tip_tone(a: App, t: u64) -> Tone needs { std.sys.Fs } { tone_of(a.pic_of(t), a.raw_of_tip(t)) }
+/// The picture behind a tip number; without one its name says which of the app's own tips it is.
+pub fn App.pic_of(a: App, t: u64) -> Drawn {
+    if t < USER_TIP { return Drawn { own: t } }
+    if t - USER_TIP < a.tips.len() { Drawn { own: 1, pic: .Some(a.tips[t - USER_TIP].clone()) } } else { Drawn { own: 1 } }
+}
+pub fn App.raw_of_tip(a: App, t: u64) -> Vec<u8> needs { std.sys.Fs } { if t >= USER_TIP && t - USER_TIP < a.tips.len() { pic_raw(a.tips[t - USER_TIP], a.data) } else { [] } }
+/// One of the app's own tips or papers, or a picture.
+pub struct Drawn { own: u64 = 0, pic: Option<Pic> = .None }
+pub fn tone_of(q: Drawn, raw: Vec<u8>) -> Tone {
+    let .Some(p) = q.pic else { return Tone { v: tip_draw(q.own) } }
+    pic_tone(p, px_of(p, raw))
+}
+/// The tip pixel for pixel with two empty ones around it, and the size of that: what Photoshop brushes paint with.
+pub fn App.tip_exact(a: App, t: u64) -> (Vec<u8>, u64, u64) needs { std.sys.Fs } { exact_of(a.pic_of(t), a.raw_of_tip(t)) }
+pub fn exact_of(q: Drawn, raw: Vec<u8>) -> (Vec<u8>, u64, u64) {
+    if q.pic is .Some(p) { if p.w > 0 {
+        let px = px_of(p, raw)
+        if px.len() != p.w * p.h { return (Vec.filled(25, 0), 5, 5) }
+        return (ringed(px, p.w, p.h, 0), p.w + 4, p.h + 4)
+    } }
+    // Drawn tips fill 512 pixels where a sampled one would have 500.
+    let v = tone_of(q, raw)
+    let px: Vec<u8> = []
+    for x in v.v { px.push((clampf(x, 0.0, 1.0) * 255.0 + 0.5).to_u8()) }
+    let cut = v.n * 6 / 512
+    (ringed(px, v.n, v.n, cut), v.n - 2 * cut + 4, v.n - 2 * cut + 4)
+}
+/// A picture without its outer `cut` pixels, in a ring of two empty ones.
+fn ringed(px: Vec<u8>, w: u64, h: u64, cut: u64) -> Vec<u8> {
+    let wide = w - 2 * cut + 4
+    let out: Vec<u8> = Vec.filled(wide * (h - 2 * cut + 4), 0)
+    for y in cut..h - cut { for x in cut..w - cut { out[(y - cut + 2) * wide + x - cut + 2] = px[y * w + x] } }
+    out
+}
+/// The same tone at another size.
+fn Tone.to(t: Tone, n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.filled(n * n, 0.0)
+    for y in 0..n { for x in 0..n { v[y * n + x] = t.v[(y * t.n / n) * t.n + x * t.n / n] } }
+    v
+}
+/// Reworks a tip into a new one. 0 swaps ink and holes, 1 hardens, 2 breaks it up with a grain, 3 tears its edge.
+pub fn App.rework_tip(mut a: App, t: u64, how: u64) -> u64 needs { std.sys.Fs } {
+    let v = a.tip_tone(t).to(TILE)
+    let g: Vec<u8> = if how == 2 { grain_draw(3) } else { if how == 3 { grain_draw(1) } else { [] } }
+    let px: Vec<u8> = []
+    for y in 0..TILE {
+        for x in 0..TILE {
+            let i = y * TILE + x
+            let u = (x.to_f32() - 255.5) / 256.0
+            let w = (y.to_f32() - 255.5) / 256.0
+            let r = std.f32.sqrt(u * u + w * w)
+            let q = match how {
+                0 => (1.0 - v[i]) * (1.0 - sm(0.86, 0.94, r))
+                1 => sm(0.35, 0.65, v[i])
+                2 => {
+                    // Read the paper at half size, so the teeth are big enough to see in a tip.
+                    let n = g[(y / 2) * TILE + x / 2].to_f32() / 255.0
+                    v[i] * sm(0.30, 0.52, n)
+                }
+                _ => {
+                    let n = g[(y / 2) * TILE + x / 2].to_f32() / 255.0
+                    v[i] * sm(0.0, 0.10, n - sm(0.45, 0.98, r))
+                }
+            }
+            px.push((clampf(q, 0.0, 1.0) * 255.0 + 0.5).to_u8())
+        }
+    }
+    let names: [str; 4] = ["Inverted", "Hardened", "Grainy", "Torn"]
+    a.take_tip(Pic { name: names[how].clone(), data: pack_px(px) })
+}
+/// Good places to start from, one per way of working.
+pub const STARTS: [str; 9] = ["Rough Inker", "Dry Inker", "Studio Pencil", "Pastel Stick", "Bristle Brush", "Wet Oil", "Watercolour Wash", "Lichen Spatter", "Foliage"]
+pub fn start_brush(name: str) -> Brush {
+    for p in textured() { if p.name == name { return p.b } }
+    Brush { mode: MODE_DAB }
+}
+@inline fn dip(seed: u64, k: u64) -> f32 { rand01((seed % 1000000) * 97 + k) }
+/// A random but usable brush: picks a family, then varies what makes sense for it.
+pub fn lucky(seed: u64) -> Brush {
+    let b = start_brush(STARTS[(dip(seed, 1) * 7.99).to_u64()])
+    let m = b.dab.main
+    let soft = m.build < 1.0
+    m.tip = (dip(seed, 2) * 17.99).to_u64()
+    if m.grain > 0 || dip(seed, 3) < 0.5 {
+        m.grain = 1 + (dip(seed, 4) * 11.99).to_u64()
+        m.gscale = 0.6 + dip(seed, 5) * 1.2
+        m.depth = 0.45 + dip(seed, 6) * 0.45
+        m.contrast = 0.35 + dip(seed, 7) * 0.5
+        if dip(seed, 8) < 0.3 {
+            m.grain = 5
+            m.move_g = 0.05
+        }
+    }
+    m.spacing = clampf(m.spacing * (0.7 + dip(seed, 9) * 0.9), 0.02, 0.6)
+    m.turn = if dip(seed, 10) < 0.5 { 1.0 } else { dip(seed, 11) * 0.1 }
+    m.size_jit = dip(seed, 12) * 0.4
+    m.flip = 1.0
+    b.dab.main = m
+    b.dab.p_grain = 0.6 + dip(seed, 13) * 0.35
+    if dip(seed, 14) < 0.25 && !soft {
+        b.dab.dual = 1 + (dip(seed, 15) * 5.99).to_u64()
+        b.dab.second = Tip { tip: 10 + (dip(seed, 16) * 6.99).to_u64(), size: 1.0 + dip(seed, 17), spacing: 0.25, turn: 1.0, size_jit: 0.4, flip: 1.0, side: 0.2, count: 2.0 }
+    }
+    b.size = clampf(b.size * (0.7 + dip(seed, 18) * 0.8), 6.0, 120.0)
+    b
+}

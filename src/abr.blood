@@ -1,0 +1,829 @@
+/// Reads Photoshop brush libraries (.abr, version 6 and up): the tips, the paper textures, the folders and every setting.
+/// Files can be a gigabyte, so pictures are read one at a time and kept as files of their own.
+namespace drawslop
+
+/// One value of the settings tree, stored flat: `child` and `next` point at other entries, 0 is none.
+struct Leaf { key: str = "", n: f64 = 0.0, s: str = "", child: u64 = 0, next: u64 = 0 }
+struct Tree { v: Vec<Leaf> = [Leaf {}], bad: bool = false }
+/// Big-endian reading from bytes. Past the end everything reads as zero and `bad` is set.
+struct Cut { b: Vec<u8> = [], at: u64 = 0, bad: bool = false }
+
+fn Cut.byte(mut c: Cut) -> u64 {
+    if c.at >= c.b.len() {
+        c.bad = true
+        return 0
+    }
+    c.at += 1
+    c.b[c.at - 1].to_u64()
+}
+fn Cut.num(mut c: Cut, n: u64) -> u64 {
+    let r: u64 = 0
+    for _ in 0..n { r = (r << 8) | c.byte() }
+    r
+}
+fn Cut.int(mut c: Cut) -> i64 {
+    let v = c.num(4).to_i64()
+    if v >= 2147483648 { v - 4294967296 } else { v }
+}
+fn Cut.skip(mut c: Cut, n: u64) {
+    c.at += n
+    if c.at > c.b.len() {
+        c.at = c.b.len()
+        c.bad = true
+    }
+}
+fn Cut.chars(mut c: Cut, n: u64) -> str {
+    let v: Vec<u8> = []
+    for _ in 0..n {
+        if c.bad { break }
+        v.push(c.byte().to_u8())
+    }
+    std.text.from_utf8_lossy(v)
+}
+/// Text stored as two bytes per letter, with a closing zero.
+fn Cut.wide(mut c: Cut) -> str {
+    let n = c.num(4)
+    let v: Vec<u8> = []
+    for _ in 0..n {
+        if c.bad { break }
+        let q = c.num(2)
+        if q == 0 { continue }
+        if q >= 0xD800 && q < 0xDC00 {
+            // Signs outside the first 65536 come as two halves.
+            let w = 0x10000 + ((q - 0xD800) << 10) + ((c.num(2) - 0xDC00) & 1023)
+            v.push((240 | (w >> 18)).to_u8())
+            v.push((128 | ((w >> 12) & 63)).to_u8())
+            v.push((128 | ((w >> 6) & 63)).to_u8())
+            v.push((128 | (w & 63)).to_u8())
+            continue
+        }
+        if q < 128 { v.push(q.to_u8()) } else { if q < 2048 {
+            v.push((192 | (q >> 6)).to_u8())
+            v.push((128 | (q & 63)).to_u8())
+        } else {
+            v.push((224 | (q >> 12)).to_u8())
+            v.push((128 | ((q >> 6) & 63)).to_u8())
+            v.push((128 | (q & 63)).to_u8())
+        } }
+    }
+    std.text.from_utf8_lossy(v)
+}
+fn Cut.key(mut c: Cut) -> str {
+    let n = c.num(4)
+    c.chars(if n == 0 { 4 } else { n })
+}
+fn Cut.id(mut c: Cut) -> str {
+    let n = c.byte()
+    c.chars(n).replace("$", "")
+}
+/// Reads one value and returns where it went.
+fn Tree.item(mut t: Tree, mut c: Cut, kind: str, key: str, depth: u64) -> u64 {
+    t.v.push(Leaf { key: key.clone() })
+    let i = t.v.len() - 1
+    if depth > 40 {
+        t.bad = true
+        return i
+    }
+    if kind == "Objc" || kind == "GlbO" { t.object(mut c, i, depth) } else { if kind == "VlLs" {
+        let n = c.num(4)
+        let last: u64 = 0
+        for _ in 0..n {
+            if c.bad || t.bad { break }
+            let q = c.chars(4)
+            let k = t.item(mut c, q, "", depth + 1)
+            if last == 0 { t.v[i].child = k } else { t.v[last].next = k }
+            last = k
+        }
+    } else { if kind == "doub" { t.v[i].n = std.f64.from_bits(c.num(8)) } else { if kind == "UntF" {
+        let _ = c.num(4)
+        t.v[i].n = std.f64.from_bits(c.num(8))
+    } else { if kind == "TEXT" { t.v[i].s = c.wide() } else { if kind == "enum" {
+        let _ = c.key()
+        t.v[i].s = c.key()
+    } else { if kind == "long" { t.v[i].n = c.int().to_f64() } else { if kind == "comp" { let _ = c.num(8) } else { if kind == "bool" { t.v[i].n = c.byte().to_f64() } else { if kind == "type" || kind == "GlbC" {
+        let _ = c.wide()
+        t.v[i].s = c.key()
+    } else { if kind == "tdta" || kind == "alis" {
+        let n = c.num(4)
+        c.skip(n)
+    } else { if kind == "UnFl" {
+        let _ = c.num(4)
+        let n = c.num(4)
+        c.skip(n * 8)
+    } else { t.bad = true } } } } } } } } } } } }
+    i
+}
+fn Tree.object(mut t: Tree, mut c: Cut, i: u64, depth: u64) {
+    let _ = c.wide()
+    t.v[i].s = c.key()
+    let n = c.num(4)
+    let last: u64 = 0
+    for _ in 0..n {
+        if c.bad || t.bad { break }
+        let k = c.key()
+        let q = c.chars(4)
+        let e = t.item(mut c, q, k, depth + 1)
+        if last == 0 { t.v[i].child = e } else { t.v[last].next = e }
+        last = e
+    }
+}
+fn Tree.get(t: Tree, i: u64, key: str) -> u64 {
+    if i == 0 { return 0 }
+    let k = t.v[i].child
+    while k != 0 {
+        if t.v[k].key == key { return k }
+        k = t.v[k].next
+    }
+    0
+}
+fn Tree.f(t: Tree, i: u64, key: str, other: f32) -> f32 {
+    let k = t.get(i, key)
+    if k == 0 { other } else { t.v[k].n.to_f32() }
+}
+fn Tree.on(t: Tree, i: u64, key: str) -> bool { t.f(i, key, 0.0) > 0.5 }
+fn Tree.s(t: Tree, i: u64, key: str) -> str {
+    let k = t.get(i, key)
+    if k == 0 { "" } else { t.v[k].s.clone() }
+}
+fn Tree.ctl(t: Tree, i: u64, key: str) -> Ctl {
+    let k = t.get(i, key)
+    if k == 0 { return Ctl {} }
+    // The file counts initial direction, direction, initial rotation, rotation from 5 up; `Ctl` has its own order.
+    let c = match clampf(t.f(k, "bVTy", 0.0), 0.0, 9.0).to_u64() {
+        5 => 6
+        6 => 7
+        7 | 8 => 5
+        9 => 0
+        q => q
+    }
+    Ctl { c: c, n: t.f(k, "fStp", 25.0), jit: clampf(t.f(k, "jitter", 0.0) / 100.0, 0.0, 1.0), min: clampf(t.f(k, "Mnm ", 0.0) / 100.0, 0.0, 1.0) }
+}
+
+fn tex_mode(s: str) -> u64 {
+    match s {
+        "subtract" | "Sbtr" | "blendSubtraction" => 1
+        "darken" | "Drkn" => 2
+        "overlay" | "Ovrl" => 3
+        "colorDodge" | "CDdg" => 4
+        "colorBurn" | "CBrn" => 5
+        "linearBurn" => 6
+        "hardMix" => 7
+        "linearHeight" => 8
+        "height" | "Hght" => 9
+        _ => 0
+    }
+}
+fn dual_mode(s: str) -> u64 {
+    match s {
+        "darken" | "Drkn" => 6
+        "overlay" | "Ovrl" => 7
+        "colorDodge" | "CDdg" => 8
+        "colorBurn" | "CBrn" => 5
+        "linearBurn" => 2
+        "subtract" | "Sbtr" => 2
+        "hardMix" => 4
+        "linearHeight" => 9
+        "height" | "Hght" => 10
+        _ => 1
+    }
+}
+fn stroke_mode(s: str) -> u64 {
+    match s {
+        "multiply" | "Mltp" => 1
+        "screen" | "Scrn" => 2
+        "overlay" | "Ovrl" => 3
+        "darken" | "Drkn" | "darkerColor" => 4
+        "lighten" | "Lghn" | "lighterColor" => 5
+        "colorDodge" | "CDdg" => 6
+        "colorBurn" | "CBrn" => 7
+        "softLight" | "SftL" => 8
+        "difference" | "Dfrn" => 9
+        "color" | "Clr " | "hue" | "H   " => 10
+        "luminosity" | "Lmns" => 11
+        "hardLight" | "HrdL" => 12
+        "linearBurn" => 13
+        "linearDodge" => 14
+        "dissolve" | "Dslv" => 15
+        "behind" | "Bhnd" | "behindEnum" => 16
+        "clearEnum" | "clear" | "Clar" => 17
+        _ => 0
+    }
+}
+/// Which picture a tip or texture uses, to be turned into a number once the pictures are in.
+struct Raw1 { name: str = "", b: Brush = Brush {}, tip: str = "", tip2: str = "", tex: str = "", ink: Option<Col> = .None, other: bool = false, miss: Vec<str> = [] }
+
+/// The shape of one tip. Returns the picture it uses, empty for a round one.
+fn tip_of(t: Tree, i: u64, mut m: Tip, mut o: PsTip) -> (str, f32) {
+    let size = t.f(i, "Dmtr", 10.0)
+    m.angle = t.f(i, "Angl", 0.0) * 0.017453293
+    // Flat brushes with no roundness at all still draw a thin line.
+    m.round = clampf(t.f(i, "Rndn", 100.0) / 100.0, fmin(2.0 / fmax(size, 1.0), 1.0), 1.0)
+    m.spacing = if t.f(i, "Intr", 1.0) > 0.5 { clampf(t.f(i, "Spcn", 25.0) / 100.0, 0.01, 10.0) } else { 0.2 }
+    o.fx = t.on(i, "flipX")
+    o.fy = t.on(i, "flipY")
+    if t.v[i].s == "sampledBrush" { return (t.s(i, "sampledData").replace("$", ""), size) }
+    o.hard = clampf(t.f(i, "Hrdn", 100.0) / 100.0, 0.0, 1.0)
+    let made = made_tip(t, i)
+    if made.is_empty() {
+        if t.f(i, "dtipsType", 0.0) > 0.5 { o.hard = clampf(t.f(i, "dtipsHardness", 100.0) / 100.0, 0.0, 1.0) }
+    } else { o.hard = -1.0 }
+    (made, size)
+}
+/// Bristle, spray and shaped crayon tips have no picture in the file, only settings. This names the picture to draw for
+/// one; empty means a plain round tip will do.
+fn made_tip(t: Tree, i: u64) -> str {
+    let shape = t.f(i, "Shp ", 0.0).to_u64()
+    if t.v[i].s == "dBrush" { return "~b|$shape|${(t.f(i, "Dnst", 0.3) * 100.0 + 0.5).to_u64()}|${(t.f(i, "thickness", 0.01) * 100.0 + 0.5).to_u64()}" }
+    if t.v[i].s != "dTips" { return "" }
+    if t.f(i, "dtipsType", 0.0) > 0.5 { return "" }
+    if shape == 3 || shape == 4 { "~s|$shape|0|0" } else { "" }
+}
+/// How wide those tips really draw, with no pressure and with full pressure, as shares of their size. Measured in Photoshop 2026.
+fn own_width(t: Tree, i: u64, size: f32, mut p: Ps, mut m: Tip, mut o: PsTip) {
+    let shape = t.f(i, "Shp ", 0.0).to_u64()
+    if t.v[i].s == "dBrush" {
+        // The drawn bristles cover half the tip.
+        match shape {
+            0 | 5 => {
+                p.thin = 0.5
+                p.press = 1.25
+            }
+            4 => {
+                p.thin = 3.1
+                p.press = 3.1
+            }
+            9 => {
+                p.thin = 5.0
+                p.press = 5.0
+            }
+            _ => {
+                p.thin = 1.9
+                p.press = 1.9
+                // Thin bristles on a flat brush hardly mark.
+                if (shape == 6 || shape == 7) && t.f(i, "thickness", 0.01) < 0.3 { m.flow = m.flow * 0.03 }
+            }
+        }
+    }
+    if t.v[i].s != "dTips" { return }
+    if t.f(i, "dtipsType", 0.0) < 0.5 {
+        // A sharp crayon only touches the paper with its point.
+        if shape == 0 {
+            p.thin = 0.15
+            p.press = clampf(5.5 / fmax(size, 1.0), 0.25, 0.6)
+        }
+        return
+    }
+    // An airbrush sprays a cone that closes to a dot at full pressure.
+    p.press = 0.06
+    if t.f(i, "dtipsAirbrushGranularity", 0.0) < 0.5 { return }
+    let splat = t.f(i, "dtipsAirbrushSplatSize", 1.0) / 100.0
+    let want = clampf(t.f(i, "dtipsAirbrushSplatCount", 100.0) * 0.5 * fmin(1.0, 0.03 / fmax(splat, 0.001)), 1.0, 45.0)
+    p.loose = 1.0 - clampf(t.f(i, "dtipsHardness", 100.0) / 100.0, 0.0, 1.0)
+    // Fine drops are crisp, big ones have the softness of the tip.
+    o.hard = if splat < 0.1 { 1.0 } else { 1.0 - p.loose }
+    m.count = fmin(std.f32.round(want), 16.0)
+    // More drops than fit in one step become bigger ones.
+    p.drop = fmin(fmax(splat, 1.1 / fmax(size, 1.0)) * std.f32.sqrt(want / m.count), 1.0)
+}
+/// Draws one of those tips. Photoshop bends bristles and throws every droplet afresh; this is one still impression.
+/// Measured: a flat bristle tip inks a band half its size wide, as separate steady streaks. The rest is a guess.
+fn draw_made(key: str) -> Vec<u8> {
+    let f = key.split("|")
+    let q: Vec<f32> = []
+    for k in 1..4u64 { q.push(if k < f.len() { (std.num.parse_f64(f[k]) ?? 0.0).to_f32() } else { 0.0 }) }
+    let v: Vec<f32> = Vec.filled(TILE * TILE, 0.0)
+    if f[0] == "~b" {
+        let n = clampf(std.f32.round(q[1] * 1.4), 1.0, 160.0).to_u64()
+        let wide: f32 = if q[0] >= 5.0 { 0.25 } else { 0.5 }
+        let r = 0.035 + 0.0005 * fmin(q[2], 200.0)
+        for i in 0..n {
+            let a = rand01(i * 3 + 11) * 6.2831853
+            let d = std.f32.sqrt(rand01(i * 3 + 12))
+            if n == 1 { d = 0.0 }
+            blob(mut v, std.f32.cos(a) * d * wide, std.f32.sin(a) * d * 0.5, r, r, 0.0, 0.0, 1.0, i)
+        }
+    } else {
+        for y in 0..TILE {
+            let reach = if q[0] < 3.5 { 1.0 } else { 1.0 - y.to_f32() / 511.0 }
+            for x in 0..TILE { if std.f32.abs((x.to_f32() + 0.5) / 256.0 - 1.0) <= reach { v[y * TILE + x] = 1.0 } }
+        }
+    }
+    let out: Vec<u8> = []
+    for k in v { out.push((k * 255.0).to_u8()) }
+    out
+}
+/// The colour a preset was saved with.
+fn saved_ink(t: Tree, i: u64) -> Option<Col> {
+    if i == 0 { return .None }
+    match t.v[i].s {
+        "RGBC" => .Some(Col { r: t.f(i, "Rd  ", 0.0) / 255.0, g: t.f(i, "Grn ", 0.0) / 255.0, b: t.f(i, "Bl  ", 0.0) / 255.0 })
+        "HSBC" => .Some(hsv(t.f(i, "H   ", 0.0) / 360.0, t.f(i, "Strt", 0.0) / 100.0, t.f(i, "Brgh", 0.0) / 100.0))
+        "Grsc" => {
+            let g = 1.0 - t.f(i, "Gry ", 0.0) / 100.0
+            .Some(Col { r: g, g: g, b: g })
+        }
+        "CMYC" => {
+            let k = 1.0 - t.f(i, "Blck", 0.0) / 100.0
+            .Some(Col { r: k * (1.0 - t.f(i, "Cyn ", 0.0) / 100.0), g: k * (1.0 - t.f(i, "Mgnt", 0.0) / 100.0), b: k * (1.0 - t.f(i, "Ylw ", 0.0) / 100.0) })
+        }
+        _ => .None
+    }
+}
+/// What of a preset we cannot do yet, in words for the notes that go with an import.
+fn missing(t: Tree, i: u64, tool: u64, kind: str) -> Vec<str> {
+    let v: Vec<str> = []
+    let tip = t.get(i, "Brsh")
+    let mix = kind == "MixB"
+    if t.on(i, "Rpt ") && kind != "SmTl" { v.push("Build-up: paint does not keep flowing while the pen rests") }
+    if t.v[tip].s == "dBrush" { v.push("Bristle tip: drawn from its settings, but the bristles do not bend") }
+    if t.v[tip].s == "dTips" { v.push(if t.f(tip, "dtipsType", 0.0) > 0.5 { "Airbrush tip: drawn from its settings" } else { "Erodible tip: does not wear down or widen with tilt" }) }
+    if t.on(i, "useTipDynamics") && t.on(i, "brushProjection") { v.push("Brush projection: the tip does not flatten with tilt") }
+    let turns = false
+    for q in [("useTipDynamics", "szVr"), ("useTipDynamics", "angleDynamics"), ("useTipDynamics", "roundnessDynamics"), ("useScatter", "scatterDynamics"), ("useScatter", "countDynamics"), ("useTexture", "textureDepthDynamics"), ("usePaintDynamics", "opVr"), ("usePaintDynamics", "prVr"), ("useColorDynamics", "clVr")] {
+        if !t.on(i, q.0) { continue }
+        let c = t.f(t.get(i, q.1), "bVTy", 0.0)
+        if c > 6.5 || (c > 3.5 && c < 4.5) { turns = true }
+    }
+    if turns { v.push("Stylus wheel or barrel rotation: ignored") }
+    if t.f(tip, "Intr", 1.0) < 0.5 { v.push("Spacing switched off: uses 20% instead of the pen's speed") }
+    if kind == "SmTl" && stroke_mode(t.s(tool, "Md  ")) > 0 { v.push("Smudging in a blend mode: smudges normally") }
+    if mix && !t.on(tool, "autoClean") { v.push("Mixer without cleaning: starts every stroke with fresh paint") }
+    if mix && !t.on(tool, "loadSolidColorOnly") { v.push("Mixer loaded with several colours: loads one") }
+    if (mix && t.on(tool, "sampleAllLayers")) || t.on(tool, "SmdS") { v.push("Sampling all layers: only its own layer") }
+    v
+}
+/// One Photoshop preset as one of our brushes.
+fn ps_preset(t: Tree, i: u64) -> Raw1 {
+    let r = Raw1 { name: t.s(i, "Nm  ") }
+    let tool = t.get(i, "toolOptions")
+    let p = Ps {}
+    let m = Tip {}
+    let o = PsTip {}
+    let e = tip_of(t, t.get(i, "Brsh"), mut m, mut o)
+    r.tip = e.0.clone()
+    let size = fmax(e.1, 0.5)
+    let d = Dab {}
+    let kind = if tool == 0 { "" } else { t.v[tool].s.clone() }
+    // Sharpening, cloning and the like need a picture to work on; painting plain colour instead would be wrong.
+    r.other = !(kind == "" || kind == "PbTl" || kind == "PcTl" || kind == "MixB" || kind == "SmTl" || kind == "ErTl")
+    r.miss = missing(t, i, tool, kind)
+    r.ink = saved_ink(t, t.get(tool, "FrgC"))
+    let opacity = clampf(t.f(tool, "Opct", 100.0) / 100.0, 0.01, 1.0)
+    m.flow = clampf(t.f(tool, "flow", 100.0) / 100.0, 0.01, 1.0)
+    d.blend = stroke_mode(t.s(tool, "Md  "))
+    if t.on(i, "useTipDynamics") {
+        p.size = t.ctl(i, "szVr")
+        p.size.min = clampf(t.f(i, "minimumDiameter", 0.0) / 100.0, 0.0, 1.0)
+        p.tscale = clampf(t.f(i, "tiltScale", 200.0) / 100.0, 0.05, 2.0)
+        p.ang = t.ctl(i, "angleDynamics")
+        p.rnd = t.ctl(i, "roundnessDynamics")
+        p.rnd.min = clampf(t.f(i, "minimumRoundness", 25.0) / 100.0, 0.0, 1.0)
+        p.fx = t.on(i, "flipX")
+        p.fy = t.on(i, "flipY")
+    }
+    if t.on(i, "useScatter") {
+        o.sc = t.ctl(i, "scatterDynamics")
+        o.scat = t.f(t.get(i, "scatterDynamics"), "jitter", 0.0) / 100.0
+        o.both = t.on(i, "bothAxes")
+        m.count = clampf(t.f(i, "Cnt ", 1.0), 1.0, 16.0)
+        o.cnt = t.ctl(i, "countDynamics")
+    }
+    if t.on(i, "useTexture") && t.get(i, "Txtr") != 0 {
+        r.tex = t.s(t.get(i, "Txtr"), "Idnt").replace("$", "")
+        m.gscale = clampf(t.f(i, "textureScale", 100.0) / 100.0, 0.01, 10.0)
+        p.inv = t.on(i, "InvT")
+        m.bright = t.f(i, "textureBrightness", 0.0) / 255.0
+        m.contrast = clampf(t.f(i, "textureContrast", 0.0) / 100.0, -1.0, 1.0)
+        p.each = t.f(i, "TxtC", 1.0) > 0.5
+        p.tmode = tex_mode(t.s(i, "textureBlendMode"))
+        m.depth = clampf(t.f(i, "textureDepth", 100.0) / 100.0, 0.0, 1.0)
+        if p.each {
+            p.dep = t.ctl(i, "textureDepthDynamics")
+            p.dep.min = clampf(t.f(i, "minimumDepth", 0.0) / 100.0, 0.0, 1.0)
+        }
+    } else { m.contrast = 0.0 }
+    let g = Tip {}
+    let two = t.get(i, "dualBrush")
+    if t.on(two, "useDualBrush") {
+        let q = PsTip {}
+        let f = tip_of(t, t.get(two, "Brsh"), mut g, mut q)
+        r.tip2 = f.0.clone()
+        g.size = clampf(f.1 / size, 0.01, 50.0)
+        d.dual = dual_mode(t.s(two, "BlnM"))
+        p.dflip = t.on(two, "Flip")
+        if t.on(two, "useScatter") {
+            q.sc = t.ctl(two, "scatterDynamics")
+            q.scat = t.f(t.get(two, "scatterDynamics"), "jitter", 0.0) / 100.0
+            q.both = t.on(two, "bothAxes")
+            g.count = clampf(t.f(two, "Cnt ", 1.0), 1.0, 16.0)
+            q.cnt = t.ctl(two, "countDynamics")
+        }
+        p.b = q
+    }
+    if t.on(i, "usePaintDynamics") {
+        p.op = t.ctl(i, "opVr")
+        p.fl = t.ctl(i, "prVr")
+        p.wet = t.ctl(i, "wtVr")
+        p.mix = t.ctl(i, "mxVr")
+    }
+    if t.on(i, "useColorDynamics") {
+        p.fgbg = t.ctl(i, "clVr")
+        p.hue = t.f(i, "H   ", 0.0) / 100.0
+        p.sat = t.f(i, "Strt", 0.0) / 100.0
+        p.bri = t.f(i, "Brgh", 0.0) / 100.0
+        p.pur = clampf(t.f(i, "purity", 0.0) / 100.0, -1.0, 1.0)
+        p.ceach = t.f(i, "colorDynamicsPerTip", 1.0) > 0.5
+    }
+    // The two pen buttons in Photoshop's options bar beat what the preset says.
+    if t.on(tool, "usePressureOverridesSize") && p.size.c != 2 { p.size = Ctl { c: 2, ..p.size } }
+    if t.on(tool, "usePressureOverridesOpacity") && p.op.c != 2 { p.op = Ctl { c: 2, ..p.op } }
+    // A pose with its own pressure sets that for good, whatever the pen says.
+    if t.on(i, "useBrushPose") && t.on(i, "overridePosePressure") {
+        let f = clampf(t.f(i, "brushPosePressure", 100.0) / 100.0, 0.0, 1.0)
+        if p.op.c == 2 { opacity = fmax(opacity * mixf(p.op.min, 1.0, f), 0.01) }
+        if p.op.c == 2 { p.op.c = 0 }
+        if p.fl.c == 2 { m.flow = fmax(m.flow * mixf(p.fl.min, 1.0, f), 0.01) }
+        if p.fl.c == 2 { p.fl.c = 0 }
+    }
+    own_width(t, t.get(i, "Brsh"), size, mut p, mut m, mut o)
+    if t.on(i, "useBrushPose") && t.on(i, "overridePosePressure") {
+        p.thin = mixf(p.thin, p.press, clampf(t.f(i, "brushPosePressure", 100.0) / 100.0, 0.0, 1.0))
+        p.press = p.thin
+    }
+    p.wetedge = t.on(i, "Wtdg")
+    p.noise = t.on(i, "Nose")
+    p.a = o
+    // Photoshop mixes light, not pigment: blue over yellow goes grey there. The switch in the studio turns real paint on.
+    d.pigment = false
+    if kind == "SmTl" {
+        d.tool = 1
+        d.wetness = clampf(t.f(tool, "Prs ", 50.0) / 100.0, 0.0, 1.0)
+        m.flow = d.wetness
+        // Finger painting starts with the picked colour on the finger.
+        d.load = if t.on(tool, "SmdF") { 1.0 } else { 0.0 }
+    }
+    if kind == "MixB" {
+        d.tool = 2
+        d.wetness = clampf(t.f(tool, "wetness", 50.0) / 100.0, 0.0, 1.0)
+        d.load = clampf(t.f(tool, "dryness", 100.0) / 100.0, 0.01, 1.0)
+        d.blendin = clampf(t.f(tool, "mix", 50.0) / 100.0, 0.0, 1.0)
+        // Cleaned after every stroke and never refilled: it only pushes around what is there. Left dirty, it still
+        // holds the paint that picking a colour loads.
+        if !t.on(tool, "autoFill") && t.on(tool, "autoClean") { d.load = 0.0 }
+    }
+    if kind == "ErTl" { d.tool = 3 }
+    p.pencil = kind == "PcTl"
+    if d.tool > 0 && d.tool < 3 { d.blend = 0 }
+    let steady = if t.f(tool, "smoothing", 1.0) > 0.5 { clampf(t.f(tool, "smoothingValue", 26.0) / 255.0, 0.0, 1.0) } else { 0.0 }
+    d.p_size = 1.0
+    d.main = m
+    d.second = g
+    d.ps = .Some(p)
+    r.b = Brush { mode: MODE_DAB, size: size, min_size: 1.0, opacity: opacity, smooth: 0.12 + steady * 0.6, dab: d }
+    r
+}
+/// The folder each preset sits in, by its place in the list.
+fn folders(t: Tree, root: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let stack: Vec<str> = []
+    let k = if root == 0 { 0 } else { t.v[root].child }
+    while k != 0 {
+        if t.v[k].s == "Grup" { stack.push(t.s(k, "Nm  ")) } else { if t.v[k].s == "groupEnd" { let _ = (try stack.pop()).ok() } else { if t.v[k].s == "preset" {
+            // The outermost folder repeats the library's name.
+            let name = ""
+            for j in 0..stack.len() { if j > 0 || stack.len() == 1 { name = if name.is_empty() { stack[j].clone() } else { "$name, ${stack[j]}" } } }
+            out.push(name)
+        } } }
+        k = t.v[k].next
+    }
+    out
+}
+/// Unpacks Photoshop's run-length rows into 8-bit grey.
+fn rows_of(mut c: Cut, w: u64, h: u64, deep: u64) -> Vec<u8> {
+    let packed = c.byte() != 0
+    let out: Vec<u8> = Vec.filled(w * h, 0)
+    let per = deep / 8
+    if w == 0 || h == 0 || per == 0 { return out }
+    if !packed {
+        if c.at + w * h * per > c.b.len() { return [] }
+        for i in 0..w * h { out[i] = c.b[c.at + i * per] }
+        c.at += w * h * per
+        return out
+    }
+    let lens: Vec<u64> = []
+    for _ in 0..h { lens.push(c.num(2)) }
+    for y in 0..h {
+        let end = c.at + lens[y]
+        if end > c.b.len() { return [] }
+        let x: u64 = 0
+        while c.at < end {
+            let n = c.byte()
+            if n < 128 {
+                for _ in 0..n + 1 {
+                    let v = c.byte().to_u8()
+                    if x % per == 0 && x / per < w { out[y * w + x / per] = v }
+                    x += 1
+                }
+            } else { if n > 128 {
+                let v = c.byte().to_u8()
+                for _ in 0..257 - n {
+                    if x % per == 0 && x / per < w { out[y * w + x / per] = v }
+                    x += 1
+                }
+            } }
+        }
+        c.at = end
+    }
+    out
+}
+fn grey(r: u8, g: u8, b: u8) -> u8 { ((r.to_u64() * 299 + g.to_u64() * 587 + b.to_u64() * 114 + 500) / 1000).to_u8() }
+/// Shrinks a picture that is bigger than needed. Returns it with its new size.
+fn fit_px(px: Vec<u8>, w: u64, h: u64, most: u64, wrap: bool) -> (Vec<u8>, u64, u64) {
+    let big = if w > h { w } else { h }
+    if big <= most { return (px.clone(), w, h) }
+    let k = most.to_f32() / big.to_f32()
+    let tw = fmax(std.f32.round(w.to_f32() * k), 1.0).to_u64()
+    let th = fmax(std.f32.round(h.to_f32() * k), 1.0).to_u64()
+    let q = resize(px, w, h, tw, th, wrap)
+    let out: Vec<u8> = []
+    for v in q { out.push((clampf(v, 0.0, 1.0) * 255.0 + 0.5).to_u8()) }
+    (out, tw, th)
+}
+/// Writes a picture to a file of its own and returns its record.
+fn put_away(data: str, name: str, px: Vec<u8>, w: u64, h: u64, nw: u64, nh: u64) -> Pic needs { std.sys.Fs } {
+    let packed = std.compress.deflate.deflate_zlib(px)
+    let key: u64 = mark_bytes(packed)
+    if data.is_empty() { return Pic { name: name.clone(), key: key, data: std.enc.base64_str(packed, .Standard), w: w, h: h, nw: nw, nh: nh } }
+    let path = pic_path(data, key)
+    // Its number is worked out from what is in it, so a file with other bytes is a damaged one.
+    if ((try std.sys.Fs.read(path)).ok() ?? []) != packed { let _ = try std.sys.Fs.write_atomic(path, packed) }
+    Pic { name: name.clone(), key: key, w: w, h: h, nw: nw, nh: nh, far: true }
+}
+@overflow(wrap) fn mark_bytes(b: Vec<u8>) -> u64 {
+    let h: u64 = 14695981039346656037
+    for c in b { h = (h ^ c.to_u64()) * 1099511628211 }
+    // Room for JSON readers that keep numbers as doubles.
+    (h >> 12) | 1
+}
+pub struct AbrSet { name: str = "", presets: Vec<Preset> = [] }
+pub struct AbrKit { sets: Vec<AbrSet> = [], tips: Vec<Pic> = [], grains: Vec<Pic> = [], lost: u64 = 0, same: u64 = 0, other: u64 = 0, partly: u64 = 0, notes: str = "", why: str = "" }
+fn chunk(fd: std.os.Fd, at: u64, n: u64) -> Cut needs { std.sys.Fs } {
+    let b = (try std.sys.Fs.read_exact_at(fd, at, n)).ok() ?? []
+    let bad = b.len() != n
+    Cut { b: move b, bad: bad }
+}
+fn long_at(fd: std.os.Fd, at: u64) -> u64 needs { std.sys.Fs } {
+    let c = chunk(fd, at, 4)
+    c.num(4)
+}
+/// Reads a library. Pictures go into `data`'s brush folder; with no folder they stay inside the brushes.
+/// A tip or paper as it came out of the file, still to be made smaller and packed. made: one that is drawn from a description. few: fewer tones will do.
+struct Loose { name: str = "", made: str = "", px: Vec<u8> = [], w: u64 = 0, h: u64 = 0, most: u64 = 1600, few: bool = false }
+fn put_loose(data: str, q: Loose) -> Pic needs { std.sys.Fs } {
+    if !q.made.is_empty() { return put_away(data, "", draw_made(q.made), TILE, TILE, TILE, TILE) }
+    let r = fit_px(q.px, q.w, q.h, q.most, q.few)
+    // Sixty-four tones are plenty for paper, and take a quarter less room.
+    if q.few { for i in 0..r.0.len() { r.0[i] = (((r.0[i].to_u64() * 63 + 127) / 255 * 255 + 31) / 63).to_u8() } }
+    put_away(data, q.name, r.0, r.1, r.2, q.w, q.h)
+}
+/// Packs what has piled up, on every core: nearly all the time an import takes. `now` also when it is little.
+fn pack_up(data: str, mut v: Vec<Loose>, mut to: Vec<Pic>, now: bool) needs { std.sys.Fs, std.tasks.Tasks } {
+    let sum: u64 = 0
+    for q in v { sum += q.px.len() }
+    if v.len() == 0 || (!now && sum < 24000000) { return }
+    for p in std.tasks.par_map_dynamic(v, 1, { q => put_loose(data, q) }) { to.push(p.clone()) }
+    v.clear()
+}
+pub fn abr_import(path: str, data: str) -> AbrKit needs { std.sys.Fs, std.tasks.Tasks } {
+    let kit = AbrKit {}
+    let loose: Vec<Loose> = []
+    let .Some(fd) = (try std.sys.Fs.open(path, .Read)).ok() else {
+        kit.why = "Could not read that file"
+        return kit
+    }
+    if !data.is_empty() { let _ = try std.sys.Fs.make_dir_all("$data/Brushes/pics") }
+    let size = (try std.sys.Fs.size(fd)).ok() ?? 0
+    let head = chunk(fd, 0, 4)
+    let ver = head.num(2)
+    let sub = head.num(2)
+    if ver < 6 || ver > 20 {
+        kit.why = "That is a very old brush file. Open it in Photoshop and save it again first."
+        let _ = try std.sys.Fs.close(move fd)
+        return kit
+    }
+    // Sections: where each one starts and how long it is.
+    let samp: (u64, u64) = (0, 0)
+    let patt: (u64, u64) = (0, 0)
+    let desc: (u64, u64) = (0, 0)
+    let tree: (u64, u64) = (0, 0)
+    let at: u64 = 4
+    while at + 12 <= size {
+        let c = chunk(fd, at, 12)
+        if c.chars(4) != "8BIM" {
+            // Sections are padded loosely; look a little further on.
+            at += 1
+            if at % 4096 == 0 { break }
+            continue
+        }
+        let k = c.chars(4)
+        let n = c.num(4)
+        match k {
+            "samp" => samp = (at + 12, n)
+            "patt" => patt = (at + 12, n)
+            "desc" => desc = (at + 12, n)
+            "phry" => tree = (at + 12, n)
+            _ => {}
+        }
+        at += 12 + n
+    }
+    let t = Tree {}
+    {
+        let c = chunk(fd, desc.0, desc.1)
+        let _ = c.num(4)
+        t.v.push(Leaf {})
+        t.object(mut c, 1, 0)
+    }
+    let raws: Vec<Raw1> = []
+    let list = t.get(1, "Brsh")
+    if list != 0 {
+        let k = t.v[list].child
+        while k != 0 {
+            raws.push(ps_preset(t, k))
+            k = t.v[k].next
+        }
+    }
+    if raws.len() == 0 {
+        kit.why = "No brushes found in that file"
+        let _ = try std.sys.Fs.close(move fd)
+        return kit
+    }
+    let where_in: Vec<str> = []
+    if tree.1 > 0 {
+        let h = Tree {}
+        let c = chunk(fd, tree.0, tree.1)
+        let _ = c.num(4)
+        h.v.push(Leaf {})
+        h.object(mut c, 1, 0)
+        where_in = folders(h, h.get(1, "hierarchy"))
+    }
+    // Which pictures are used, and how large papers are ever shown.
+    let used: Map<str, u64> = Map.new()
+    let paper: Map<str, f32> = Map.new()
+    for r in raws {
+        if !r.tip.is_empty() { used.insert(r.tip.clone(), 1) }
+        if !r.tip2.is_empty() { used.insert(r.tip2.clone(), 1) }
+        if !r.tex.is_empty() {
+            let most = paper.lookup(r.tex) ?? 0.0
+            paper.insert(r.tex.clone(), fmax(most, r.b.dab.main.gscale))
+        }
+    }
+    let tip_no: Map<str, u64> = Map.new()
+    at = samp.0
+    while at + 4 < samp.0 + samp.1 {
+        let n = long_at(fd, at)
+        let c = chunk(fd, at + 4, n)
+        at += 4 + (n + 3) / 4 * 4
+        let id = c.id()
+        if used.lookup(id) is .None { continue }
+        c.skip(if sub == 1 { 8 } else { 264 })
+        let top = c.int()
+        let left = c.int()
+        let h = c.int() - top
+        let w = c.int() - left
+        let deep = c.num(2)
+        if c.bad || w <= 0 || h <= 0 || w > 20000 || h > 20000 { continue }
+        let px = rows_of(mut c, w.to_u64(), h.to_u64(), deep)
+        if px.len() == 0 { continue }
+        tip_no.insert(id, USER_TIP + kit.tips.len() + loose.len())
+        loose.push(Loose { px: move px, w: w.to_u64(), h: h.to_u64() })
+        pack_up(data, mut loose, mut kit.tips, false)
+    }
+    for q in used.keys() {
+        if !q.starts_with("~") { continue }
+        tip_no.insert(q.clone(), USER_TIP + kit.tips.len() + loose.len())
+        loose.push(Loose { made: q.clone() })
+    }
+    pack_up(data, mut loose, mut kit.tips, true)
+    let tex_no: Map<str, u64> = Map.new()
+    at = patt.0
+    while at + 4 < patt.0 + patt.1 {
+        let n = long_at(fd, at)
+        let from = at + 4
+        at += 4 + (n + 3) / 4 * 4
+        // The name comes before the picture: enough to tell whether it is wanted.
+        let c = chunk(fd, from, if n < 2048 { n } else { 2048 })
+        let _ = c.num(4)
+        let mode = c.num(4)
+        let h = c.num(2)
+        let w = c.num(2)
+        let name = c.wide()
+        let id = c.id()
+        let .Some(scale) = paper.lookup(id) else { continue }
+        c = chunk(fd, from, n)
+        let _ = c.num(4)
+        let _ = c.num(8)
+        let _ = c.wide()
+        let _ = c.id()
+        // Two more numbers follow a palette: how many colours count, and which one is clear.
+        let pal: u64 = c.at
+        if mode == 2 { c.skip(772) }
+        c.skip(24)
+        let planes: Vec<Vec<u8>> = []
+        let count = c.num(4)
+        let most: u64 = if mode == 3 { 3 } else { if mode == 4 { 4 } else { 1 } }
+        for _ in 0..count + 2 {
+            if c.bad || planes.len() > most { break }
+            if c.num(4) == 0 { continue }
+            let long = c.num(4)
+            let start = c.at
+            c.skip(4)
+            let ct = c.int()
+            let cl = c.int()
+            let ch = c.int() - ct
+            let cw = c.int() - cl
+            let deep = c.num(2)
+            if cw == w.to_i64() && ch == h.to_i64() {
+                let px = rows_of(mut c, w, h, deep)
+                if px.len() == w * h { planes.push(move px) }
+            }
+            c.at = start + long
+        }
+        if planes.len() < most || w == 0 || h == 0 { continue }
+        if mode == 2 {
+            // Colours by number.
+            for i in 0..w * h {
+                let k = pal + planes[0][i].to_u64() * 3
+                planes[0][i] = grey(c.b[k], c.b[k + 1], c.b[k + 2])
+            }
+        }
+        if mode == 4 {
+            for k in 0..3u64 { for i in 0..w * h { planes[k][i] = (planes[k][i].to_u64() * planes[3][i].to_u64() / 255).to_u8() } }
+        }
+        let px = if most >= 3 {
+            let v: Vec<u8> = []
+            for i in 0..w * h { v.push(grey(planes[0][i], planes[1][i], planes[2][i])) }
+            v
+        } else { planes[0].clone() }
+        // Clear parts of a pattern are paper white: some patterns are black all over and live in their transparency alone.
+        if planes.len() > most { for i in 0..w * h {
+            let a = planes[most][i].to_u64()
+            px[i] = ((px[i].to_u64() * a + 255 * (255 - a) + 127) / 255).to_u8()
+        } }
+        let big = (if w > h { w } else { h }).to_f32()
+        tex_no.insert(id, USER_GRAIN + kit.grains.len() + loose.len())
+        loose.push(Loose { name: name.clone(), px: move px, w: w, h: h, most: 2048, few: true })
+        pack_up(data, mut loose, mut kit.grains, false)
+    }
+    pack_up(data, mut loose, mut kit.grains, true)
+    let _ = try std.sys.Fs.close(move fd)
+    let seen: Map<u64, u64> = Map.new()
+    let what: Vec<str> = []
+    let who: Vec<Vec<str>> = []
+    for i in 0..raws.len() {
+        if raws[i].other {
+            kit.other += 1
+            continue
+        }
+        let b = raws[i].b
+        let lost = false
+        let d = b.dab
+        if !raws[i].tip.is_empty() { if tip_no.lookup(raws[i].tip) is .Some(n) { d.main.tip = n } else { lost = true } }
+        if !raws[i].tip2.is_empty() { if tip_no.lookup(raws[i].tip2) is .Some(n) { d.second.tip = n } else {
+            d.dual = 0
+            raws[i].miss.push("Second tip missing from the file: left off")
+        } }
+        if !raws[i].tex.is_empty() { if tex_no.lookup(raws[i].tex) is .Some(n) { d.main.grain = n } else { raws[i].miss.push("Paper missing from the file: left off") } }
+        b.dab = d
+        if lost {
+            kit.lost += 1
+            continue
+        }
+        // The same brush often sits in several folders; the first one is kept.
+        let mark = mark_of(std.json.encode(Preset { name: raws[i].name.clone(), b: b, ink: raws[i].ink }))
+        if seen.lookup(mark) is .Some(_) {
+            kit.same += 1
+            continue
+        }
+        seen.insert(mark, 1)
+        if raws[i].miss.len() > 0 { kit.partly += 1 }
+        for q in raws[i].miss {
+            let k = what.len()
+            for j in 0..what.len() { if what[j] == q { k = j } }
+            if k == what.len() {
+                what.push(q.clone())
+                who.push([])
+            }
+            who[k].push(raws[i].name.clone())
+        }
+        let place = if i < where_in.len() { where_in[i].clone() } else { "" }
+        let k: u64 = kit.sets.len()
+        for j in 0..kit.sets.len() { if kit.sets[j].name == place { k = j } }
+        if k == kit.sets.len() { kit.sets.push(AbrSet { name: move place }) }
+        kit.sets[k].presets.push(Preset { name: raws[i].name.clone(), group: 5, b: b, ink: raws[i].ink })
+    }
+    for j in 0..what.len() {
+        kit.notes = "${kit.notes}${what[j]} (${who[j].len()})\n"
+        for n in who[j] { kit.notes = "${kit.notes}    $n\n" }
+    }
+    kit
+}

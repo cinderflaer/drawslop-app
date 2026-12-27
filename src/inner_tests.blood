@@ -1,0 +1,41 @@
+namespace drawslop
+
+test "what is picked in a layer fades, steps, hides, locks and goes, each as one step back" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = ruled([50.0, 120.0, 190.0, 260.0])
+        let v = a.doc.layers[0].items.clone()
+        a.sel = [v[1]]
+        a.fade_picked(0.8)
+        a.fade_picked(0.4)
+        a.styling = false
+        assert a.undo.len() == 1 && near(a.picked_solid(), 0.4, 0.001)
+        // Two that differ keep their difference.
+        a.sel.push(v[0])
+        a.fade_picked(0.5)
+        a.styling = false
+        assert near(a.pool[a.sel[0]].sh.brush.opacity, 0.2, 0.001) && near(a.pool[a.sel[1]].sh.brush.opacity, 0.5, 0.001)
+        a.do_undo()
+        a.do_undo()
+        assert a.doc.layers[0].items == v
+        a.sel = [v[1]]
+        a.step_picked(true)
+        assert a.doc.layers[0].items == [v[0], v[2], v[1], v[3]] && a.undo.len() == 1
+        a.step_picked(false)
+        a.step_picked(false)
+        assert a.doc.layers[0].items == [v[1], v[0], v[2], v[3]] && !a.can_step(false) && a.can_step(true)
+        // A group is stepped over whole.
+        a.sel = [v[0], v[2]]
+        a.group_sel()
+        a.sel = [v[1]]
+        a.step_picked(true)
+        assert a.doc.layers[0].items == [v[0], v[2], v[1], v[3]] && sound(a)
+        let n = a.undo.len()
+        a.put_picked_by(true)
+        assert a.undo.len() == n + 1 && !a.doc.layers[0].items.contains(v[1]) && a.sel.len() == 0 && sound(a)
+        a.do_undo()
+        assert a.doc.layers[0].items.contains(v[1]) && a.doc.layers[0].groups.len() == 1
+        a.sel = [v[0], v[2]]
+        a.put_picked_by(false)
+        assert a.doc.layers[0].groups[0].lock && a.doc.layers[0].groups.len() == 1 && a.undo.len() == n + 1
+    }
+}

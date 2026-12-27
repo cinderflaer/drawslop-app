@@ -1,0 +1,443 @@
+/// Smudges and mixed paint in the Illustrator file: colours along one live line.
+namespace drawslop
+
+priv fn flat_shot(w: u64, h: u64, f: fn(u64, u64) -> (u8, u8, u8, u8)) -> Shot {
+    let s = Shot { px: [], w: w, h: h }
+    for y in 0..h { for x in 0..w {
+        let c = f(x, y)
+        for v in [c.0, c.1, c.2, c.3] { s.px.push(v) }
+    } }
+    s
+}
+priv fn level(y: f32, h: f32) -> Vec<R> {
+    let v: Vec<R> = []
+    for i in 0..=20u64 { v.push(R { p: pt(10.0 + i.to_f32() * 9.0, y), d: pt(1.0, 0.0), h: h, s: i.to_f32() * 9.0 }) }
+    v
+}
+priv fn no_paint(x: u64, y: u64) -> (u8, u8, u8, u8) { (0, 0, 0, 0) }
+priv fn half_red(x: u64, y: u64) -> (u8, u8, u8, u8) { if x < 100 { (255, 0, 0, 255) } else { (0, 0, 255, 255) } }
+priv fn two_sides(x: u64, y: u64) -> (u8, u8, u8, u8) { if y < 50 { (255, 0, 0, 255) } else { (0, 0, 255, 255) } }
+
+test "paint that changes along the way takes a few stops, not many" {
+    let v = smear_bands(flat_shot(200, 100, no_paint), flat_shot(200, 100, half_red), flat_shot(200, 100, half_red), level(50.0, 20.0), 5, false, false, true, [0.2, 0.2, 0.2, 0.2, 0.2]).0
+    assert v.len() == 1 && v[0].l == 1.0 && v[0].r == 1.0
+    let s = v[0].stops.clone()
+    assert s.len() >= 3 && s.len() <= 8
+    assert s[0].1.r > 0.95 && s[0].1.b < 0.05 && s[s.len() - 1].1.b > 0.95 && s[0].1.a > 0.95
+}
+test "paint that differs from side to side becomes a stroke for each side" {
+    let v = smear_bands(flat_shot(200, 100, no_paint), flat_shot(200, 100, two_sides), flat_shot(200, 100, two_sides), level(50.0, 20.0), 5, false, false, true, [0.2, 0.2, 0.2, 0.2, 0.2]).0
+    let left = false
+    let right = false
+    for b in v {
+        // The line goes to the right, so its left is up, where it is red.
+        if b.r == 0.0 && b.stops[0].1.r > 0.9 { left = true }
+        if b.l == 0.0 && b.stops[0].1.b > 0.9 { right = true }
+    }
+    assert left && right && v[0].l == v[0].r && v[1].l != v[1].r
+}
+test "where nothing changed nothing is painted" {
+    let s = flat_shot(200, 100, half_red)
+    assert smear_bands(s, s, flat_shot(200, 100, half_red), level(50.0, 20.0), 5, false, false, true, [0.2, 0.2, 0.2, 0.2, 0.2]).0.len() == 0
+    // No bands at all: as far off as the canvas changed.
+    let e = flat_shot(200, 100, no_paint)
+    assert smear_bands(e, s, s, level(50.0, 20.0), 0, false, false, true, [0.2, 0.2, 0.2, 0.2, 0.2]).1 > smear_bands(e, s, s, level(50.0, 20.0), 5, false, false, true, [0.2, 0.2, 0.2, 0.2, 0.2]).1 * 10.0
+}
+test "paint between two colours is as little as can be" {
+    let v = paint_between([0.0, 0.0, 0.0, 0.0], [0.25, 0.0, 0.0, 0.5], 0.5)
+    assert std.f32.abs(v[3] - 0.5) < 0.01 && std.f32.abs(v[0] - 0.25) < 0.01
+    let w = paint_between([1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], 0.0)
+    assert w[3] > 0.99 && w[2] > 0.99
+}
+test "a smudge that takes paint away closes its groups again, wherever it lies" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        for spot in 0..5u64 { for two in [false, true] {
+            let a = App {}
+            a.presets = presets()
+            a.sync_dirty()
+            a.reset()
+            let ids: Vec<u64> = []
+            for i in 0..5u64 { ids.push(a.add(Shape { paths: [Path { a: [corner_at(pt(100.0, 100.0 + i.to_f32())), corner_at(pt(500.0, 100.0 + i.to_f32()))] }], brush: Brush { size: 20.0 } })) }
+            let set = ExportSet { kind: OUT_AI, paper: false }
+            let j = a.pens_begin(set)
+            while a.pens_step(mut j) {}
+            let m = Smear { bands: [[SmearBand { stops: [(0.0, Col {}), (1.0, Col {})] }]], takes: true, ways: [SmearWay { q: a.pool[ids[spot]].sh.paths[0].clone(), r: level(100.0, 10.0) }] }
+            j.smears.insert(ids[spot], m.clone())
+            if two { j.smears.insert(ids[(spot + 2) % 5], move m) }
+            let o = std.bytes.Bytes.new()
+            for q in a.stroke_blocks(j, set, a.export_area(set), a.doc.w, a.doc.h) { o.push_bytes(inflated(q)) }
+            let n: i64 = 0
+            let knock: u64 = 0
+            let holes: u64 = 0
+            for l in (o.to_str() ?? "").split("\n") {
+                if l == "u" { n += 1 }
+                if l == "U" { n -= 1 }
+                if l == "0 1 1 1 0 Xy" { knock += 1 }
+                if l.contains("(Taken_away_later)") { holes += 1 }
+                assert n >= 0
+            }
+            // The lowest of all has nothing to take from.
+            let some = (if spot > 0 { 1u64 } else { 0 }) + (if two && (spot + 2) % 5 > 0 { 1 } else { 0 })
+            // It is a mask, for in a knockout every edge is a light line on the screen.
+            assert n == 0 && knock == 0 && (holes > 0) == (some > 0) && holes <= some * 2
+        } }
+    }
+}
+test "a smudge that wipes everything away still cuts" {
+    let v = smear_bands(flat_shot(200, 100, half_red), flat_shot(200, 100, no_paint), flat_shot(200, 100, no_paint), level(50.0, 20.0), 5, true, false, true, [0.2, 0.2, 0.2, 0.2, 0.2]).0
+    assert v.len() >= 1 && v[0].stops[0].1.a == 0.0
+}
+priv fn some_bands(n: u64) -> Vec<SmearBand> { Vec.filled(n, SmearBand {}) }
+test "bands go where the least gets lost, and every smudge keeps one" {
+    let j = StrokeJob {}
+    for id in 0..100u64 {
+        j.mixed.push((0, id))
+        // The first is hidden, the others not.
+        let k: f32 = if id == 0 { 0.0 } else { 100.0 }
+        j.smears.insert(id, Smear { plans: [SmearPlan { bands: [some_bands(10)], off: 0.0 }, SmearPlan { bands: [some_bands(5)], off: k }, SmearPlan { bands: [some_bands(1)], off: k * 4.0 }] })
+    }
+    j.share_bands()
+    let all: u64 = 0
+    for id in 0..100u64 { if j.smears.lookup(id) is .Some(m) {
+        assert m.bands[0].len() > 0
+        if id == 0 { assert m.bands[0].len() == 1 }
+        all += m.bands[0].len()
+    } }
+    assert all.to_f32() * band_time(0) <= SMEAR_TIME && all.to_f32() * band_time(0) > SMEAR_TIME * 0.9
+}
+test "a stroke behind the paint lies below it, but not below what was rubbed out" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = App {}
+        a.presets = presets()
+        a.sync_dirty()
+        a.reset()
+        let at: Vec<u64> = []
+        let line = Path { a: [corner_at(pt(100.0, 100.0)), corner_at(pt(500.0, 100.0))] }
+        let far = Path { a: [corner_at(pt(100.0, 400.0)), corner_at(pt(500.0, 400.0))] }
+        let dab = Brush { size: 20.0, min_size: 1.0, mode: MODE_DAB }
+        at.push(a.add(Shape { paths: [far], brush: dab }))
+        at.push(a.add(Shape { paths: [line.clone()], brush: dab }))
+        at.push(a.add(Shape { paths: [line.clone()], brush: dab }))
+        at.push(a.add(Shape { paths: [line.clone()], brush: Brush { dab: Dab { blend: 16 }, ..dab } }))
+        let v = a.behind_first(a.cur)
+        assert v[0] == at[0] && v[1] == at[3] && v[2] == at[1] && v[3] == at[2]
+        at.push(a.add(Shape { paths: [line.clone()], brush: Brush { dab: Dab { tool: 3 }, ..dab } }))
+        at.push(a.add(Shape { paths: [line], brush: Brush { dab: Dab { blend: 16 }, ..dab } }))
+        let w = a.behind_first(a.cur)
+        assert w[4] == at[4] && w[5] == at[5]
+    }
+}
+test "a smudge keeps the nodes it was drawn with; only among too many the longest does not" {
+    let q = Path {}
+    for i in 0..400u64 { q.a.push(Anchor { p: pt(i.to_f32() * 2.0, std.f32.sin(i.to_f32() * 0.1) * 40.0), i: pt(i.to_f32() * 2.0, std.f32.sin(i.to_f32() * 0.1) * 40.0), o: pt(i.to_f32() * 2.0, std.f32.sin(i.to_f32() * 0.1) * 40.0) }) }
+    let b = Brush { size: 40.0, min_size: 1.0 }
+    assert smear_way(q, b, 1.0, 400).q.a.len() == 400
+    let n = smear_way(q, b, 1.0, 399).q.a.len()
+    assert n > 4 && n < 120
+}
+test "smudges over the same place are one run; other paint, oil and erasers end it" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = App {}
+        a.presets = presets()
+        a.sync_dirty()
+        a.reset()
+        let smudge = Brush { size: 20.0, min_size: 1.0, mode: MODE_DAB, dab: Dab { tool: 1 } }
+        let ids: Vec<u64> = []
+        let y: [f32; 7] = [100.0, 100.0, 100.0, 600.0, 100.0, 100.0, 100.0]
+        // paint, smudge, smudge, paint far away, smudge, paint, smudge
+        for i in 0..7u64 { ids.push(a.add(Shape { paths: [Path { a: [corner_at(pt(100.0, y[i])), corner_at(pt(500.0, y[i]))] }], brush: if i == 0 || i == 3 || i == 5 { Brush { size: 20.0 } } else { smudge } })) }
+        let v = a.smear_runs(a.cur)
+        assert v.len() == 2 && v[0].ids == [ids[1], ids[2], ids[4]] && v[0].from == 1 && v[0].to == 4
+        assert v[1].ids == [ids[6]] && v[1].from == 6
+    }
+}
+test "colours along the way lose their jumps, not their run" {
+    let v: Vec<[f32; 4]> = []
+    for i in 0..60u64 { v.push([i.to_f32() / 60.0 + (if i % 2 == 0 { 0.1 } else { -0.1 }), 0.0, 0.0, 1.0]) }
+    let w = evened(v, 2.5)
+    assert w.len() == 60 && std.f32.abs(w[30][0] - 0.5) < 0.02 && std.f32.abs(w[31][0] - w[30][0]) < 0.03 && std.f32.abs(w[20][3] - 1.0) < 0.001
+}
+test "paint that gets weaker to the middle shares the error, and keeps its colour" {
+    let v = stackable([[0.8, 0.0, 0.0, 0.8], [0.0, 0.2, 0.0, 0.2], [0.0, 0.0, 0.9, 0.9]])
+    assert std.f32.abs(v[0][3] - 0.5) < 0.001 && std.f32.abs(v[1][3] - 0.5) < 0.001 && std.f32.abs(v[2][3] - 0.9) < 0.001
+    assert v[0][0] > 0.49 && v[1][1] > 0.49
+    let w = stackable([[0.1, 0.0, 0.0, 0.1], [0.5, 0.0, 0.0, 0.5], [1.0, 0.0, 0.0, 1.0]])
+    assert w[0][3] == 0.1 && w[1][3] == 0.5 && w[2][3] == 1.0
+}
+priv fn half_clear(x: u64, y: u64) -> (u8, u8, u8, u8) { if y < 50 { (60, 0, 0, 120) } else { (50, 0, 10, 120) } }
+test "a see-through smudge that goes over itself shows the colours of both its sides" {
+    let r: Vec<R> = []
+    let s: f32 = 0.0
+    // There and back again, five times.
+    for k in 0..5u64 { for i in 0..=10u64 {
+        let x = if k % 2 == 0 { i.to_f32() } else { 10.0 - i.to_f32() }
+        r.push(R { p: pt(30.0 + x * 14.0, 40.0 + k.to_f32() * 5.0), d: pt(if k % 2 == 0 { 1.0 } else { -1.0 }, 0.0), h: 20.0, s: s })
+        s += 14.0
+    } }
+    assert over_itself(r) > 0.8 && over_itself(level(50.0, 20.0)) == 0.0
+    let v = smear_bands(flat_shot(200, 100, no_paint), flat_shot(200, 100, sides_clear), flat_shot(200, 100, sides_clear), r, 5, true, false, true, [0.2, 0.2, 0.2, 0.2, 0.2]).0
+    // The bands take each other's place, so each is painted full in its own colour. How strong it is, is in the mask.
+    let sides = false
+    for b in v {
+        if b.l != b.r { sides = true }
+        for q in b.stops { assert q.1.a > 0.99 && fmax(q.1.r, q.1.b) > 0.49 }
+    }
+    assert sides
+}
+priv fn sides_clear(x: u64, y: u64) -> (u8, u8, u8, u8) { if y < 50 { (120, 0, 0, 120) } else { (0, 0, 120, 120) } }
+test "the bands of a smudge are painted full in the file, and one mask says how strong they are" {
+    let q = Path { a: [corner_at(pt(0.0, 0.0)), corner_at(pt(100.0, 0.0))] }
+    let weak: Vec<SmearBand> = [SmearBand { stops: [(0.0, Col { r: 1.0, a: 0.9 }), (1.0, Col { a: 0.3 })] }]
+    let w = AiFile {}
+    w.o.push_str("u\n")
+    w.put_smear(q, 20.0, [(0.0, 1.0), (1.0, 1.0)], weak, false, true, "Smudge", .None)
+    w.put_veil([VeilTone { q: [poly_path([pt(0.0, -9.0), pt(100.0, -9.0), pt(100.0, 9.0), pt(0.0, 9.0)])], a: 0.5 }], "Smudge")
+    let o = w.o.to_str() ?? ""
+    assert o.contains("(AI9_Mask)") && o.contains("0.5 0.5 0.5 Xa") && !o.contains("0 1 1 1 0 Xy")
+    let open: i64 = 0
+    for l in o.split("\n") {
+        if l == "u" || l == "%_u" { open += 1 }
+        if l == "U" || l == "%_U" { open -= 1 }
+    }
+    assert open == 0
+    for e in full_stops(weak[0].stops) { assert e.1.a == 1.0 }
+}
+/// A smudge along the middle: full in its middle, weaker to its rim and to both ends.
+priv fn soft_paint(x: u64, y: u64) -> (u8, u8, u8, u8) {
+    let d = fmax(std.f32.abs(y.to_f32() - 50.0) / 20.0, fmax((30.0 - x.to_f32()) / 20.0, (x.to_f32() - 170.0) / 20.0))
+    let a = clampf((1.0 - d) * 1.6, 0.0, 1.0) * 200.0
+    (0, 0, (a * 0.5).to_u8(), a.to_u8())
+}
+priv fn veil_at(a: Vec<u8>, z: Shot, p: P) -> f32 { a[((p.y - z.y) * z.k).to_u64() * z.w + ((p.x - z.x) * z.k).to_u64()].to_f32() / 255.0 }
+test "a mask goes to nothing at the rim and at both ends, and is as strong as the canvas in the middle" {
+    // To and fro over the same place: it is not stronger for that.
+    let r: Vec<R> = []
+    let s: f32 = 0.0
+    for k in 0..3u64 { for i in 0..=14u64 {
+        let x = if k % 2 == 0 { i.to_f32() } else { 14.0 - i.to_f32() }
+        r.push(R { p: pt(30.0 + x * 10.0, 50.0), d: pt(if k % 2 == 0 { 1.0 } else { -1.0 }, 0.0), h: 22.0, s: s })
+        s += if i == 14 { 0.1 } else { 10.0 }
+    } }
+    let z = smear_strength(flat_shot(200, 100, no_paint), flat_shot(200, 100, soft_paint), [SmearWay { r: r.clone() }], false)
+    assert std.f32.abs(veil_at(z.0, z.1, pt(100.0, 50.0)) - 0.784) < 0.05
+    assert veil_at(z.0, z.1, pt(100.0, 71.0)) < 0.03 && veil_at(z.0, z.1, pt(100.0, 29.5)) < 0.03 && veil_at(z.0, z.1, pt(10.0, 50.0)) < 0.05 && veil_at(z.0, z.1, pt(190.5, 50.0)) < 0.05
+    assert veil_at(z.0, z.1, pt(100.0, 64.0)) > veil_at(z.0, z.1, pt(100.0, 67.0)) && veil_at(z.0, z.1, pt(100.0, 67.0)) > veil_at(z.0, z.1, pt(100.0, 70.0))
+    let v = veil_tones(z.0, z.1, VEIL_POINTS, VEIL_TONES)
+    assert v.len() >= VEIL_LEAST && v[0].a < 0.08 && std.f32.abs(v[v.len() - 1].a - 0.784) < 0.06
+    let points: u64 = 0
+    for i in 0..v.len() {
+        for q in v[i].q { points += q.a.len() }
+        // Each step is one nobody sees.
+        if i > 0 { assert v[i].a - v[i - 1].a < 0.07 }
+    }
+    assert points <= VEIL_POINTS
+}
+test "of what lies below a smudge only as much is taken as is too much" {
+    let full = flat_shot(200, 100, solid_red)
+    let z = smear_strength(full, flat_shot(200, 100, half_gone), [SmearWay { r: level(50.0, 20.0) }], true)
+    let gone = smear_gone(full, flat_shot(200, 100, half_gone), z.1, z.0, z.2)
+    for i in 0..40u64 {
+        let y = 30.5 + i.to_f32() * 0.5
+        let hole = veil_at(gone, z.1, pt(100.0, y))
+        let own = veil_at(z.0, z.1, pt(100.0, y))
+        // Together they never let the page through more than the canvas does: half of it here.
+        let left = own + (1.0 - own) * (1.0 - hole)
+        assert left > 0.45
+        if i > 12 && i < 28 { assert left < 0.56 }
+    }
+    assert veil_at(gone, z.1, pt(100.0, 50.0)) > 0.99 && std.f32.abs(veil_at(z.0, z.1, pt(100.0, 50.0)) - 0.5) < 0.04
+    let w = AiFile {}
+    let v = veil_tones(gone, z.1, 1000, HOLE_TONES)
+    assert v.len() == HOLE_TONES && v[0].a < 0.06 && v[v.len() - 1].a > 0.98
+    w.put_gone(v)
+    assert (w.o.to_str() ?? "").contains("%_0 0.05 0 0 0 Xy")
+    // Full before and after: nothing is taken, only painted over.
+    let same = smear_strength(full, flat_shot(200, 100, solid_blue), [SmearWay { r: level(50.0, 20.0) }], true)
+    assert veil_tones(smear_gone(full, flat_shot(200, 100, solid_blue), same.1, same.0, same.2), same.1, 1000, HOLE_TONES).len() == 0 && veil_at(same.0, same.1, pt(100.0, 50.0)) > 0.99
+}
+priv fn solid_blue(x: u64, y: u64) -> (u8, u8, u8, u8) { (0, 0, 255, 255) }
+priv fn solid_red(x: u64, y: u64) -> (u8, u8, u8, u8) { (255, 0, 0, 255) }
+priv fn half_gone(x: u64, y: u64) -> (u8, u8, u8, u8) { (128, 0, 0, 128) }
+test "where there was no paint a band has the colour of what lies further in" {
+    let red: [f32; 4] = [0.5, 0.0, 0.0, 0.5]
+    let want: Vec<Vec<[f32; 4]>> = [[clear4(), clear4(), clear4()], [clear4(), red, clear4()], [clear4(), clear4(), clear4()], [red, red, red]]
+    full_rows(mut want, 2)
+    for v in want { for e in v { assert e[3] == 1.0 && e[0] > 0.99 && e[2] < 0.01 } }
+}
+test "a turn on the spot is looked at as often as a long way" {
+    let even = looks_along(level(50.0, 20.0), 20.0)
+    let mid = even.len() / 2
+    assert std.f32.abs(even[mid] - mid.to_f32() / (even.len() - 1).to_f32()) < 0.02 && even[0] == 0.0 && even[even.len() - 1] == 1.0
+    // The same way, with half a turn in the middle.
+    let r = level(50.0, 20.0)
+    for i in 11..r.len() { r[i].d = pt(-1.0, 0.1).unit() }
+    let v = looks_along(r, 20.0)
+    let near: u64 = 0
+    for t in v { if t > 0.45 && t < 0.6 { near += 1 } }
+    assert v.len() > even.len() && near.to_f32() > v.len().to_f32() * 0.25
+}
+test "a wide smudge that trembles or turns on the spot gets a line it can follow, others keep theirs" {
+    let q = Path {}
+    // To and fro within a quarter of its width, then on.
+    for i in 0..30u64 { q.a.push(corner_at(pt(100.0 + (if i % 2 == 0 { 0.0 } else { 9.0 }), 100.0 + i.to_f32() * 0.4))) }
+    for i in 1..8u64 { q.a.push(corner_at(pt(100.0 + i.to_f32() * 30.0, 112.0))) }
+    let b = Brush { size: 60.0, min_size: 1.0 }
+    assert restless(paint_run(q, b))
+    let w = smear_way(q, b, 1.0, 1000)
+    assert w.q.a.len() < 16 && on_the_spot(w.r) < on_the_spot(paint_run(q, b)) * 0.5
+    // It is still where it was.
+    assert w.q.a[0].p.dist(q.a[0].p) < 1.0 && w.q.a[w.q.a.len() - 1].p.dist(pt(310.0, 112.0)) < 1.0
+    for e in w.r { assert e.p.x > 95.0 && e.p.y > 94.0 && e.p.y < 120.0 }
+    let own = Path { a: [corner_at(pt(0.0, 0.0)), corner_at(pt(100.0, 8.0)), corner_at(pt(200.0, 0.0))] }
+    assert smear_way(own, Brush { size: 10.0, min_size: 1.0 }, 1.0, 1000).q.a.len() == 3
+}
+priv fn soft_line(x: u64, y: u64) -> (u8, u8, u8, u8) {
+    let d = fmax(std.f32.abs(y.to_f32() - 50.0) - 4.0, 0.0)
+    let a = (clampf(1.0 - d / 14.0, 0.0, 1.0) * 255.0).to_u8()
+    (0, 0, 0, a)
+}
+test "calming takes away trembling, not places the brush was at" {
+    // Up and down much further than it is wide.
+    let q = Path {}
+    for i in 0..12u64 { q.a.push(corner_at(pt(100.0 + i.to_f32() * 12.0, if i % 2 == 0 { 100.0 } else { 260.0 }))) }
+    let b = Brush { size: 40.0, min_size: 1.0 }
+    let r = paint_run(q, b)
+    assert restless(r)
+    assert strays(r, smear_way(q, b, 1.0, 1000).r) < 0.1
+    assert strays(r, level(180.0, 20.0)) > 0.5
+}
+test "in a scribble most paint lies close to some pass" {
+    let one = nearest_pass(level(50.0, 20.0))
+    assert std.f32.abs(one[4] - 0.2) < 0.01
+    let r: Vec<R> = []
+    let s: f32 = 0.0
+    for k in 0..7u64 { for i in 0..=10u64 {
+        let x = if k % 2 == 0 { i.to_f32() } else { 10.0 - i.to_f32() }
+        r.push(R { p: pt(30.0 + x * 14.0, 40.0 + k.to_f32() * 7.0), d: pt(if k % 2 == 0 { 1.0 } else { -1.0 }, 0.0), h: 20.0, s: s })
+        s += if i == 10 { 7.0 } else { 14.0 }
+    } }
+    let v = nearest_pass(r)
+    assert v[0] > 0.4 && v[4] < 0.12
+}
+priv fn slope_shot(x: u64, y: u64) -> (u8, u8, u8, u8) {
+    let a = clampf((y.to_f32() - 20.0) / 60.0, 0.0, 1.0)
+    let v = (a * 255.0).to_u8()
+    (0, 0, 0, v)
+}
+test "a scribble over a slope is right as wide as it is, for its bands do not add up" {
+    let r: Vec<R> = []
+    let s: f32 = 0.0
+    for k in 0..9u64 { for i in 0..=10u64 {
+        let x = if k % 2 == 0 { i.to_f32() } else { 10.0 - i.to_f32() }
+        r.push(R { p: pt(30.0 + x * 14.0, 22.0 + k.to_f32() * 7.0), d: pt(if k % 2 == 0 { 1.0 } else { -1.0 }, 0.0), h: 20.0, s: s })
+        s += if i == 10 { 7.0 } else { 14.0 }
+    } }
+    let z = flat_shot(200, 100, slope_shot)
+    let e = flat_shot(200, 100, no_paint)
+    // Narrower would be further off: each pass shows all of its own place, whatever lay there.
+    let off = smear_bands(e, z, z, r, SMEAR_ROWS, true, false, true, nearest_pass(r)).1 / (r[r.len() - 1].s * mean_wide(r))
+    assert off < 0.02 && best_width(e, z, z, r, true, false, true) == 1.0
+    assert best_width(e, z, z, level(50.0, 20.0), true, false, true) == 1.0
+}
+priv fn streaks(x: u64, y: u64) -> (u8, u8, u8, u8) { if (x + y * 3) % 7 < 3 { (0, 0, 0, 230) } else { (0, 0, 0, 40) } }
+test "a mask with too many streaks gets softer, not angular, and keeps to its points" {
+    let z = smear_strength(flat_shot(200, 100, no_paint), flat_shot(200, 100, streaks), [SmearWay { r: level(50.0, 40.0) }], false)
+    let mean: f32 = 0.0
+    for few in [600u64, 3000] {
+        let v = veil_tones(z.0, z.1, few, VEIL_TONES)
+        let points: u64 = 0
+        let paint: f32 = 0.0
+        let was: f32 = 0.0
+        for t in v {
+            for q in t.q {
+                points += q.a.len()
+                let ring: Vec<P> = []
+                for a in q.a { ring.push(a.p) }
+                paint += area(ring) * (t.a - was)
+            }
+            was = t.a
+        }
+        assert points <= few && v.len() >= VEIL_LEAST - 4
+        // As much paint in all, however few points there are.
+        paint = std.f32.abs(paint)
+        assert paint > 0.0
+        if mean > 0.0 { assert std.f32.abs(paint / mean - 1.0) < 0.15 } else { mean = paint }
+    }
+}
+test "a smudge has its colours past both ends of its line too, for the mask shows it there" {
+    // A tap, red above its line and blue below.
+    let s = flat_shot(200, 100, sides_clear)
+    for takes in [false, true] {
+        let v = smear_bands(flat_shot(200, 100, no_paint), s, s, level(50.0, 20.0), 5, takes, false, true, [0.2, 0.2, 0.2, 0.2, 0.2]).0
+        assert v.len() >= 3 && v[0].l == 1.0 && v[0].r == 1.0
+        let w = AiFile {}
+        w.put_smear(Path { a: [corner_at(pt(0.0, 0.0)), corner_at(pt(30.0, 0.0))] }, 40.0, [(0.0, 1.0), (1.0, 1.0)], v, true, true, "Smudge", .None)
+        assert (w.styles.to_str() ?? "").contains("1 J 1 j ")
+    }
+}
+priv fn left_half(x: u64, y: u64) -> (u8, u8, u8, u8) { if x < 100 { (0, 0, 0, 255) } else { if x == 100 { (0, 0, 0, 100) } else { (0, 0, 0, 0) } } }
+priv fn faded_half(x: u64, y: u64) -> (u8, u8, u8, u8) { (0, 0, 0, 90) }
+test "what is taken away reaches past the edge of what lay there" {
+    // Black up to the middle, smudged to an even grey: at the old edge as much is taken as next to it.
+    let z = smear_strength(flat_shot(200, 100, left_half), flat_shot(200, 100, faded_half), [SmearWay { r: level(50.0, 30.0) }], true)
+    let gone = smear_gone(flat_shot(200, 100, left_half), flat_shot(200, 100, faded_half), z.1, z.0, z.2)
+    let next = veil_at(gone, z.1, pt(90.0, 50.0))
+    assert next > 0.95
+    for x in 0..8u64 { assert veil_at(gone, z.1, pt(96.0 + x.to_f32(), 50.0)) > next - 0.05 }
+}
+test "under a smudge lies its own colour, where a folded line would have a hole" {
+    let w = AiFile {}
+    w.put_ground([VeilTone { q: [poly_path([pt(0.0, 0.0), pt(9.0, 0.0), pt(9.0, 9.0)])], a: 0.02 }], [[SmearBand { stops: [(0.0, Col { r: 1.0, g: 0.0, b: 0.0 }), (1.0, Col { r: 0.0, g: 0.0, b: 1.0 })] }]])
+    assert (w.o.to_str() ?? "").contains("0.5 0 0.5 Xa")
+}
+test "a hint of paint has no colour of its own" {
+    // Green in the middle, and next to it a trace that came out red.
+    let green: [f32; 4] = [0.0, 0.6, 0.0, 0.6]
+    let trace: [f32; 4] = [0.05, 0.0, 0.0, 0.05]
+    let want: Vec<Vec<[f32; 4]>> = [[trace, green, green], [trace, green, trace]]
+    full_rows(mut want, 1)
+    for v in want { for e in v { assert e[1] > 0.99 && e[0] < 0.01 } }
+    // Where all of it is weak, that is all there is to go by.
+    let faint: Vec<Vec<[f32; 4]>> = [[trace, trace], [trace, trace]]
+    full_rows(mut faint, 1)
+    for v in faint { for e in v { assert e[0] > 0.99 && e[3] == 1.0 } }
+}
+priv fn all_black(x: u64, y: u64) -> (u8, u8, u8, u8) { (0, 0, 0, 255) }
+test "where black ends and a smudge goes on in black there is no light line" {
+    let z = smear_strength(flat_shot(200, 100, left_half), flat_shot(200, 100, all_black), [SmearWay { r: level(50.0, 30.0) }], true)
+    // On the edge and right before it the smudge is there in full; further back nothing had to be done.
+    for x in 0..4u64 { assert veil_at(z.0, z.1, pt(98.5 + x.to_f32(), 50.0)) > 0.95 }
+    assert veil_at(z.0, z.1, pt(80.0, 50.0)) < 0.02
+}
+priv fn all_green(x: u64, y: u64) -> (u8, u8, u8, u8) { (20, 110, 90, 255) }
+priv fn paler_green(x: u64, y: u64) -> (u8, u8, u8, u8) { if x < 172 { (60, 130, 90, 255) } else { (8, 43, 35, 100) } }
+/// Paler all along, and in one small corner at the end half of the paint is gone.
+priv fn corner_gone(x: u64, y: u64) -> (u8, u8, u8, u8) { if x < 184 || y >= 50 { (60, 130, 90, 255) } else { (30, 65, 45, 128) } }
+/// Paler all along, and a twentieth of the paint gone from the last quarter.
+priv fn little_gone(x: u64, y: u64) -> (u8, u8, u8, u8) { if x < 150 { (60, 130, 90, 255) } else { (57, 123, 85, 242) } }
+test "a smudge takes paint away however small the spot is, and however little" {
+    let s = Shape { paths: [Path { a: [corner_at(pt(12.0, 50.0)), corner_at(pt(186.0, 50.0))] }], brush: Brush { size: 40.0, min_size: 1.0, mode: MODE_DAB, dab: Dab { tool: 1 } } }
+    let u = flat_shot(200, 100, all_green)
+    for v in [flat_shot(200, 100, corner_gone), flat_shot(200, 100, little_gone)] {
+        let .Some(m) = smear_told(s, u, v, u, v, v, 1000000000, 4000) else { assert false }
+        assert m.takes
+    }
+    // Where nothing goes nothing is taken.
+    let .Some(m) = smear_told(s, u, flat_shot(200, 100, only_paler), u, flat_shot(200, 100, only_paler), flat_shot(200, 100, only_paler), 1000000000, 4000) else { assert false }
+    assert !m.takes
+}
+priv fn only_paler(x: u64, y: u64) -> (u8, u8, u8, u8) { (60, 130, 90, 255) }
+test "a smudge that takes paint away in one spot only does so there, and is never made with another colour" {
+    let s = Shape { paths: [Path { a: [corner_at(pt(12.0, 50.0)), corner_at(pt(186.0, 50.0))] }], brush: Brush { size: 40.0, min_size: 1.0, mode: MODE_DAB, dab: Dab { tool: 1 } } }
+    let u = flat_shot(200, 100, all_green)
+    let v = flat_shot(200, 100, paler_green)
+    let .Some(m) = smear_told(s, u, v, u, v, v, 1000000000, 4000) else {
+        assert false
+        return
+    }
+    assert m.takes && m.gone.len() > 0
+    // All that is taken lies at that end.
+    for t in m.gone { for q in t.q { for a in q.a { assert a.p.x > 150.0 } } }
+    for w in m.bands { for b in w { for q in b.stops { assert q.1.g > q.1.r } } }
+    for p in m.plans { for w in p.bands { for b in w { for q in b.stops { assert q.1.g > q.1.r } } } }
+}

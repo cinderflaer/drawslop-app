@@ -1,0 +1,84 @@
+namespace drawslop
+
+priv fn tested_rub(mut a: App, how: u64, from: P, to: P) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    a.tool = .Eraser
+    a.erase_how = how
+    a.eraser = 20.0
+    for i in 0..=10u64 {
+        let q = a.screen(from.mix(to, i.to_f32() / 10.0))
+        let _ = a.event(Ev { kind: if i == 0 { 1 } else { if i == 10 { 3 } else { 2 } }, dev: 1, id: 7, x: q.x, y: q.y, p: if i == 10 { 0.0 } else { 0.5 }, t: i.to_u32() * 8 })
+        a.erase_on(false)
+    }
+}
+test "erasing where nothing lies makes no step to undo, and what could be redone still can" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        for how in [0u64, 1, 2, 3] {
+            let a = sheet()
+            a.build_ui()
+            a.mark()
+            let _ = a.add(Shape { paths: [Path { a: [corner_at(pt(300.0, 400.0)), corner_at(pt(600.0, 400.0))] }], brush: Brush { size: 12.0, min_size: 1.0 } })
+            a.mark()
+            let _ = a.add(Shape { paths: [Path { a: [corner_at(pt(300.0, 500.0)), corner_at(pt(600.0, 500.0))] }], brush: Brush { size: 12.0, min_size: 1.0 } })
+            a.do_undo()
+            a.brush.size = 20.0
+            tested_rub(mut a, how, pt(300.0, 700.0), pt(600.0, 720.0))
+            assert a.undo.len() == 1 && a.redo.len() == 1 && a.doc.layers[0].items.len() == 1 && !a.lent
+            tested_rub(mut a, how, pt(450.0, 350.0), pt(450.0, 450.0))
+            assert a.undo.len() == 2 && a.redo.len() == 0
+            let n = a.doc.layers[0].items.len()
+            assert n == [2u64, 2, 0, 2][how]
+            a.do_undo()
+            assert a.doc.layers[0].items.len() == 1
+        }
+    }
+}
+test "many places at once meet a line just when one of them does" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = sheet()
+        for k in 0..12u64 {
+            let q = Path {}
+            for i in 0..14u64 {
+                let p = pt(200.0 + rand01(k * 100 + i) * 500.0, 200.0 + rand01(k * 100 + i + 50) * 500.0)
+                q.a.push(Anchor { p: p, i: p.sub(pt(30.0, rand01(i) * 40.0)), o: p.add(pt(30.0, rand01(i) * 40.0)), w: rand01(k + i * 7) * 1.5 })
+            }
+            q.closed = k % 3 == 0
+            if k % 2 == 1 { q.ws = [Wp { at: 0.0, w: 0.2 }, Wp { at: 0.4, w: 1.6 }, Wp { at: 1.0, w: 0.4 }] }
+            let id = a.add(Shape { paths: [q.clone()], fill: k % 4 == 0, brush: Brush { size: 24.0, lead: if k % 5 == 0 { 0.6 } else { 0.0 } } })
+            let f = flatten(q, 0.2, 4)
+            for z in 0..60u64 {
+                let p = pt(150.0 + rand01(z * 3 + k) * 600.0, 150.0 + rand01(z * 3 + 1 + k) * 600.0)
+                // From end to end, as it was asked before.
+                let want = false
+                for i in 1..f.len() {
+                    if seg_dist(p, f[i - 1].p, f[i].p) <= 12.0 * fmax(f[i].w, f[i - 1].w) + 3.0 { want = true }
+                    if a.pool[id].sh.brush.lead > 0.0 && under_lead(a.pool[id].sh.brush, f[i - 1], f[i], p, 3.0) { want = true }
+                }
+                assert on_line(a, id, p, 3.0) == want
+                assert hits_any(a, id, [pt(-500.0, -500.0), p], 3.0) == hits(a, id, p, 3.0)
+            }
+        }
+    }
+}
+test "numbers sorted by their digits" {
+    for n in [2u64, 9, 23, 24, 700, 5000] {
+        let v: Vec<u64> = []
+        for i in 0..n { v.push(((rand01(i * 3 + n) * 900000000.0).to_u64() / (if n == 700 { 100000000 } else { 1 })) * 4294967296 + i) }
+        by_digits(mut v)
+        for i in 1..n { assert v[i - 1] < v[i] }
+    }
+}
+test "all but an even number of covers, and lines joined end to end in their own order" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = sheet()
+        for k in 0..3u64 { a.sel.push(a.add(square(100.0 + k.to_f32() * 40.0, 100.0, 100.0))) }
+        a.bool_sel(.Exclude)
+        assert a.sel.len() == 1
+        let r = rings(a.pool[a.sel[0]].sh, 0.1)
+        for z in [(120.0f32, true), (160.0, false), (190.0, true), (220.0, false), (260.0, true)] { assert inside_all(r, pt(z.0, 150.0)) == z.1 }
+        let v: Vec<Path> = []
+        for k in [4u64, 1, 3, 0, 2] { v.push(Path { a: [corner_at(pt(k.to_f32() * 100.0, 0.0)), corner_at(pt(k.to_f32() * 100.0 + 95.0 - k.to_f32(), 0.0))] }) }
+        let j = join_paths(v)
+        assert j.len() == 1 && j[0].a.len() == 10
+        for i in 1..10u64 { assert (j[0].a[i].p.x > j[0].a[i - 1].p.x) == (j[0].a[1].p.x > j[0].a[0].p.x) }
+    }
+}

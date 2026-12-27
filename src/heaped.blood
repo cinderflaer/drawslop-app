@@ -1,0 +1,23 @@
+/// Strokes whose dabs lie many times over each other, a hundred deep: a large brush with a dab every hundredth of its width. One such stroke takes the
+/// chip as long as all the rest of a drawing, and one drawing had 140. What is looked at of them for the Illustrator export is painted smaller:
+/// tip and paper of so large a brush are coarse, and between two pixels a border is found by how strong they are anyway.
+namespace drawslop
+
+/// How large a brush is at least, in units, and how many times its dabs cover the box around the stroke.
+const HEAPED_SIZE: f32 = 40.0
+const HEAPED: f32 = 25.0
+/// How many pixels a unit gets at most in the pictures its paper and its artwork are read from. The small one that tells its colour and how strong it is
+/// stays as it is for all: how much paint a paper lets through hangs on the size it is painted at.
+const HEAPED_LOOK: f32 = 1.0
+const HEAPED_LARGE: f32 = 1.5
+fn App.heaped(a: App, id: u64) -> bool {
+    if a.pool[id].sh.brush.size < HEAPED_SIZE || a.pool[id].sh.brush.mode != MODE_DAB { return false }
+    let dots: f32 = 0.0
+    for g in a.pool[id].segs { if g.kind == K_DAB { dots += g.cost.to_f32() * 256.0 } }
+    dots > fmax(a.pool[id].hi.x - a.pool[id].lo.x, 1.0) * fmax(a.pool[id].hi.y - a.pool[id].lo.y, 1.0) * HEAPED
+}
+/// How close its paper is looked at, at most.
+fn App.look_most(a: App, id: u64) -> f32 { if a.heaped(id) { HEAPED_LOOK } else { PAPER_FINE } }
+/// How much it counts, when a stroke is to get artwork of its own, that there are many like it. Seen from further off its own artwork and the shared one
+/// come closer to each other: in one drawing three strokes that had their own lost it by a hair, and one of them then stuck out where it turns.
+fn App.alike_part(a: App, id: u64) -> f32 { if a.heaped(id) { 0.15 } else { 0.7 } }

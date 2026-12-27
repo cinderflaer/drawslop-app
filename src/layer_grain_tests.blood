@@ -1,0 +1,76 @@
+namespace drawslop
+
+test "a layer's grain is a setting: it is saved, undone and tells the host the layer's own colours" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = App {}
+        a.w = 1200.0
+        a.h = 800.0
+        a.sync_dirty()
+        a.reset()
+        let q = poly_path([pt(0.0, 0.0), pt(100.0, 0.0), pt(100.0, 100.0), pt(0.0, 100.0)])
+        let _ = a.add(Shape { paths: [q.clone()], fill: true, stroke: false, fc: rgb(0xffc83c) })
+        let _ = a.add(Shape { paths: [q.clone()], fill: true, stroke: false, fc: rgb(0x1d4682) })
+        let _ = a.add(Shape { paths: [q.clone()], fill: true, stroke: false, fc: rgb(0xffc83c) })
+        assert a.grain_of(0).0 == 0
+        a.mark()
+        a.doc.layers[0].grain = 3
+        a.doc.layers[0].grain_ink = 0.8
+        let g = a.grain_of(0)
+        assert g.0 & 15 == 9 && (g.0 >> 17) & 31 == 25 && g.0 < 16777216
+        assert g.1[0] == rgb(0xffc83c).pack() & 0xffffff && g.1[1] == rgb(0x1d4682).pack() & 0xffffff && g.1[2] == NO_INK
+        let t = a.encode(true)
+        let b = App {}
+        b.w = 1200.0
+        b.h = 800.0
+        b.sync_dirty()
+        assert b.load_text(t) && b.doc.layers[0].grain == 3 && b.grain_of(0).0 == g.0
+        a.do_undo()
+        assert a.doc.layers[0].grain == 0
+    }
+}
+test "burnt grain is a step in the layer: it is saved, moves along and can be undone" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = App {}
+        a.w = 1200.0
+        a.h = 800.0
+        a.sync_dirty()
+        a.reset()
+        let q = poly_path([pt(10.0, 20.0), pt(110.0, 20.0), pt(110.0, 120.0), pt(10.0, 120.0)])
+        let _ = a.add(Shape { paths: [q.clone()], fill: true, stroke: false, fc: rgb(0xffc83c) })
+        assert !a.burn_in()
+        a.doc.layers[0].grain = 3
+        let code = a.grain_of(0).0
+        assert a.burn_in() && a.doc.layers[0].grain == 0 && a.doc.layers[0].items.len() == 2 && a.burnt(0)
+        let id = a.doc.layers[0].items[1]
+        assert a.pool[id].segs.len() == 1 && a.pool[id].segs[0].kind == K_BURN
+        let r = burn_row(a.pool[id].sh)
+        assert r.angle.to_u32() == code && r.r0.to_u32() == rgb(0xffc83c).pack() & 0xffffff && r.g0 < 0.0
+        assert std.f32.abs(r.r1 - 1.0) < 0.001 && std.f32.abs(r.a1 - 1.0) < 0.001 && std.f32.abs(r.scale) < 0.01 && std.f32.abs(r.amount) < 0.01
+        // Moved and twice as large: the same grain, moved and twice as large.
+        let s = a.pool[id].sh.clone()
+        s.map(Mat { a: 2.0, d: 2.0, e: 7.0, f: -3.0 })
+        let k = burn_row(s)
+        let x = 2.0 * 50.0 + 7.0
+        let y = 2.0 * 60.0 - 3.0
+        assert std.f32.abs(k.r1 * x + k.g1 * y + k.scale - 50.0) < 0.01 && std.f32.abs(k.b1 * x + k.a1 * y + k.amount - 60.0) < 0.01
+        let b = App {}
+        b.w = 1200.0
+        b.h = 800.0
+        b.sync_dirty()
+        assert b.load_text(a.encode(true)) && b.burnt(0)
+        a.do_undo()
+        assert a.doc.layers[0].grain == 3 && a.doc.layers[0].items.len() == 1 && !a.burnt(0)
+    }
+}
+test "in the vector export print ink has one tone, borders aside" {
+    let h: Vec<f32> = Vec.filled(256, 0.0)
+    h[255] = 50.0
+    h[64] = 10.0
+    h[128] = 12.0
+    assert full_tone(h) == 255.0
+    h[255] = 0.0
+    h[150] = 40.0
+    assert full_tone(h) == 150.0
+    let s = Shape { fill: true, stroke: false, flook: ink_look(2) }
+    assert s.is_print() && !Shape { fill: true, stroke: true, flook: ink_look(2) }.is_print()
+}

@@ -1,0 +1,318 @@
+/// How deep groups may lie in groups. A smudge that takes paint away puts all below it in two more groups, an eraser in one, and a drawing has dozens of
+/// both. Illustrator shows no brush at all that lies too deep: whole at 22 groups down and gone at 25, plain lines with a gradient gone at 28 (seen on
+/// 27 Dec, the same on the screen and in a PNG, whatever kind of group). Up to 16 a layer stays as it is; with what lies around a stroke that is no more
+/// than 20.
+/// So a layer that would get too deep is cut in parts, the older paint in one, and what comes later takes its share out of that part with one mask.
+namespace drawslop
+
+const NEST_MOST: u64 = 16
+/// In a layer with groups of the drawing, and in such a group: together, with what else lies around a stroke, they are no more than the other.
+const NEST_AROUND: u64 = 12
+const NEST_IN: u64 = 5
+fn App.nest_most(a: App, l: u64, within: bool) -> u64 {
+    if within { return NEST_IN }
+    for g in a.doc.layers[l].groups { if !g.hide { return NEST_AROUND } }
+    NEST_MOST
+}
+
+/// How the masks and groups of a part of a layer lie in each other. gs: the groups of the drawing, from where to where. ends: where a mask ends, and what
+/// is in it; all begin at the start. runs: smudges that take paint away, one after another, and begins: from where on. deep: groups in groups at most.
+struct Nest { gs: Vec<(u64, u64, str)> = [], ends: Vec<(u64, Vec<u64>)> = [], runs: Vec<(u64, u64)> = [], begins: Vec<u64> = [], deep: u64 = 0 }
+fn App.nest_of(a: App, j: StrokeJob, l: u64, items: Vec<u64>, from: u64, to: u64, masks: Vec<(u64, Vec<u64>)>, within: bool) -> Nest {
+    // Where every group begins and ends.
+    let gs: Vec<(u64, u64, str)> = []
+    if !within { for g in a.doc.layers[l].groups {
+        if g.hide { continue }
+        let lo = items.len()
+        let hi: u64 = 0
+        for i in 0..items.len() { if g.items.contains(items[i]) {
+            if lo == items.len() { lo = i }
+            hi = i + 1
+        } }
+        if hi > 0 { gs.push((lo, hi, g.name.clone())) }
+    } }
+    // First how often a mask has to end, as all those groups begin at the start.
+    let ends: Vec<(u64, Vec<u64>)> = []
+    for m in masks {
+        let e = m.0
+        for g in gs { if e > g.0 && e < g.1 { e = g.0 } }
+        let v: Vec<u64> = []
+        for r in m.1 {
+            let met = e == m.0 && !within || a.pool[r].sh.burn.len() > 0
+            for i in from..e { if !met && !rubs_out(a.pool[items[i]].sh) && a.meets(r, items[i]) { met = true } }
+            if met { v.push(r) }
+        }
+        if e > from && v.len() > 0 { ends.push((e, move v)) }
+    }
+    // Smudges that take paint away, one after another: all before them is a group, and with it they are in one where the topmost replaces the rest.
+    let runs: Vec<(u64, u64)> = []
+    for i in from..to {
+        if rubs_out(a.pool[items[i]].sh) || !j.takes(items[i]) { continue }
+        let loose = i > from
+        for g in gs { if i >= g.0 && i < g.1 { loose = false } }
+        if !loose { continue }
+        let cut = false
+        for e in ends { if e.0 == i { cut = true } }
+        if runs.len() > 0 && runs[runs.len() - 1].1 == i && !cut { runs[runs.len() - 1].1 = i + 1 } else { runs.push((i, i + 1)) }
+    }
+    // Such a group begins at the first item its smudges touch: in groups within groups within groups Illustrator gives up on brushes. No two may cross.
+    let begins: Vec<u64> = []
+    for n in 0..runs.len() {
+        let q = runs[n]
+        let b = q.0
+        for i in from..q.0 {
+            if b < q.0 { break }
+            for s in q.0..q.1 { if b == q.0 && a.nearby(items[i], items[s]) { b = i } }
+        }
+        for g in gs { if b > g.0 && b < g.1 { b = g.0 } }
+        for e in ends { if e.0 > b && e.0 < q.1 { b = from } }
+        let o = n
+        while o > 0 {
+            o -= 1
+            if b > begins[o] && b < runs[o].1 { b = begins[o] }
+        }
+        begins.push(b)
+    }
+    let deep: u64 = 0
+    for b in begins {
+        let n: u64 = 0
+        for i in 0..runs.len() { if begins[i] <= b && b < runs[i].1 { n += 2 } }
+        for e in ends { if e.0 > b { n += 1 } }
+        if n > deep { deep = n }
+    }
+    if ends.len() > deep { deep = ends.len() }
+    Nest { gs: move gs, ends: move ends, runs: move runs, begins: move begins, deep: deep }
+}
+/// The masks for only the items from `from` to `to`: what rubs out in there, and ends there at the latest.
+fn masks_in(items: Vec<u64>, from: u64, to: u64, masks: Vec<(u64, Vec<u64>)>) -> Vec<(u64, Vec<u64>)> {
+    let out: Vec<(u64, Vec<u64>)> = []
+    for m in masks {
+        let v: Vec<u64> = []
+        for i in from..to { if m.1.contains(items[i]) { v.push(items[i]) } }
+        if v.len() > 0 { out.push((if m.0 > to { to } else { m.0 }, move v)) }
+    }
+    out
+}
+/// Where to cut what lies too deep: as late as the older part stays within bounds, and never inside a group of the drawing. .None when it can't be cut.
+fn App.nest_cut(a: App, j: StrokeJob, l: u64, items: Vec<u64>, from: u64, to: u64, masks: Vec<(u64, Vec<u64>)>, within: bool) -> Option<u64> {
+    let gs = a.nest_of(j, l, items, from, to, [], within).gs
+    let best: Option<u64> = .None
+    let first: Option<u64> = .None
+    // More items never lie less deep, so half of what is left can be passed over each time.
+    let may: Vec<u64> = []
+    for c in from + 1..to {
+        let inside = false
+        for g in gs { if c > g.0 && c < g.1 { inside = true } }
+        if !inside { may.push(c) }
+    }
+    if may.len() > 0 { first = .Some(may[0]) }
+    let lo: u64 = 0
+    let hi = may.len()
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if a.nest_of(j, l, items, from, may[m], masks_in(items, from, may[m], masks), within).deep <= a.nest_most(l, within) {
+            best = .Some(may[m])
+            lo = m + 1
+        } else { hi = m }
+    }
+    if best.is_some() { best } else { first }
+}
+/// How far a hole stays inside of the smudge that fills it.
+const HOLE_IN: f32 = 0.3
+fn hole_side(h: f32) -> f32 { fmax(h - HOLE_IN, 0.0) }
+/// Everything a smudge covers, in black. As outlines: a look, as the smudge itself has, is not worked out in a mask when Illustrator opens the file, and
+/// the hole would not be there at all.
+fn AiFile.put_hole(mut w: AiFile, q: Vec<Vec<P>>) {
+    if q.len() == 0 { return }
+    let s = AiWay { pre: "%_" }
+    for e in cut_paths(q) { w.path_on(mut s, e) }
+    w.put_way(mut s, (0.0, 0.0, 0.0), 1.0, false)
+    put_name(mut w.o, "Smudge")
+}
+/// The outline of all strips of a smudge together, a hair inside them: where a hole is larger than what fills it the paper shows as a white slit.
+fn hole_rings(r: Vec<R>, v: Vec<SmearBand>, flat: bool) -> Vec<Vec<P>> {
+    let l: f32 = 0.0
+    let e: f32 = 0.0
+    // How wide its round ends are: only strips that lie the same to both sides have those.
+    let cap: f32 = 0.0
+    for b in v {
+        l = fmax(l, b.l)
+        e = fmax(e, b.r)
+        if b.l == b.r && !flat { cap = fmax(cap, b.l) }
+    }
+    // No more places than the outline needs, but never so few that a straight piece leaves the bend it stands for. And at least every half a half width:
+    // a long side between long sides bulged by up to five units when it became a curve.
+    let k: Vec<u64> = []
+    for i in 0..r.len() {
+        if k.len() == 0 || i + 1 == r.len() {
+            k.push(i)
+            continue
+        }
+        let was = r[k[k.len() - 1]]
+        let far = r[i].s - was.s
+        let bow = far * std.f32.abs(was.d.cross(r[i].d)) / 8.0
+        if far > fmax(was.h * 0.5, 2.0) || was.d.dot(r[i].d) < 0.985 || bow > HOLE_IN * 0.4 || was.d.dot(r[i].d) < 1.0 && std.f32.abs(was.d.cross(r[i].d)) * was.h > HOLE_IN * 4.0 || std.f32.abs(was.h - r[i].h) > fmax(was.h * 0.01, HOLE_IN * 0.5) { k.push(i) }
+    }
+    let all: Vec<Vec<P>> = []
+    let long = if r.len() > 0 { r[r.len() - 1].s } else { 0.0 }
+    // The sides of the strip that is being laid, up on the left and down on the right; as long as it only bends a little it is one piece. Boxes that share
+    // a side to the hair would leave slits between them, a hundred in one smudge.
+    let up: Vec<P> = []
+    let down: Vec<P> = []
+    let from = pt(0.0, 0.0)
+    for n in 0..k.len() {
+        let a = r[k[n]]
+        let first = n == 0
+        let last = n + 1 == k.len()
+        let on = if last { a.d } else { r[k[n + 1]].p.sub(a.p).unit() }
+        let back = if first { a.d } else { a.p.sub(r[k[n - 1]].p).unit() }
+        let corner = !first && !last && on.dot(back) < 0.94
+        // Round where the smudge is round itself: at its ends if it has such, and on the outside of a corner. Next to an end that is cut off straight
+        // it would stick out past it.
+        let wide = a.h * (if first || last { cap } else { fmin(l, e) }) - HOLE_IN
+        let far = cap > 0.0 || fmin(a.s, long - a.s) > wide
+        if a.h > HOLE_IN && wide > 0.0 && (first || last || corner && far) { all.push(disc(a.p, wide, 1.0)) }
+        if last { continue }
+        let b = r[k[n + 1]]
+        if a.h <= HOLE_IN || b.h <= HOLE_IN {
+            lay_strip(mut all, mut up, mut down)
+            continue
+        }
+        // Along a bend both pieces share the side between them; at a corner each has its own square end.
+        let next = if n + 2 == k.len() { b.d } else { r[k[n + 2]].p.sub(b.p).unit() }
+        let u = if corner { on.perp() } else { on.add(back).unit().perp() }
+        let v = if on.dot(next) < 0.94 { on.perp() } else { on.add(next).unit().perp() }
+        // The left of a line that goes to the right is up.
+        let c: [P; 4] = [a.p.sub(u.mul(hole_side(a.h * l))), b.p.sub(v.mul(hole_side(b.h * l))), b.p.add(v.mul(hole_side(b.h * e))), a.p.add(u.mul(hole_side(a.h * e)))]
+        // Where the line turns within its own width the inner side runs backwards. Such a piece is all that lies between its corners.
+        let folded = c[1].sub(c[0]).dot(on) <= 0.0 || c[2].sub(c[3]).dot(on) <= 0.0
+        if up.len() > 0 && (folded || corner || from.dot(on) < 0.6) { lay_strip(mut all, mut up, mut down) }
+        // Pieces reach a hair under each other, but never past an end that is cut off straight.
+        let under = on.mul(HOLE_UNDER)
+        if folded {
+            let q = [c[0], c[1], c[2], c[3]]
+            if !first {
+                q[0] = q[0].sub(under)
+                q[3] = q[3].sub(under)
+            }
+            if n + 2 < k.len() {
+                q[1] = q[1].add(under)
+                q[2] = q[2].add(under)
+            }
+            all.push(around4(q))
+            continue
+        }
+        if up.len() == 0 {
+            from = on
+            up.push(if first { c[0] } else { c[0].sub(under) })
+            down.push(if first { c[3] } else { c[3].sub(under) })
+        } else {
+            // What was the end of the strip so far is a place along it now.
+            up[up.len() - 1] = c[0]
+            down[down.len() - 1] = c[3]
+        }
+        let ends = n + 2 == k.len()
+        up.push(if ends { c[1] } else { c[1].add(under) })
+        down.push(if ends { c[2] } else { c[2].add(under) })
+    }
+    lay_strip(mut all, mut up, mut down)
+    let o = welded(all, 0, all.len())
+    // A border that got lost would open or close the wrong place: the middle of every piece has to lie within. If not, all at once and with other shifts,
+    // and in the end the pieces as they are: in black on black nobody sees that they overlap.
+    let salt: u64 = 0
+    while salt < 4 && !holds_all(o, all) {
+        salt += 1
+        let w = Weld { salt: salt }
+        w.add(all, false)
+        while !w.step(100000000) {}
+        o = w.out.clone()
+    }
+    if !holds_all(o, all) { return all }
+    // Scraps and slits too small to see only make the file larger.
+    let out: Vec<Vec<P>> = []
+    for q in o { if std.f32.abs(area(q)) >= 1.0 { out.push(q.clone()) } }
+    if out.len() > 0 { out } else { o }
+}
+/// How far pieces of a hole reach under each other.
+const HOLE_UNDER: f32 = 0.06
+/// Lays a strip down as one piece, and begins anew.
+fn lay_strip(mut all: Vec<Vec<P>>, mut up: Vec<P>, mut down: Vec<P>) {
+    if up.len() > 1 {
+        let q = up.clone()
+        for i in 0..down.len() { q.push(down[down.len() - 1 - i]) }
+        if area(q) < 0.0 { q.reverse() }
+        all.push(move q)
+    }
+    up.clear()
+    down.clear()
+}
+/// The smallest shape without dents around four points.
+fn around4(q: [P; 4]) -> Vec<P> {
+    let o: Vec<P> = []
+    let at: u64 = 0
+    for i in 1..4u64 { if q[i].x < q[at].x || q[i].x == q[at].x && q[i].y < q[at].y { at = i } }
+    let first = at
+    for _ in 0..4u64 {
+        o.push(q[at])
+        // The next one is the one no other lies outside of.
+        let to = (at + 1) % 4
+        for i in 0..4u64 { if i != at && q[to].sub(q[at]).cross(q[i].sub(q[at])) < 0.0 { to = i } }
+        at = to
+        if at == first { break }
+    }
+    if area(o) < 0.0 { o.reverse() }
+    o
+}
+/// Whether the middle of every one of these pieces lies within the outline.
+fn holds_all(o: Vec<Vec<P>>, v: Vec<Vec<P>>) -> bool {
+    for e in v {
+        // Between its two sides: a bent strip need not have the mean of its corners within it.
+        let mid = P {}
+        if e.len() > 4 { mid = e[e.len() / 4].mix(e[e.len() - 1 - e.len() / 4], 0.5) } else {
+            for p in e { mid = mid.add(p) }
+            mid = mid.mul(1.0 / fmax(e.len().to_f32(), 1.0))
+        }
+        let turns: i64 = 0
+        for q in o { for i in 0..q.len() {
+            let a = q[i]
+            let b = q[if i + 1 < q.len() { i + 1 } else { 0 }]
+            if (a.y > mid.y) != (b.y > mid.y) { if a.x + (mid.y - a.y) / (b.y - a.y) * (b.x - a.x) > mid.x { turns += if b.y > a.y { 1 } else { -1 } } }
+        } }
+        if turns == 0 { return false }
+    }
+    true
+}
+/// These outlines, from the one to the other, made into one: neighbours first, then what came of them. What lies inside is gone early that way. In a
+/// scribble hundreds of them lie on top of each other, and all at once each would have to be held against all the others.
+fn welded(v: Vec<Vec<P>>, from: u64, to: u64) -> Vec<Vec<P>> {
+    let w = Weld {}
+    if to - from <= 8 { for i in from..to { w.add([v[i].clone()], false) } } else {
+        let mid = (from + to) / 2
+        w.add(welded(v, from, mid), false)
+        w.add(welded(v, mid, to), false)
+    }
+    while !w.step(100000000) {}
+    w.out.clone()
+}
+/// Works out the outlines of all smudges that may have to be a hole, on every core. Only a layer with many of them is cut in parts, and needs any.
+fn App.holes_ahead(a: App, mut j: StrokeJob) needs { std.tasks.Tasks } {
+    let v: Vec<(u64, Vec<R>, Vec<SmearBand>, bool)> = []
+    for l in j.layers {
+        let n: u64 = 0
+        for id in a.doc.layers[l].items { if j.takes(id) { n += 1 } }
+        if n < 4 { continue }
+        for id in a.doc.layers[l].items { if j.takes(id) { if j.smears.lookup(id) is .Some(m) {
+            if m.gone.len() > 0 { continue }
+            for k in 0..m.bands.len() { if m.bands[k].len() > 0 { v.push((way_key(id, k), m.ways[k].r.clone(), m.bands[k].clone(), m.flat)) } }
+        } } }
+    }
+    if v.len() == 0 { return }
+    let cost: Vec<u64> = []
+    for q in v { cost.push(q.1.len() + 20) }
+    let hands = std.tasks.par_map_dynamic(dealt(cost, std.tasks.Tasks.width()), 1, { hand =>
+        let out: Vec<(u64, Vec<Vec<P>>)> = []
+        for i in hand { out.push((v[i].0, hole_rings(v[i].1, v[i].2, v[i].3))) }
+        out
+    })
+    for h in hands { for q in h { j.holes.insert(q.0, q.1.clone()) } }
+}

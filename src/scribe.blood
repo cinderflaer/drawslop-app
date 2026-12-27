@@ -1,0 +1,87 @@
+/// The autosave, on a thread of its own: the app only gathers what is in the drawing, which takes a moment; making text of it and writing that never holds up the pen.
+/// The new file is written next to the old one. The app itself puts it in its place, so an older one that comes in late never replaces a newer one.
+namespace drawslop
+
+/// post: ready to be sent. n: the number of the last one that counts, 0 when what was written since is newer. there: the thread is.
+pub struct Scribe { there: bool = false, post: Option<Save> = .None, n: u64 = 0, last: u64 = 0 }
+pub struct Written { n: u64 = 0, ok: bool = false, ms: f32 = 0.0 }
+
+fn next_to(data: str) -> str { "$data/autosave.new" }
+/// What the other thread does with each.
+pub fn write_down(move q: Save) -> Written needs { std.sys.Fs } {
+    let from = std.perf.now_ns()
+    let n = q.n
+    let to = next_to(q.data)
+    let t = q.text()
+    let ok = (try std.sys.Fs.write_atomic(to, t)).is_ok()
+    Written { n: n, ok: ok, ms: ((std.perf.now_ns() - from) / 1000).to_f32() / 1000.0 }
+}
+/// It has been written.
+pub fn App.written_down(mut a: App, w: Written) needs { std.sys.Fs } {
+    if w.n != a.scribe.n { return }
+    a.scribe.n = 0
+    a.save_ms = w.ms
+    if w.ok && (try std.sys.Fs.rename(next_to(a.data), "${a.data}/autosave.slop")).is_ok() {
+        a.look.want = a.look.mark == a.look_mark()
+        return
+    }
+    // Then in the old way.
+    a.autosave()
+}
+/// Sends off what was gathered. Without the thread it is written here.
+fn App.hand_over(mut a: App, move q: Save) needs { std.sys.Fs } {
+    a.save_end(mut q)
+    a.look.mark = a.look_mark()
+    a.look.want = false
+    a.keep_shelf()
+    a.keep_kit()
+    a.saved_at = a.now
+    if a.scribe.there {
+        a.scribe.last += 1
+        q.n = a.scribe.last
+        a.scribe.n = q.n
+        a.scribe.post = .Some(move q)
+        return
+    }
+    let _ = try std.sys.Fs.write_atomic("${a.data}/autosave.slop", q.text())
+}
+/// The autosave of right now, that need not be there when this returns.
+pub fn App.autosave_soon(mut a: App) needs { std.sys.Fs } {
+    if a.data.is_empty() || a.arrive.on { return }
+    a.saving = Save {}
+    let q = a.save_begin(false)
+    while a.save_next(mut q) {}
+    a.hand_over(move q)
+}
+/// The autosave while nothing else goes on: a few milliseconds at a time, and from the start again after anything was done meanwhile. True while it is busy.
+pub fn App.save_quietly(mut a: App, calm: bool) -> bool needs { Host, std.sys.Fs } {
+    if !a.saving.on { return false }
+    if !calm {
+        a.saving = Save {}
+        return false
+    }
+    let clock = GInfo {}
+    Host.info(mut clock)
+    let from = clock.ms
+    let q = std.mem.replace(mut a.saving, Save {})
+    let more = true
+    let n: u64 = 0
+    while more && clock.ms - from < 2.0 {
+        more = a.save_next(mut q)
+        n += 1
+        if n % 8 == 0 { Host.info(mut clock) }
+    }
+    if more {
+        a.saving = move q
+        return true
+    }
+    a.hand_over(move q)
+    false
+}
+/// Whether it is time to begin one: as soon as the hand rests. Whoever never rests is saved between two strokes now and then.
+/// A large drawing takes longer to write, so more time goes by between two of them.
+pub fn App.save_due(a: App) -> bool {
+    if !a.changed || a.saving.on || a.data.is_empty() || a.scribe.n > 0 || a.drag != .None || a.down || a.busy_at <= a.saved_at { return false }
+    let since = a.now - a.saved_at
+    since > fmax(4000.0, a.save_ms * 40.0) && a.now - a.busy_at > (if since > 30000.0 { 150.0 } else { 1500.0 })
+}

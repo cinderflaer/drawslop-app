@@ -1,0 +1,294 @@
+/// Giving layers, brushes and brush sets a name of your own: one small window, high enough to stay above a keyboard on the screen.
+/// A brush keeps its first name underneath: its star, its size and its place in the list hang on that.
+namespace drawslop
+
+/// what: 0 nothing, 1 a layer, 2 a brush, 3 a set, 4 a group. The text is kept as letters, with the caret before letter `caret`;
+/// `all`: the whole text is chosen, so typing replaces it.
+pub struct Naming { what: u64 = 0, at: u64 = 0, v: Vec<u32> = [], caret: u64 = 0, all: bool = false }
+/// A name given to a brush that came with the app.
+@derive(std.Json)
+pub struct Called { key: str = "", label: str = "" }
+const NAME_MOST: u64 = 60
+
+/// The letters of a text as numbers, and back.
+pub fn letters(s: str) -> Vec<u32> {
+    let o: Vec<u32> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i).to_u32()
+        let more: u64 = if b < 128 { 0 } else { if b < 224 { 1 } else { if b < 240 { 2 } else { 3 } } }
+        let c = if more == 0 { b } else { b & (if more == 1 { 31 } else { if more == 2 { 15 } else { 7 } }) }
+        for k in 1..=more { if i + k < s.len() { c = (c << 6) | (s.byte(i + k).to_u32() & 63) } }
+        o.push(c)
+        i += more + 1
+    }
+    o
+}
+pub fn spelled(v: Vec<u32>) -> str {
+    let o: Vec<u8> = []
+    for c in v {
+        if c < 128 { o.push(c.to_u8()) } else { if c < 2048 {
+            o.push((192 | (c >> 6)).to_u8())
+            o.push((128 | (c & 63)).to_u8())
+        } else { if c < 65536 {
+            o.push((224 | (c >> 12)).to_u8())
+            o.push((128 | ((c >> 6) & 63)).to_u8())
+            o.push((128 | (c & 63)).to_u8())
+        } else {
+            o.push((240 | (c >> 18)).to_u8())
+            o.push((128 | ((c >> 12) & 63)).to_u8())
+            o.push((128 | ((c >> 6) & 63)).to_u8())
+            o.push((128 | (c & 63)).to_u8())
+        } } }
+    }
+    std.text.from_utf8(o) ?? ""
+}
+/// What a brush is called on the screen.
+pub fn shown_name(p: Preset) -> str { if p.label.is_empty() { first_name(p) } else { p.label.clone() } }
+/// What it is called when nobody gave it another name.
+fn first_name(p: Preset) -> str { if p.group < 5 { short_name(kit_shown(p.name)) } else { short_name(p.name) } }
+
+/// Opens the window for a name.
+pub fn App.name_it(mut a: App, what: u64, at: u64) {
+    let s = ""
+    match what {
+        1 => if at < a.doc.layers.len() { s = a.doc.layers[at].name.clone() } else { return }
+        2 => if at < a.presets.len() { s = shown_name(a.presets[at]) } else { return }
+        4 => if a.group_at(at) is .Some(q) { s = a.doc.layers[q.0].groups[q.1].name.clone() } else { return }
+        _ => if at >= 6 && at - 6 < a.sets.len() { s = a.group_name(at) } else { return }
+    }
+    let v = letters(s)
+    let n = v.len()
+    a.naming = Naming { what: what, at: at, v: move v, caret: n, all: true }
+    a.typing = true
+    a.hot = 0
+    a.frames = 3
+}
+/// Two taps on the same thing, shortly after each other.
+pub fn App.twice(mut a: App, id: u64) -> bool {
+    let yes = a.twice_id == id && a.now - a.twice_t < 420.0
+    a.twice_id = if yes { 0 } else { id }
+    a.twice_t = a.now
+    yes
+}
+/// A letter for the window. True when it took it.
+pub fn App.name_type(mut a: App, c: u32) -> bool {
+    if a.naming.what == 0 { return false }
+    let k = a.naming.caret
+    match c {
+        8 | 127 => if a.naming.all { a.naming.v.clear() } else { if k > 0 {
+            let _ = a.naming.v.remove(k - 1) ?? 0
+            a.naming.caret = k - 1
+        } }
+        // Curly quotes and dashes of a clever keyboard become plain ones.
+        0x2018 | 0x2019 => return a.name_type(39)
+        0x201c | 0x201d => return a.name_type(34)
+        0x2013 | 0x2014 => return a.name_type(45)
+        // The keyboard on the screen was put away: the window stays, to tap Done.
+        27 => a.typing = false
+        _ => {
+            if c < 32 || c > 126 && c < 192 || c >= 384 { return true }
+            if a.naming.all { a.naming.v.clear() }
+            if a.naming.v.len() == 0 { k = 0 }
+            if a.naming.v.len() < NAME_MOST {
+                a.naming.v.insert(k, c) ?? ()
+                k += 1
+            }
+            a.naming.caret = k
+        }
+    }
+    if a.naming.v.len() == 0 { a.naming.caret = 0 }
+    a.naming.all = false
+    a.frames = 3
+    true
+}
+/// The keys that are no letters: arrows, Home, End and Delete.
+pub fn App.name_key(mut a: App, k: u32) {
+    let n = a.naming.v.len()
+    let c = a.naming.caret
+    match k {
+        37 => c = if a.naming.all { 0 } else { if c > 0 { c - 1 } else { 0 } }
+        39 => c = if a.naming.all || c >= n { n } else { c + 1 }
+        36 | 38 => c = 0
+        35 | 40 => c = n
+        46 => if a.naming.all {
+            a.naming.v.clear()
+            c = 0
+        } else { if c < n { let _ = a.naming.v.remove(c) ?? 0 } }
+        _ => return
+    }
+    a.naming.caret = c
+    a.naming.all = false
+    a.frames = 3
+}
+/// Closes the window, and keeps the name unless it was cancelled. An empty name gives a brush its own name back, and leaves a layer or set as it was.
+pub fn App.name_done(mut a: App, keep: bool) needs { std.sys.Fs } {
+    let q = std.mem.replace(mut a.naming, Naming {})
+    a.typing = false
+    a.frames = 3
+    if !keep { return }
+    let s = spelled(q.v).trim().clone()
+    match q.what {
+        1 => {
+            if s.is_empty() || q.at >= a.doc.layers.len() || a.doc.layers[q.at].name == s { return }
+            a.mark()
+            a.doc.layers[q.at].name = s
+        }
+        2 => a.name_brush(q.at, s)
+        3 => a.name_set(q.at, s)
+        4 => if a.group_at(q.at) is .Some(g) {
+            if s.is_empty() || a.doc.layers[g.0].groups[g.1].name == s { return }
+            a.mark()
+            a.doc.layers[g.0].groups[g.1].name = s
+        }
+        _ => {}
+    }
+}
+priv fn App.name_brush(mut a: App, i: u64, s: str) needs { std.sys.Fs } {
+    if i >= a.presets.len() || s == shown_name(a.presets[i]) { return }
+    let g = a.presets[i].group
+    a.presets[i].label = if s == first_name(a.presets[i]) { "" } else { s.clone() }
+    a.shelf_rev += 1
+    if g >= 5 { return a.keep_group(g) }
+    // The brushes of the app itself are in no file: their names are kept with the stars.
+    let key = a.key_of(i)
+    a.shelf.names.retain { q => q.key != key }
+    if !a.presets[i].label.is_empty() { a.shelf.names.push(Called { key: key, label: s.clone() }) }
+    a.shelf_new = true
+    a.keep_shelf()
+}
+/// A set is a file, so its file gets the new name too. Stars and sizes of its brushes move along.
+priv fn App.name_set(mut a: App, g: u64, s: str) needs { std.sys.Fs } {
+    let to = set_name(s)
+    if g < 6 || g - 6 >= a.sets.len() || to.is_empty() { return }
+    let was = a.sets[g - 6].clone()
+    if to == was { return }
+    for q in a.sets { if std.text.ascii_lower_str(q) == std.text.ascii_lower_str(to) && q != was { return a.say("There is a set with that name already") } }
+    if to == "Mine" || to == "*" || to.starts_with(".") { return a.say("That name can't be used") }
+    // Some brushes are sorted by the name of their set: they stay where they are.
+    a.place_brushes()
+    for i in 0..a.presets.len() { if a.presets[i].group == g && a.presets[i].med == 0 && a.placed[i] <= 18 { a.presets[i].med = a.placed[i] } }
+    a.sets[g - 6] = to.clone()
+    if !a.data.is_empty() {
+        a.keep_group(g)
+        if !((try std.sys.Fs.exists("${a.data}/Brushes/$to.slopbrush")).ok() ?? false) {
+            a.sets[g - 6] = move was
+            return a.say("Could not rename that set")
+        }
+        // On a disk that sees no difference between capitals it is the same file.
+        if std.text.ascii_lower_str(to) != std.text.ascii_lower_str(was) { let _ = try std.sys.Fs.remove("${a.data}/Brushes/$was.slopbrush") }
+    }
+    let from = "$was\t"
+    let new = "$to\t"
+    for i in 0..a.shelf.fav.len() { a.shelf.fav[i] = moved_key(a.shelf.fav[i], from, new) }
+    for i in 0..a.shelf.recent.len() { a.shelf.recent[i] = moved_key(a.shelf.recent[i], from, new) }
+    for i in 0..a.shelf.hands.len() { a.shelf.hands[i].key = moved_key(a.shelf.hands[i].key, from, new) }
+    a.held = moved_key(a.held, from, new)
+    a.shelf_rev += 1
+    a.shelf_new = true
+    a.keep_shelf()
+}
+fn moved_key(s: str, from: str, to: str) -> str {
+    if !s.starts_with(from) { return s.clone() }
+    let q = s.split_once("\t") ?? return s.clone()
+    "$to${q.after}"
+}
+/// Puts the names back on the app's own brushes at the start.
+pub fn App.call_brushes(mut a: App) {
+    let v = a.shelf.names.clone()
+    for q in v { if a.brush_at(q.key) is .Some(i) { if a.presets[i].group < 5 { a.presets[i].label = q.label.clone() } } }
+}
+
+pub fn App.naming_window(mut a: App) needs { Host, std.sys.Fs } {
+    let d = a.dpi
+    let t = a.theme()
+    let what = a.naming.what
+    let at = a.naming.at
+    let set = if what == 2 && at < a.presets.len() && a.presets[at].group >= 6 { a.presets[at].group } else { 0 }
+    a.box(0.0, 0.0, a.w, a.h, 0.0, Col { a: 0.28 })
+    let w = fmin(420.0 * d, a.w - 24.0 * d)
+    let h = (if set > 0 { 224.0 } else { 172.0 }) * d
+    let x = std.f32.round((a.w - w) * 0.5)
+    let y = 64.0 * d
+    a.panel(x, y, w, h)
+    a.zone(0.0, 0.0, a.w, a.h)
+    let ix = x + 18.0 * d
+    let iw = w - 36.0 * d
+    a.text(2, ix, y + 28.0 * d, if what == 1 { "Rename layer" } else { if what == 2 { "Rename brush" } else { if what == 4 { "Rename group" } else { "Rename brush set" } } }, t.ink)
+    let fy = y + 52.0 * d
+    let fh = 44.0 * d
+    a.box(ix, fy, iw, fh, 11.0 * d, t.field)
+    if a.typing { a.ring(ix, fy, iw, fh, 11.0 * d, t.on) }
+    let tx = ix + 14.0 * d
+    let room = iw - 28.0 * d
+    // Where every letter begins. A name longer than the field moves along with the caret.
+    let xs: Vec<f32> = [0.0]
+    for c in a.naming.v { xs.push(xs[xs.len() - 1] + a.text_w(0, spelled([c]))) }
+    let end = xs[xs.len() - 1]
+    let off = clampf(xs[a.naming.caret] - room, 0.0, fmax(end - room, 0.0))
+    a.clip_to(tx - 2.0 * d, fy, room + 4.0 * d, fh)
+    if a.naming.all && end > 0.0 { a.box(tx - off - 1.0 * d, fy + 10.0 * d, end + 2.0 * d, fh - 20.0 * d, 3.0 * d, t.on.fade(0.4)) }
+    a.text(0, tx - off, fy + fh * 0.5, spelled(a.naming.v), t.ink)
+    if a.typing && !a.naming.all { a.box(tx - off + xs[a.naming.caret], fy + 11.0 * d, 1.5 * d, fh - 22.0 * d, 0.0, t.on) }
+    a.clip_off()
+    let by = fy + fh + 14.0 * d
+    let bw = (iw - 8.0 * d) * 0.5
+    let field = a.tap(7301, ix, fy, iw, fh)
+    let no = a.btn(7302, ix, by, bw, 44.0 * d, "Cancel", false)
+    let yes = a.btn(7303, ix + bw + 8.0 * d, by, bw, 44.0 * d, "Done", true)
+    let other = set > 0 && a.btn(7304, ix, by + 52.0 * d, iw, 44.0 * d, a.fitted(1, "Rename its set: ${a.group_name(set)}", iw - 24.0 * d), false)
+    let out = !a.over(x, y, w, h) && a.tap(7305, 0.0, 0.0, a.w, a.h)
+    if field {
+        let m = a.mouse.x - tx + off
+        let best: u64 = 0
+        for k in 0..xs.len() { if std.f32.abs(xs[k] - m) < std.f32.abs(xs[best] - m) { best = k } }
+        a.naming.caret = best
+        a.naming.all = false
+        a.typing = true
+    }
+    if no { return a.name_done(false) }
+    if yes || out { a.name_done(true) }
+    if other {
+        a.name_done(true)
+        a.name_it(3, set)
+    }
+}
+
+// ---- In exports
+/// The name of a layer for an SVG: an id as Illustrator writes and reads it, and the name itself for the others.
+pub fn App.layer_tag(a: App, l: u64) -> str {
+    let id = id_of(a.doc.layers[l].name)
+    let twin = id.is_empty() || id == "Canvas" || id == "Base"
+    for k in 0..l { if id_of(a.doc.layers[k].name) == id { twin = true } }
+    if twin { id = if id.is_empty() { "Layer-${l + 1}" } else { "$id-${l + 1}" } }
+    let name = a.doc.layers[l].name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+    "id=\"$id\" data-name=\"$name\" inkscape:groupmode=\"layer\" inkscape:label=\"$name\""
+}
+pub const SVG_NAMES: str = " xmlns:inkscape=\"http://www.inkscape.org/namespaces/inkscape\""
+/// Spaces become _, signs their number: "Sky & sea" is Sky__x26__sea.
+pub fn id_of(s: str) -> str {
+    let o = ""
+    let hex = "0123456789ABCDEF"
+    let v = letters(s)
+    for i in 0..v.len() {
+        let c = v[i]
+        let word = c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 192 && c != 215 && c != 247
+        if c == 32 || c == 95 { o = "${o}_" } else { if word && (i > 0 || c > 57) { o = "$o${spelled([c])}" } else { if c < 256 { o = "${o}_x${spelled([hex.byte((c >> 4).to_u64()).to_u32(), hex.byte((c & 15).to_u64()).to_u32()])}_" } } }
+    }
+    o
+}
+/// A name as a PDF writes it: plain letters between brackets, anything else as numbers.
+pub fn pdf_name(s: str, n: u64) -> str {
+    if s.is_empty() { return "(Layer $n)" }
+    let v = letters(s)
+    let easy = true
+    for c in v { if c < 32 || c > 126 || c == 40 || c == 41 || c == 92 { easy = false } }
+    if easy { return "($s)" }
+    let hex = "0123456789ABCDEF"
+    let o: Vec<u8> = []
+    for c in v {
+        if c > 65535 { continue }
+        for k in 0..4u32 { o.push(hex.byte(((c >> (12 - k * 4)) & 15).to_u64())) }
+    }
+    "<FEFF${std.text.from_utf8(o) ?? ""}>"
+}

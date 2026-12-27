@@ -1,0 +1,76 @@
+namespace drawslop
+
+fn scale_wave(k: f32) -> Vec<S> {
+    let q: Vec<S> = []
+    for i in 0..=40u64 {
+        let u = i.to_f32() / 40.0
+        q.push(S { p: pt(u * 400.0 * k, std.f32.sin(u * 6.0) * 30.0 * k), w: 0.4 + 0.6 * u, f: u })
+    }
+    q
+}
+fn close(a: f32, b: f32, by: f32) -> bool { std.f32.abs(a - b) <= by }
+
+test "a brush at another size is its own picture, larger or smaller" {
+    // Where dabs may lie at their own spacing, every one of them must be at the magnified place.
+    for p in presets() {
+        if p.b.mode == MODE_WATER || p.b.mode == MODE_OIL { continue }
+        let far = p.b
+        far.size = p.b.size * 4.0
+        let a = Mesh {}
+        let b = Mesh {}
+        stroke_mesh(mut a, scale_wave(1.0), p.b, false, 1, 77, [])
+        stroke_mesh(mut b, scale_wave(4.0), far, false, 1, 77, [])
+        assert a.v.len() > 0
+        if a.v.len() != b.v.len() { continue }
+        for i in 0..a.v.len() { assert close(a.v[i].x * 4.0, b.v[i].x, 1.0) && close(a.v[i].y * 4.0, b.v[i].y, 1.0) }
+    }
+    // Photoshop's rule of at least a pixel between dabs is the one that made small brushes pale.
+    let b = homed(Brush { size: 80.0, min_size: 1.0, mode: MODE_DAB, dab: Dab { main: Tip { spacing: 0.1 }, ps: .Some(Ps { a: PsTip { hard: 1.0 } }) } })
+    let small = b
+    small.size = 8.0
+    let m = Mesh {}
+    let n = Mesh {}
+    stroke_mesh(mut m, scale_wave(1.0), b, false, 1, 5, [])
+    stroke_mesh(mut n, scale_wave(0.1), small, false, 1, 5, [])
+    assert m.v.len() == n.v.len()
+}
+test "strokes of older files stay as they were" {
+    let s = (try std.json.decode<Shape>("{\"brush\":{\"size\":4.0,\"mode\":4}}")).ok() ?? Shape {}
+    assert s.brush.at == 0.0 && s.brush.unit() == 1.0 && !s.brush.grows() && s.lie.len() == 0
+    let r = lie_row(s.lie, s.brush, grain_size(s.brush, s.lie), false)
+    assert r.a0 == 1.0 && r.a1 == 1.0 && r.r0 == 0.0 && r.g0 == 0.0 && r.b0 == 0.0 && r.r1 == 0.0 && r.g1 == 0.0 && r.b1 == 0.0
+}
+test "grain grows with our brushes and stays put for Photoshop's, unless told otherwise" {
+    let b = Brush { size: 40.0, at: 20.0, look: Look { mat: 2 } }
+    assert grain_size(b, []) == 2.0 && sized_grain(b, 2.0).look.scale == 0.5
+    assert grain_size(Brush { grain_by: 1, ..b }, []) == 1.0
+    let p = Brush { mode: MODE_DAB, dab: Dab { main: Tip { grain: 3 }, ps: .Some(Ps {}) }, ..b }
+    assert grain_size(p, []) == 1.0 && grain_size(Brush { grain_by: 2, ..p }, []) == 2.0
+}
+fn grain_at_spot(l: [f32], p: P) -> P { pt(l[0] * p.x + l[2] * p.y + l[4], l[1] * p.x + l[3] * p.y + l[5]) }
+test "every stroke has its own place in the grain and keeps it when it is moved, turned, mirrored and enlarged" {
+    let b = Brush { size: 20.0, at: 20.0, look: Look { mat: 2 } }
+    let l = new_lie(b, pt(900.0, 40.0), 0.123)
+    assert l == new_lie(b, pt(900.0, 40.0), 0.123)
+    let o = new_lie(b, pt(900.0, 40.0), 0.124)
+    assert grain_at_spot(l, pt(900.0, 40.0)).dist(grain_at_spot(o, pt(900.0, 40.0))) > 5.0
+    let p = pt(933.0, 71.0)
+    let was = grain_at_spot(l, p)
+    for m in [Mat.shift(50.0, -7.0), Mat.turn_at(pt(3.0, 4.0), 0.7), Mat.scale_at(pt(1.0, 2.0), -1.0, 1.0), Mat.scale_at(pt(1.0, 2.0), 3.0, 3.0)] {
+        let q = l.clone()
+        move_lie(mut q, m, false)
+        let now = grain_at_spot(q, m.apply(p))
+        // The grain is drawn that many times larger.
+        assert close(now.x / q[6], was.x, 0.1) && close(now.y / q[6], was.y, 0.1)
+    }
+    assert new_lie(Brush { one_grain: true, ..b }, p, 0.1).len() == 0 && new_lie(Brush { at: 0.0, ..b }, p, 0.1).len() == 0
+}
+test "a tiny smudge stays cheap: it lays dabs no closer than a tenth of a pixel" {
+    let b = homed(Brush { size: 90.0, min_size: 1.0, mode: MODE_DAB, dab: Dab { main: Tip { flow: 0.5 }, ps: .Some(Ps { a: PsTip { hard: 0.5 } }), tool: 1 } })
+    b.size = 0.5
+    let m = Mesh {}
+    stroke_mesh(mut m, scale_wave(1.0), b, false, 1, 5, [])
+    assert m.v.len() > 1000 && m.v.len() < 6000
+    // Its cells: not so fine that a long stroke would need a picture of its own size many times over.
+    assert dab_rows(b, Tiles {}, 0.1)[3].a1 <= 4.0
+}

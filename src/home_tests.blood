@@ -1,0 +1,223 @@
+namespace drawslop
+
+/// Where the tests keep their files: inside this checkout, so that two test runs side by side never write over each other.
+fn test_room() -> str needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all(".blood/room")
+    ".blood/room"
+}
+fn desk_of(name: str) -> App needs { std.sys.Fs, Host } {
+    let a = App {}
+    a.data = "${test_room()}/$name-test-${(rand01(mark_of(name) % 100000) * 1.0e6).to_u64()}"
+    let _ = try std.sys.Fs.remove_tree(a.data)
+    let _ = try std.sys.Fs.create_dir(a.data)
+    a.doc = Doc { w: 400.0, h: 300.0 }
+    a.new_layer("Layer 1")
+    a.wall = 1000 * DAY_NS
+    a
+}
+fn daub(mut a: App, y: f32) needs { Host } {
+    a.doc.layers[0].items.push(a.alloc(beam(y)))
+    a.changed = true
+}
+fn strokes(a: App) -> u64 { a.doc.layers[0].items.len() }
+
+test "a drawing goes to the shelf by itself, and only when it changed" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = desk_of("shelf")
+        assert a.set_aside() && a.names_in(false).len() == 0
+        daub(mut a, 20.0)
+        assert a.set_aside() && a.kept_as == "Drawing 1" && !a.stale()
+        // A setting nobody announced counts as a change.
+        a.doc.bg = rgb(0xf6efe2)
+        assert a.stale() && a.set_aside() && !a.stale()
+        a.start_new()
+        daub(mut a, 30.0)
+        daub(mut a, 60.0)
+        a.open_past("Drawing 1")
+        assert strokes(a) == 1 && a.kept_as == "Drawing 1" && a.names_in(false).len() == 2
+        a.open_past("Drawing 2")
+        assert strokes(a) == 2
+        // Emptied by hand: what was on the shelf stays there.
+        a.doc.layers[0].items.clear()
+        a.changed = true
+        a.start_new()
+        a.open_past("Drawing 2")
+        assert strokes(a) == 2
+    }
+}
+test "after a restart the drawing still knows its own file" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = desk_of("restart")
+        daub(mut a, 20.0)
+        let _ = a.set_aside()
+        daub(mut a, 40.0)
+        a.autosave()
+        let b = App { data: a.data.clone(), wall: a.wall }
+        assert b.load_text((try std.sys.Fs.read_text("${a.data}/autosave.slop")).ok() ?? "")
+        assert b.kept_as == "Drawing 1" && b.changed && strokes(b) == 2
+        assert b.set_aside() && b.names_in(false).len() == 1
+    }
+}
+test "deleted drawings can be put back, and go for good only after 30 days" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = desk_of("bin")
+        daub(mut a, 20.0)
+        let _ = a.set_aside()
+        daub(mut a, 50.0)
+        // The one on the canvas goes with its latest strokes.
+        assert a.bin_past("Drawing 1") && a.is_empty() && a.kept_as.is_empty()
+        assert a.names_in(false).len() == 0 && a.names_in(true).len() == 1
+        a.wall += 29 * DAY_NS
+        a.empty_bin()
+        assert a.names_in(true).len() == 1 && a.days_left(a.ties(), "Drawing 1") == 1
+        assert a.unbin_past("Drawing 1") == "Drawing 1"
+        a.open_past("Drawing 1")
+        assert strokes(a) == 2
+        a.start_new()
+        assert a.bin_past("Drawing 1")
+        a.wall += 31 * DAY_NS
+        // Without a note of when, the 30 days start now.
+        let _ = try std.sys.Fs.remove("${a.data}/Previews/ties.json")
+        a.empty_bin()
+        assert a.names_in(true).len() == 1
+        a.wall += 31 * DAY_NS
+        a.empty_bin()
+        assert a.names_in(true).len() == 0
+    }
+}
+test "renaming and copying never write over another drawing" {
+    provide { Host, std.sys.Host } {
+        let a = desk_of("names")
+        daub(mut a, 20.0)
+        let _ = a.set_aside()
+        a.start_new()
+        daub(mut a, 20.0)
+        daub(mut a, 50.0)
+        let _ = a.set_aside()
+        assert a.rename_past("Drawing 2", "Drawing 1") == "Drawing 1 2"
+        assert a.kept_as == "Drawing 1 2"
+        assert a.rename_past("Drawing 1 2", "a/b: c?") == "a-b- c-"
+        assert a.rename_past("a-b- c-", "  ") == "a-b- c-"
+        assert a.copy_past("Drawing 1") == "Drawing 1 copy" && a.copy_past("Drawing 1") == "Drawing 1 copy 2"
+        assert a.names_in(false).len() == 4
+        assert safe_name("..") == "Drawing" && stem_of("C:\\My_art\\Tree.v2.slop") == "Tree.v2"
+    }
+}
+test "saving writes back to the opened file and keeps what somebody else wrote there" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = desk_of("back")
+        daub(mut a, 20.0)
+        a.path = "${a.data}/Tree.slop"
+        a.path_off = true
+        a.save(false)
+        let was = (try std.sys.Fs.read_text(a.path)).ok() ?? ""
+        assert was.contains("\"shapes\"") && !was.contains("Drawings") && !a.path_off
+        daub(mut a, 60.0)
+        a.save(false)
+        assert ((try std.sys.Fs.read_text(a.path)).ok() ?? "").len() > was.len() && a.names_in(false).len() == 1
+        // Another device wrote the old version there.
+        let _ = try std.sys.Fs.write_atomic(a.path, was)
+        a.path_at -= 1
+        daub(mut a, 90.0)
+        a.save(false)
+        assert a.names_in(false).len() == 2 && a.toast.contains("too")
+        // The link outlives opening another drawing.
+        a.start_new()
+        assert a.path.is_empty()
+        a.open_past("Drawing 1")
+        assert a.path.ends_with("/Tree.slop") && strokes(a) == 3
+    }
+}
+test "sizes are the same in every unit" {
+    let f = Form { w: "210", h: "297", unit: 1, dpi: "300" }
+    let q = f.pixels()
+    assert q.0 == 2480.0 && q.1 == 3508.0 && f.wrong().is_empty()
+    f.in_unit(2)
+    assert f.w == "21" && f.h == "29.7"
+    f.in_unit(3)
+    assert f.w == "8.27"
+    f.in_unit(0)
+    f.turned(true)
+    assert read_num(f.w) > read_num(f.h)
+    assert !(Form { w: "", h: "10" }).wrong().is_empty() && !(Form { w: "20000", h: "100" }).wrong().is_empty()
+    assert read_num("1,5") == 1.5 && show_num(2.05) == "2.05" && show_num(3.5) == "3.5"
+}
+test "typing a size replaces, adds and goes on to the next number" {
+    let a = App {}
+    a.form = Form { w: "10", h: "10" }
+    a.form.go_to(1)
+    a.typing = true
+    for c in [49u32, 50, 44, 53, 120, 8] { assert a.type_form(c) }
+    assert a.form.w == "12."
+    assert a.type_form(13) && a.form.field == 2 && a.form.anew
+    assert a.type_form(56) && a.form.h == "8" && a.type_form(13) && !a.typing
+    assert !a.type_form(49)
+}
+test "a canvas is cut and made larger without moving a stroke" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = desk_of("cut")
+        daub(mut a, 20.0)
+        let at = a.pool[a.doc.layers[0].items[0]].lo
+        a.form = Form { w: "200", h: "100", anchor: 8 }
+        a.resize()
+        assert a.doc.x == 200.0 && a.doc.y == 200.0 && a.doc.w == 200.0 && a.doc.long() == 400.0
+        assert a.pool[a.doc.layers[0].items[0]].lo.dist(at) == 0.0
+        assert a.svg_flat(ExportSet {}).contains("viewBox=\"200")
+        a.form = Form { w: "1000", h: "50", anchor: 0 }
+        a.resize()
+        assert a.doc.x == 200.0 && a.doc.w == 1000.0 && a.doc.long() == 400.0
+        let b = App {}
+        assert b.load_text(a.encode(true)) && b.doc.x == 200.0 && b.doc.long() == 400.0
+        a.do_undo()
+        a.do_undo()
+        assert a.doc.x == 0.0 && a.doc.w == 400.0 && a.doc.side == 0.0
+        // Fits in the window whatever its proportion.
+        for q in [pt(100.0, 9000.0), pt(9000.0, 100.0)] {
+            a.doc.w = q.x
+            a.doc.h = q.y
+            a.doc.x = -300.0
+            a.fit_view()
+            let lo = a.screen(a.doc.corner())
+            let hi = a.screen(a.doc.far())
+            assert lo.x >= 0.0 && lo.y >= 0.0 && hi.x <= a.w && hi.y <= a.h
+        }
+    }
+}
+test "a canvas with a size on paper gives a page of that size" {
+    let v = std.bytes.Bytes.new()
+    v.push_str("<svg>\n<rect id=\"Canvas\" width=\"600\" height=\"300\" fill=\"#ffffff\"/>\n</svg>\n")
+    let t = std.text.from_utf8_lossy(pdf_on(std.bytes.Bytes.into_vec(move v), [], [], Doc { w: 600.0, h: 300.0, x: 30.0, dpi: 300.0 }))
+    assert t.contains("/MediaBox [0 0 144 72")
+}
+test "brush, size and colours are back after a restart" {
+    provide { Host, std.sys.Host } {
+        let a = desk_of("hand")
+        a.presets = presets()
+        a.brush = a.presets[3].b
+        a.held = a.key_of(3)
+        a.brush.size = 77.0
+        a.brush.opacity = 0.4
+        a.brush.smooth = 0.33
+        a.col = rgb(0xc8352b)
+        a.col2 = rgb(0x12665c)
+        a.eraser = 55.0
+        a.keep_kit()
+        let b = App { data: a.data.clone() }
+        b.presets = presets()
+        b.load_kit()
+        assert b.brush.size == 77.0 && b.brush.smooth == 0.33 && std.f32.abs(b.brush.opacity - 0.4) < 0.0001 && b.preset == 3 && b.eraser == 55.0
+        assert std.f32.abs(b.col.r - a.col.r) < 0.0001 && std.f32.abs(b.col2.g - a.col2.g) < 0.0001
+        // Nothing is written when nothing changed.
+        a.kit_at = -1.0
+        let was = a.kit_was.clone()
+        a.keep_kit()
+        assert a.kit_was == was
+    }
+}
+test "the title of the home page never runs under the buttons" {
+    // A whole window, half an iPad, a third of one; "Your drawings" is about 130 wide.
+    assert home_fits(1194.0, 130.0, HOME_BAR) && !home_fits(600.0, 130.0, HOME_BAR)
+    assert home_fits(507.0, 130.0, HOME_BAR_SMALL) && !home_fits(320.0, 130.0, HOME_BAR_SMALL)
+    // Even there the buttons stay clear of the arrow back, which ends at 54.
+    assert 320.0 - 32.0 - HOME_BAR_SMALL[0] - HOME_BAR_SMALL[1] - HOME_BAR_SMALL[2] >= 54.0
+}

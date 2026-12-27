@@ -1,0 +1,215 @@
+/// Brush settings and the presets that ship with the app.
+namespace drawslop
+
+@derive(Copy, std.Json)
+pub struct Col { r: f32 = 0.0, g: f32 = 0.0, b: f32 = 0.0, a: f32 = 1.0 }
+pub fn rgb(h: u32) -> Col { Col { r: ((h >> 16) & 255).to_f32() / 255.0, g: ((h >> 8) & 255).to_f32() / 255.0, b: (h & 255).to_f32() / 255.0 } }
+pub fn Col.fade(c: Col, a: f32) -> Col { Col { a: c.a * a, ..c } }
+pub fn Col.mix(c: Col, d: Col, t: f32) -> Col { Col { r: mixf(c.r, d.r, t), g: mixf(c.g, d.g, t), b: mixf(c.b, d.b, t), a: mixf(c.a, d.a, t) } }
+pub fn Col.pack(c: Col) -> u32 {
+    let q = clampf(c.r, 0.0, 1.0) * 255.0 + 0.5
+    let w = clampf(c.g, 0.0, 1.0) * 255.0 + 0.5
+    let e = clampf(c.b, 0.0, 1.0) * 255.0 + 0.5
+    let a = clampf(c.a, 0.0, 1.0) * 255.0 + 0.5
+    q.to_u32() | (w.to_u32() << 8) | (e.to_u32() << 16) | (a.to_u32() << 24)
+}
+pub fn hsv(h: f32, s: f32, v: f32) -> Col {
+    let k = h * 6.0
+    let r = clampf(std.f32.abs(k - 3.0) - 1.0, 0.0, 1.0)
+    let g = clampf(2.0 - std.f32.abs(k - 2.0), 0.0, 1.0)
+    let b = clampf(2.0 - std.f32.abs(k - 4.0), 0.0, 1.0)
+    Col { r: v * mixf(1.0, r, s), g: v * mixf(1.0, g, s), b: v * mixf(1.0, b, s) }
+}
+pub fn Col.to_hsv(c: Col) -> (f32, f32, f32) {
+    let hi = fmax(c.r, fmax(c.g, c.b))
+    let lo = fmin(c.r, fmin(c.g, c.b))
+    let d = hi - lo
+    if d < 0.0001 { return (0.0, 0.0, hi) }
+    let h = if hi == c.r { (c.g - c.b) / d } else { if hi == c.g { (c.b - c.r) / d + 2.0 } else { (c.r - c.g) / d + 4.0 } }
+    let q = h / 6.0
+    (if q < 0.0 { q + 1.0 } else { q }, d / hi, hi)
+}
+
+/// What a surface looks like: a shader plus its settings. Strokes and fills both use one.
+@derive(Copy, std.Json)
+pub struct Look {
+    mat: u64 = 0, scale: f32 = 1.0, amount: f32 = 0.5, angle: f32 = 0.0, soft: f32 = 0.0, rough: f32 = 0.0, follow: f32 = 0.0
+    // Print, see ink_grain.blood: which pattern, how patchy, how much a light touch thins the specks; fade 0 none, 1 along, 2 across
+    kind: u64 = 0, uneven: f32 = 0.0, grit: f32 = 0.0, fade: u64 = 0, fade_to: f32 = 0.05, fade_dir: f32 = 0.0
+    // Off in older files: halftone with exact dots; pencil and charcoal fills whose grain Strength decides
+    print: bool = false, bite: bool = false
+}
+
+pub const MODE_RIBBON: u64 = 0
+pub const MODE_STAMP: u64 = 1
+pub const MODE_ART: u64 = 2
+pub const MODE_PATTERN: u64 = 3
+pub const MODE_WATER: u64 = 5
+
+@derive(Copy, std.Json)
+pub struct Brush {
+    size: f32 = 12.0, opacity: f32 = 1.0
+    // Stroke path
+    smooth: f32 = 0.35, stab: f32 = 0.0
+    // Pressure, speed and tilt
+    min_size: f32 = 0.2, curve: f32 = 1.0, press_op: f32 = 0.0, speed: f32 = 0.0, tilt: f32 = 0.0
+    // Leaning lays the side of a lead on the paper, see lead.blood: how long that lead is, 0 none said, below 0 none wanted
+    lead: f32 = 0.0
+    taper_in: f32 = 0.0, taper_out: f32 = 0.0
+    // Tip
+    round: f32 = 1.0, angle: f32 = 0.0, pen_turn: f32 = 0.0, wobble: f32 = 0.0
+    // Stamps, art and patterns
+    mode: u64 = 0, tip: u64 = 0, spacing: f32 = 0.5, scatter: f32 = 0.0, count: f32 = 1.0
+    turn: f32 = 0.0, size_jit: f32 = 0.0, col_jit: f32 = 0.0, flow_jit: f32 = 0.0, along: f32 = 1.0
+    // Live watercolour: how wet the brush is
+    wet: f32 = 1.0
+    // Where a stroke crosses itself, the newer part lies on top; with this it slips under
+    under: bool = false
+    // Live oil: how long the paint on the brush lasts (1 = never runs out). `wet` is how much it mixes.
+    load: f32 = 1.0
+    look: Look = Look {}
+    dab: Dab = Dab {}
+    // Artwork brushes: in the colours of the artwork, and how much of a pattern at either end is an end piece, see colour_art.blood
+    own: bool = false, ends: f32 = 0.0
+    // In shades of the stroke's colour instead. dye is that colour, set only while a stroke is worked out, see paints.blood
+    mine: bool = false, dye: u32 = 0
+    // The size it was made at (0 in older files), see scale.blood. grain_by: 0 as its kind does, 1 the grain keeps its size, 2 it grows with the brush
+    at: f32 = 0.0, grain_by: u64 = 0
+    // All strokes show the same place of the grain, as on one sheet of paper
+    one_grain: bool = false
+    // Only while drawing: which part of a longer line this is, see pieces.blood
+    @std.Json(omit_empty) cut: Option<Window> = .None
+}
+@derive(std.Json)
+/// ink is the colour the brush brings along, if it has one of its own.
+pub struct Preset { name: str = "", group: u64 = 0, b: Brush = Brush {}, ink: Option<Col> = .None, med: u64 = 0, label: str = "" }
+
+pub const MAT_NAMES: [str; 16] = ["Solid", "Ink", "Pencil", "Charcoal", "Dry bristle", "Watercolor", "Oil", "Gradient along", "Gradient across", "Halftone", "Hatching", "Neon", "Foil", "Marble", "Image", "Custom"]
+pub const TIP_NAMES: [str; 6] = ["Round", "Square", "Leaf", "Star", "Splat", "Blade"]
+pub const GROUPS: [str; 6] = ["Inking", "Dry media", "Paint", "Texture", "Scatter", "Mine"]
+
+/// Plain shapes with crisp edges; the others in that list are older, see SIMPLE_NAMES in media.blood.
+fn simple_brushes() -> Vec<Preset> {
+    [
+        Preset { name: "Round", b: Brush { size: 24.0, min_size: 0.12, smooth: 0.35 } }
+        Preset { name: "Square", b: Brush { size: 30.0, min_size: 1.0, smooth: 0.35, mode: MODE_STAMP, tip: 1, spacing: 0.04, along: 0.0 } }
+        Preset { name: "Flat Marker", b: Brush { size: 46.0, min_size: 1.0, opacity: 0.55, round: 0.3, angle: 0.785, smooth: 0.4 } }
+        Preset { name: "Soft Round", b: Brush { size: 80.0, min_size: 0.5, press_op: 0.6, smooth: 0.3, mode: MODE_STAMP, spacing: 0.06, look: Look { soft: 1.0 } } }
+        // One line brush for everything: round, no pressure, smoothing all the way up, 65% taper at both ends
+        Preset { name: "Smooth Ink", b: Brush { size: 12.0, min_size: 1.0, smooth: 1.0, taper_in: 3.25, taper_out: 3.25 } }
+        Preset { name: "Square Dots", b: Brush { size: 14.0, min_size: 1.0, smooth: 0.6, mode: MODE_STAMP, tip: 1, spacing: 2.0 } }
+    ]
+}
+pub fn presets() -> Vec<Preset> {
+    let v: Vec<Preset> = []
+    let ink = Brush { size: 14.0, min_size: 0.08, curve: 1.2, taper_in: 1.0, taper_out: 1.6, smooth: 0.45 }
+    v.push(Preset { name: "Studio Ink", group: 0, b: ink })
+    v.push(Preset { name: "Monoline", group: 0, b: Brush { size: 8.0, min_size: 1.0, smooth: 0.5 } })
+    v.push(Preset { name: "Brush Pen", group: 0, b: Brush { size: 34.0, min_size: 0.03, curve: 1.5, taper_in: 1.2, taper_out: 2.4, smooth: 0.45, tilt: 0.3 } })
+    v.push(Preset { name: "Calligraphy", group: 0, b: Brush { size: 30.0, min_size: 0.7, round: 0.14, angle: 0.72, smooth: 0.5 } })
+    v.push(Preset { name: "Rough Ink", group: 0, b: Brush { size: 18.0, min_size: 0.25, look: Look { mat: 1, rough: 0.35, amount: 0.3 }, ..ink } })
+    v.push(Preset { name: "Technical", group: 0, b: Brush { size: 3.5, min_size: 1.0, smooth: 0.7, stab: 0.15 } })
+    v.push(Preset { name: "Pencil", group: 1, b: Brush { size: 7.0, min_size: 0.45, press_op: 0.6, lead: 0.9, smooth: 0.15, look: Look { mat: 2, amount: 0.72, rough: 0.12, scale: 1.0 } } })
+    v.push(Preset { name: "Soft Pencil", group: 1, b: Brush { size: 20.0, min_size: 0.4, press_op: 0.65, lead: 0.6, smooth: 0.15, look: Look { mat: 2, amount: 0.8, rough: 0.2, scale: 0.7 } } })
+    v.push(Preset { name: "Charcoal", group: 1, b: Brush { size: 44.0, min_size: 0.5, press_op: 0.7, lead: 0.35, smooth: 0.15, look: Look { mat: 3, amount: 0.7, rough: 0.35, scale: 0.8 } } })
+    v.push(Preset { name: "Chalk", group: 1, b: Brush { size: 30.0, min_size: 0.75, press_op: 0.4, lead: 0.3, smooth: 0.2, look: Look { mat: 3, amount: 0.55, rough: 0.2, scale: 1.4 } } })
+    v.push(Preset { name: "Dry Brush", group: 2, b: Brush { size: 54.0, min_size: 0.35, press_op: 0.5, taper_in: 0.3, taper_out: 0.8, look: Look { mat: 4, amount: 0.75, rough: 0.3 } } })
+    v.push(Preset { name: "Oil", group: 2, b: Brush { size: 48.0, min_size: 0.5, taper_in: 0.2, taper_out: 0.5, look: Look { mat: 6, amount: 0.7, rough: 0.12 } } })
+    v.push(Preset { name: "Watercolor", group: 2, b: Brush { size: 70.0, min_size: 0.55, press_op: 0.65, opacity: 0.9, look: Look { mat: 5, amount: 0.8, rough: 0.22, scale: 0.8 } } })
+    v.push(Preset { name: "Live Watercolor", group: 2, b: Brush { size: 110.0, min_size: 0.62, curve: 1.0, smooth: 0.25, mode: MODE_WATER, look: Look { mat: 5, amount: 0.3, scale: 0.8 } } })
+    v.push(Preset { name: "Live Wash", group: 2, b: Brush { size: 260.0, min_size: 0.75, smooth: 0.3, opacity: 0.45, wet: 1.0, mode: MODE_WATER, look: Look { mat: 5, amount: 0.3, scale: 0.8 } } })
+    v.push(Preset { name: "Soft Air", group: 2, b: Brush { size: 90.0, min_size: 0.7, opacity: 0.7, mode: 1, spacing: 0.08, press_op: 0.9, flow_jit: 0.0, look: Look { soft: 1.0 } } })
+    // Fresco's oils: round, flat and chunky, with their mixing and ridges. scale: how fine the bristles are, amount: how thick the paint, soft: how round the ends
+    v.push(Preset { name: "Live Oil Round", group: 2, b: Brush { size: 60.0, min_size: 0.72, smooth: 0.25, wet: 0.2, mode: MODE_OIL, look: Look { mat: 6, scale: 1.0, amount: 0.28, soft: 1.0, rough: 0.35 } } })
+    v.push(Preset { name: "Live Oil Flat", group: 2, b: Brush { size: 78.0, min_size: 0.8, smooth: 0.25, wet: 0.4, round: 0.28, angle: 1.5708, mode: MODE_OIL, look: Look { mat: 6, scale: 1.3, amount: 0.35, soft: 0.15, rough: 0.45 } } })
+    v.push(Preset { name: "Live Oil Chunky", group: 2, b: Brush { size: 96.0, min_size: 0.7, smooth: 0.3, wet: 0.65, mode: MODE_OIL, look: Look { mat: 6, scale: 0.55, amount: 0.65, soft: 0.6, rough: 0.45 } } })
+    v.push(Preset { name: "Live Oil Dry", group: 2, b: Brush { size: 80.0, min_size: 0.7, smooth: 0.25, wet: 0.3, load: 0.5, mode: MODE_OIL, look: Look { mat: 6, scale: 1.1, amount: 0.5, soft: 0.5, rough: 0.9 } } })
+    v.push(Preset { name: "Halftone", group: 3, b: Brush { size: 70.0, min_size: 0.5, look: Look { mat: 9, amount: 0.8, scale: 1.0 } } })
+    v.push(Preset { name: "Hatching", group: 3, b: Brush { size: 60.0, min_size: 0.5, look: Look { mat: 10, amount: 0.7, angle: 0.8, scale: 1.0, rough: 0.1 } } })
+    v.push(Preset { name: "Two-tone", group: 3, b: Brush { size: 26.0, min_size: 0.3, taper_out: 1.0, look: Look { mat: 7 } } })
+    v.push(Preset { name: "Neon", group: 3, b: Brush { size: 34.0, min_size: 0.85, smooth: 0.55, look: Look { mat: 11, soft: 0.02 } } })
+    v.push(Preset { name: "Foil", group: 3, b: Brush { size: 30.0, min_size: 0.3, taper_in: 1.0, taper_out: 1.0, look: Look { mat: 12, amount: 0.6 } } })
+    v.push(Preset { name: "Marble", group: 3, b: Brush { size: 64.0, min_size: 0.6, look: Look { mat: 13, amount: 0.7 } } })
+    v.push(Preset { name: "Canvas Weave", group: 3, b: Brush { size: 56.0, min_size: 0.6, look: Look { mat: 14, amount: 0.9, rough: 0.15 } } })
+    v.push(Preset { name: "Live Shader", group: 3, b: Brush { size: 60.0, min_size: 0.5, look: Look { mat: 15 } } })
+    v.push(Preset { name: "Leaves", group: 4, b: Brush { size: 34.0, min_size: 0.5, mode: 1, tip: 2, spacing: 0.6, scatter: 0.7, turn: 0.35, size_jit: 0.5, col_jit: 0.6 } })
+    v.push(Preset { name: "Stars", group: 4, b: Brush { size: 24.0, min_size: 0.4, mode: 1, tip: 3, spacing: 1.2, scatter: 1.2, turn: 1.0, size_jit: 0.7, col_jit: 0.5 } })
+    v.push(Preset { name: "Spatter", group: 4, b: Brush { size: 16.0, min_size: 0.3, mode: 1, tip: 4, spacing: 0.7, scatter: 2.6, count: 3.0, turn: 1.0, size_jit: 0.9 } })
+    v.push(Preset { name: "Grass", group: 4, b: Brush { size: 40.0, min_size: 0.5, mode: 1, tip: 5, spacing: 0.16, scatter: 0.15, turn: 0.12, size_jit: 0.5, col_jit: 0.7, along: 0.0 } })
+    v.push(Preset { name: "Dots", group: 4, b: Brush { size: 14.0, min_size: 0.4, mode: 1, spacing: 1.5 } })
+    for p in textured() { v.push(p.clone()) }
+    for p in simple_brushes() { v.push(p.clone()) }
+    for p in named_brushes() { v.push(p.clone()) }
+    for i in 0..v.len() { v[i].b = homed(v[i].b) }
+    v
+}
+/// What a brush does besides covering, in a word or two for the list; empty for plain paint.
+pub fn Brush.does(b: Brush) -> str {
+    if b.mode == MODE_WATER { return "Flows and mixes" }
+    if b.mode != MODE_DAB { return "" }
+    match b.dab.tool {
+        1 => "Blends, adds no colour"
+        2 => "Mixes"
+        3 => "Erases"
+        _ => ""
+    }
+}
+/// Pen pressure through the brush curve, as a width factor.
+pub fn Brush.width_at(b: Brush, p: f32) -> f32 { mixf(b.min_size, 1.0, std.f32.pow(clampf(p, 0.0, 1.0), b.curve)) }
+
+/// A captured vector tip or art brush, in a box one unit tall, as triangles.
+/// cols has a colour for every part and tint one for every triangle, when the artwork had more than one. swap: pairs, a colour of those and what to paint instead.
+@derive(std.Json)
+pub struct Art { name: str = "", tris: Vec<P> = [], aspect: f32 = 1.0, key: u64 = 0, parts: Vec<Part> = [], ink: str = "", cols: Vec<u32> = [], tint: Vec<u32> = [], swap: Vec<u32> = [] }
+
+pub fn rand01(n: u64) -> f32 { rand24(n).to_f32() / 16777216.0 }
+@overflow(wrap) @inline fn rand24(n: u64) -> u64 {
+    let x = n * 0x9E3779B97F4A7C15 + 0x632BE59BD9B4E019
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EB
+    (x ^ (x >> 31)) >> 40
+}
+/// 1 where rand01 is above a half, else 0, without a jump.
+@inline pub fn coin(n: u64) -> u32 { ((rand24(n) + 8388607) >> 24).to_u32() }
+/// v, turned to its negative when `bit` is 1, without a jump.
+@inline pub fn mirrored(v: f32, bit: u32) -> f32 { v - (v + v) * bit.to_f32() }
+/// Built-in tips as triangles, about one unit in radius.
+pub fn tip_tris(tip: u64) -> Vec<P> {
+    let r: Vec<P> = []
+    match tip {
+        1 => {
+            r.push(pt(-0.9, -0.9))
+            r.push(pt(0.9, -0.9))
+            r.push(pt(0.9, 0.9))
+            r.push(pt(-0.9, 0.9))
+        }
+        2 => {
+            for i in 0..=10u64 {
+                let t = i.to_f32() / 10.0
+                r.push(pt(t * 2.0 - 1.0, std.f32.sin(t * 3.14159) * 0.42 * (1.25 - t * 0.5)))
+            }
+            for i in 1..10u64 {
+                let t = 1.0 - i.to_f32() / 10.0
+                r.push(pt(t * 2.0 - 1.0, 0.0 - std.f32.sin(t * 3.14159) * 0.42 * (1.25 - t * 0.5)))
+            }
+        }
+        3 => for i in 0..10u64 {
+            let q = if i % 2 == 0 { 1.0 } else { 0.42 }
+            let a = i.to_f32() * 0.628318
+            r.push(pt(std.f32.cos(a) * q, std.f32.sin(a) * q))
+        }
+        4 => for i in 0..22u64 {
+            let a = i.to_f32() * 0.2855993
+            let q = 0.62 + 0.38 * rand01(i * 7 + 3)
+            r.push(pt(std.f32.cos(a) * q, std.f32.sin(a) * q))
+        }
+        _ => {
+            r.push(pt(0.09, 1.0))
+            r.push(pt(-0.09, 1.0))
+            r.push(pt(-0.05, 0.0))
+            r.push(pt(0.12, -1.0))
+            r.push(pt(0.09, 0.0))
+        }
+    }
+    triangulate(r)
+}

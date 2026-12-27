@@ -1,0 +1,35 @@
+/// Exports without a hand: with an export.txt in the folder every line of it (settings as in export.json, a tab, and the place of the file) is
+/// exported, and then the app closes. How long each took goes in export.log. Only for testing.
+namespace drawslop
+
+pub struct Errand { v: Vec<(ExportSet, str)> = [], at: u64 = 0, from: i64 = 0, busy: bool = false, to: str = "", notes: str = "", part: str = "" }
+pub fn App.errand_read(mut a: App) needs { std.sys.Fs } {
+    let t = (try std.sys.Fs.read_text("${a.data}/export.txt")).ok() ?? return
+    for l in t.lines() {
+        let q = l.split("\t")
+        if q.len() < 2 { continue }
+        if (try std.json.decode<ExportSet>(q[0])).ok() is .Some(s) { a.errand.v.push((s, q[1].clone())) }
+    }
+}
+pub fn App.errand_step(mut a: App) needs { Host, std.sys.Fs } {
+    if a.errand.v.len() == 0 || a.now < 1500.0 || a.opening || a.out_go > 0 || a.job.on { return }
+    if a.errand.busy {
+        a.errand.busy = false
+        a.errand.notes = "${a.errand.notes}${(a.wall - a.errand.from) / 1000000} ms ${a.errand.to} ${a.toast}\n"
+        let _ = try std.sys.write_text("${a.data}/export.log", a.errand.notes)
+        a.errand.at += 1
+        a.part_told("")
+    }
+    if a.errand.at >= a.errand.v.len() {
+        a.quit = true
+        return
+    }
+    let q = a.errand.v[a.errand.at].clone()
+    a.out = q.0
+    a.errand.to = q.1
+    a.errand.from = a.wall
+    a.errand.busy = true
+    a.out_go = 1
+    // A small drawing is still by now, and work is only done with a picture.
+    a.frames = 3
+}

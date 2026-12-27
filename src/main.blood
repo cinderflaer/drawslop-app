@@ -1,0 +1,712 @@
+/// Entry point: wait for input, run the tools, draw a frame.
+namespace drawslop
+
+/// The stroke being drawn, rebuilt each frame from the filtered samples.
+priv fn live(mut a: App) needs { Host } {
+    a.live.clear()
+    a.live_segs.clear()
+    a.live_runs.clear()
+    if a.drag != .Ink || a.fence.asked {
+        a.runs.on = false
+        return
+    }
+    if can_run(a.brush, a.art) && !a.ink.snapped && a.ink.pts.len() > 0 {
+        let b = a.brush
+        let c = if a.lent { Col { a: 1.0 } } else { a.col }
+        let z = a.next_seed
+        if b.mode != MODE_OIL && b.mode != MODE_WATER { a.hand_rows(c, if a.lent { Col { a: 1.0 } } else { a.col2 }, b, z, new_lie(b, a.ink.pts[0].p, z)) }
+        if a.inside_now() && b.mode == MODE_DAB { a.table[6].r1 += 32.0 }
+        a.live_go(a.brush.dyed(a.col), 2)
+        return
+    }
+    a.runs.on = false
+    let s = a.ink.shown(a.brush, a.now)
+    let slot: u64 = 2
+    let b = a.brush
+    let wet = b.mode == MODE_WATER
+    if wet {
+        if !a.ink.on { s = a.ink.pts.clone() }
+    } else { if b.mode != MODE_OIL {
+        let c = if a.lent { Col { a: 1.0 } } else { a.col }
+        let c2 = if a.lent { Col { a: 1.0 } } else { a.col2 }
+        let z = a.next_seed
+        a.hand_rows(c, c2, b, z, new_lie(b, if s.len() > 0 { s[0].p } else { P {} }, z))
+        if b.mode == MODE_DAB && a.inside_now() { a.table[slot + 4].r1 += 32.0 }
+    } }
+    let nth: u64 = 0
+    for m in a.mirrors() {
+        let q: Vec<S> = []
+        for p in s { q.push(S { p: m.apply(p.p), t: m.aim(p.t), ..p }) }
+        let mesh = Mesh {}
+        let from = a.live.len()
+        let closed = a.ink.snapped && q.len() > 3 && q[0].p.dist(q[q.len() - 1].p) < 0.05
+        if b.mode == MODE_OIL { oil_mesh(mut mesh, q, b, closed, oil_live_row(nth).to_u32(), a.oil_reach(nth)) } else { stroke_mesh(mut mesh, q, a.brush.dyed(a.col), closed, slot.to_u32(), (a.next_seed * 1000.0).to_u64(), a.art) }
+        nth += 1
+        if a.inside_now() { mark_atop(mut mesh.segs, 0) }
+        if a.wiping() { for i in 0..mesh.segs.len() { if mesh.segs[i].kind < 4 { mesh.segs[i].row = mesh.segs[i].row | 0x40000000 } } }
+        for v in mesh.v { a.live.push(v) }
+        for g in mesh.segs { a.live_segs.push(Seg { start: g.start + from, ..g }) }
+    }
+}
+/// Wet strokes that share a pool: all their outlines first, as one shape, then the paint inside it.
+fn wet_draws(a: App, ids: Vec<u64>, live: bool, top: bool, mut ds: Vec<GDraw>) {
+    let row = if ids.len() > 0 { (SLOTS + ids[0] * ROWS + 1).to_u32() } else { 2 }
+    for kind in [K_FILL, K_COVER] {
+        for id in ids {
+            let lo = a.pool[id].lo
+            let hi = a.pool[id].hi
+            for g in a.pool[id].segs { if g.kind == kind { ds.push(GDraw { kind: g.kind, start: (a.pool[id].start + g.start).to_u32(), count: g.count.to_u32(), src: if top { 2 } else { 0 }, row: row, cost: g.cost, ver: a.pool[id].ver, x0: lo.x, y0: lo.y, x1: hi.x, y1: hi.y }) } }
+        }
+        if live { for g in a.live_runs { if g.kind == kind { ds.push(GDraw { row: row, ..g }) } } }
+        if live { for g in a.live_segs { if g.kind == kind {
+            let e = seg_box(a.live, g)
+            ds.push(GDraw { kind: g.kind, start: g.start.to_u32(), count: g.count.to_u32(), src: 1, row: row, x0: e.0.x, y0: e.0.y, x1: e.1.x, y1: e.1.y })
+        } } }
+    }
+}
+fn draw(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    a.stamp += 1
+    a.come_to_rest()
+    a.grad_step()
+    a.tie_step()
+    a.redo_step()
+    a.sweep()
+    a.fill_bare()
+    // Points from here on are not used any more: the graphics card may have their memory back.
+    let _ = Host.verts(a.end, [], 0)
+    if a.photo_ask {
+        a.photo_ask = false
+        a.add_photo()
+    }
+    if a.out_go > 0 || a.job.on { a.export_run() }
+    a.sync_photo()
+    a.sync_skin()
+    a.fence_idle()
+    a.pour_idle()
+    a.sync_sheet(false)
+    a.sync_water()
+    a.sync_oil()
+    live(mut a)
+    a.ready_brush()
+    // Tiles come a few at a time, so opening a page of new brushes never stalls the pen.
+    a.make_tiles(if a.drag == .Ink { 4 } else { 1 })
+    if a.want.len() > 0 { a.frames = 2 }
+    // A drawing that was just opened first gets all its tips, papers and water. Until then the page stays empty and the interface works;
+    // painting it again after each of them took longer than painting it.
+    if a.opening {
+        let wait = a.wet_busy || a.arrive.on || a.arrive.oven > 0 || a.arrive.trays.len() > 0
+        for w in a.want { if (if w.kind == 0 { a.tip_at[w.slot].pin } else { a.grain_at[w.slot].pin }) { wait = true } }
+        a.frames = 3
+        // The first frame comes at once, whatever there is to do.
+        if (a.shown_empty && !wait || a.drag != .None) && !a.arrive.on {
+            a.opening = false
+            a.touch()
+        }
+        a.shown_empty = a.opening
+    }
+    // An export has the chip to itself: the screen only shows how far it is.
+    if a.job.on && a.job.live_now() && a.job.begun {
+        let none: Vec<Ev> = []
+        let _ = Host.peek(mut none)
+    }
+    show(mut a)
+}
+/// The picture itself: what is painted, and the interface over it.
+fn show(mut a: App) needs { Host } {
+    let up = a.lifted()
+    let ls: Vec<GLayer> = []
+    let ds: Vec<GDraw> = []
+    for k in 0..(if a.opening { 0 } else { a.doc.layers.len() }) {
+        let first = ds.len()
+        let need = a.dirty[a.doc.layers[k].tex % 64]
+        let pour = k == a.cur && a.wet_now()
+        a.item_draws(k, a.doc.layers[k].items, pour, up, mut ds)
+        if k == a.cur && !pour { for g in a.live_runs {
+            if a.area_now() { a.mask_draw(a.fence.mask, 1, pt(g.x0, g.y0), pt(g.x1, g.y1), mut ds) }
+            ds.push(GDraw { more: (if a.inside_now() { 1u32 } else { 0u32 }) | (if a.area_now() { 2u32 } else { 0u32 }), ..g })
+        } }
+        if k == a.cur && !pour { for g in a.live_segs {
+            let e = seg_box(a.live, g)
+            if a.area_now() { a.mask_draw(a.fence.mask, 1, e.0, e.1, mut ds) }
+            ds.push(GDraw { kind: g.kind, start: g.start.to_u32(), count: g.count.to_u32(), src: 1, row: g.row, cost: g.cost, more: (if a.inside_now() { 1u32 } else { 0u32 }) | (if a.area_now() { 2u32 } else { 0u32 }), x0: e.0.x, y0: e.0.y, x1: e.1.x, y1: e.1.y })
+        } }
+        if a.doc.layers[k].grain > 0 { a.inks = true }
+        ls.push(a.grainy(k, GLayer {
+            first: first.to_u32(), count: (ds.len() - first).to_u32(), opacity: a.doc.layers[k].opacity, blend: a.doc.layers[k].blend.to_u32()
+            clip: if a.doc.layers[k].clip && k > 0 { 1 } else { 0 }, dirty: if need { 1 } else { 0 }, visible: if a.doc.layers[k].visible { if a.doc.layers[k].ghost { 2 } else { 1 } } else { 0 }, tex: (a.doc.layers[k].tex % 64).to_u32()
+        }))
+    }
+    if !a.opening { a.hand_parts(mut ls, mut ds) }
+    // The navigator shows the whole canvas, so it only needs a redraw when the drawing changes.
+    for k in a.dirty { if k { a.nav_new = true } }
+    let nav = a.nav && a.nav_new && a.nav_w > 0.0 && (a.now - a.nav_t > 160.0 || a.now < a.nav_t)
+    let m = a.view()
+    let t = a.theme()
+    let ph = a.doc.photo.clone()
+    let f = GFrame {
+        m0: m.a, m1: m.c, m2: m.e, m3: m.b, m4: m.d, m5: m.f, w: a.w, h: a.h, ax: a.doc.x, ay: a.doc.y, aw: a.doc.w, ah: a.doc.h
+        br: a.doc.bg.r, bg: a.doc.bg.g, bb: a.doc.bg.b, ba: if a.doc.clear { 2.0 } else { 1.0 }, dr: t.desk.r, dg: t.desk.g, db: t.desk.b, da: 1.0
+        paper: a.doc.paper, time: a.now * 0.001, grid: if a.grid { 50.0 } else { 0.0 }
+        nav: if nav { a.nav_w } else { 0.0 }
+        px: ph.x - ph.w * ph.k * 0.5, py: ph.y - ph.h * ph.k * 0.5, pw: ph.w * ph.k, ph: ph.h * ph.k, pa: if ph.how == 2 && a.photo_ok { ph.op } else { 0.0 }
+        sw: SHEET_WIDE * a.doc.sheet.size, sa: if a.doc.sheet.kind > 0 { a.doc.sheet.op } else { 0.0 }, sg: if a.doc.sheet.grey { 1.0 } else { 0.0 }
+    }
+    if nav {
+        a.nav_new = false
+        a.nav_t = a.now
+    }
+    Host.shapes(a.table)
+    if a.inks && !a.ink_there {
+        a.ink_there = true
+        let _ = Host.tile(1, INK_SLOT, INK_SIDE.to_u32(), INK_SIDE.to_u32(), ink_tile())
+    }
+    a.mishap_tell()
+    a.doing_tell()
+    Host.frame(f, ls, ds, a.live, a.ui, a.cmds)
+    // The next frame still has to drop the live stroke from the layer.
+    if !a.opening { for k in 0..a.dirty.len() { a.dirty[k] = false } }
+    a.view_new = false
+    a.drawn = true
+}
+fn bar(x0: f32, y0: f32, x1: f32, y1: f32, c: u32) -> Shape { Shape { paths: [poly_path([pt(x0, y0), pt(x1, y0), pt(x1, y1), pt(x0, y1)])], fill: true, stroke: false, fc: rgb(c) } }
+/// Saves the sheet, and with a svg.txt in the folder (a detail from 0 to 3 per line) also as vectors, each to its own file.
+priv fn sheet_out(mut a: App, scale: f32) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    a.sync_sheet(true)
+    let _ = Host.export_as("${a.data}/sheet.png", (a.doc.w * scale).to_u32(), (a.doc.h * scale).to_u32(), [0.0, 0.0, a.doc.w, a.doc.h, 0.0, -1.0, 0.0, 0.0, 0.0])
+    let how = (try std.sys.Fs.read_text("${a.data}/svg.txt")).ok() ?? return
+    let info = GInfo {}
+    let notes = ""
+    for l in how.lines() {
+        let n = num_of(l).to_u64()
+        Host.info(mut info)
+        let t = info.ms
+        let r = if n == 3 { (std.bytes.Bytes.new(), 0u64) } else { a.svg_painted(n) }
+        if n == 3 { r.0.push_str(a.svg_flat(ExportSet {})) }
+        Host.info(mut info)
+        notes = "$notes${DETAILS[n]}: ${r.1} shapes, ${r.0.len()} bytes, ${(info.ms - t).to_u64()} ms\n"
+        let _ = try std.sys.Fs.write("${a.data}/sheet-$n.svg", std.bytes.Bytes.into_vec(move r.0))
+    }
+    let _ = try std.sys.write_text("${a.data}/svg.log", notes)
+}
+/// The smudging and mixing part of the test sheet: strokes across blocks of colour.
+priv fn mix_sheet(mut a: App, scale: f32) -> bool needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    a.doc.w = 900.0
+    a.doc.h = 1180.0
+    a.doc.paper = 0.0
+    a.fit_view()
+    let _ = a.add(bar(0.0, 0.0, 900.0, 1180.0, 0xffffff))
+    let _ = a.add(bar(200.0, 0.0, 450.0, 580.0, 0xc81428))
+    let _ = a.add(bar(450.0, 0.0, 700.0, 580.0, 0x1e50c8))
+    let _ = a.add(bar(200.0, 600.0, 450.0, 1180.0, 0xf5d000))
+    let _ = a.add(bar(450.0, 600.0, 700.0, 1180.0, 0xc81428))
+    let force: [f32; 9] = [0.1, 0.3, 0.5, 0.7, 0.9, 1.0, 0.5, 0.5, 0.5]
+    let hard: [f32; 9] = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0]
+    let gap: [f32; 9] = [0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.1, 0.25, 0.02]
+    for i in 0..18u64 {
+        let k = i % 9
+        let b = Brush { mode: MODE_DAB, size: 30.0, min_size: 1.0 }
+        let p = Ps { a: PsTip { hard: hard[k] } }
+        let d = Dab { main: Tip { spacing: gap[k], flow: force[k], contrast: 0.0 }, ps: .Some(p), tool: 1, load: 0.0, pigment: false }
+        let c = rgb(0x1446b4)
+        if i >= 9 {
+            // Wetness, paint and mix of nine mixer settings.
+            let w: [f32; 9] = [0.0, 0.1, 0.5, 1.0, 0.5, 0.5, 0.5, 1.0, 0.5]
+            let l: [f32; 9] = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.1]
+            let m: [f32; 9] = [0.5, 0.5, 0.5, 0.5, 0.2, 0.9, 1.0, 1.0, 0.5]
+            d = Dab { main: Tip { spacing: 0.05, contrast: 0.0 }, ps: .Some(Ps { a: PsTip { hard: 0.8 } }), tool: 2, wetness: w[k], load: l[k], blendin: m[k], pigment: k != 8 }
+        }
+        b.dab = d
+        let y = 40.0 + i.to_f32() * 60.0 + (if i >= 9 { 60.0 } else { 0.0 })
+        let q: Vec<S> = [S { p: pt(100.0, y), w: b.width_at(1.0), f: 1.0 }, S { p: pt(800.0, y), w: b.width_at(1.0), f: 1.0 }]
+        let _ = a.add(Shape { paths: [fit(q, false, 0.1, 0.02)], sc: c, brush: b, seed: 0.2 })
+    }
+    for _ in 0..60u64 {
+        draw(mut a)
+        if a.want.len() == 0 { break }
+    }
+    a.touch()
+    draw(mut a)
+    sheet_out(mut a, scale)
+    true
+}
+/// Repeats a stored reference picture: refs.txt gives the paper, blocks of colour and strokes point by point
+/// (made by the bench scripts). A stroke is `stroke|preset|size|ink|second colour|seed|switches`, then `x y force` lines.
+priv fn ref_sheet(mut a: App, scale: f32) -> bool needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    let text = (try std.sys.Fs.read_text("${a.data}/refs.txt")).ok() ?? ""
+    let made: Vec<Shape> = []
+    let lost = ""
+    a.doc.paper = 0.0
+    let live = false
+    for l in text.lines() {
+        let f = l.split("|")
+        if f.len() < 2 {
+            let q = l.split(" ")
+            if !live || q.len() < 3 { continue }
+            let g = num_of(q[2])
+            let k = made.len() - 1
+            made[k].paths[0].a.push(Anchor { w: made[k].brush.width_at(g), f: g, v: 0.2, ..corner_at(pt(num_of(q[0]), num_of(q[1]))) })
+            continue
+        }
+        if f[0] == "doc" {
+            a.doc.w = num_of(f[1])
+            a.doc.h = num_of(f[2])
+            made.push(bar(0.0, 0.0, a.doc.w, a.doc.h, 0xffffff))
+        }
+        if f[0] == "rect" { made.push(bar(num_of(f[1]), num_of(f[2]), num_of(f[3]), num_of(f[4]), hex_of(f[5]))) }
+        if f[0] == "stroke" {
+            live = false
+            for p in a.presets { if p.name == f[1] && p.group >= 5 && !live {
+                live = true
+                let b = p.b
+                if num_of(f[2]) > 0.0 { b.size = num_of(f[2]) }
+                if f[6].contains("notex") { b.dab.main.grain = 0 }
+                if f[6].contains("nodual") { b.dab.dual = 0 }
+                made.push(Shape { paths: [Path {}], sc: rgb(hex_of(f[3])), sc2: rgb(hex_of(f[4])), brush: b, seed: num_of(f[5]) })
+            } }
+            if !live { lost = "${lost}no brush called ${f[1]}\n" }
+        }
+    }
+    let _ = try std.sys.write_text("${a.data}/refs.log", lost)
+    a.fit_view()
+    for s in made { let _ = a.add(s.clone()) }
+    for _ in 0..600u64 {
+        draw(mut a)
+        if a.want.len() == 0 { break }
+    }
+    a.touch()
+    draw(mut a)
+    sheet_out(mut a, scale)
+    true
+}
+/// Every brush of the sets whose name holds `which`, each as a small picture of its own in the folder "audit" with a list next to
+/// them (numbered through all sets, whatever `which` picks): a simulated-pressure stroke (up and down in a straight line, as Photoshop's), on white, or across colours for brushes that need some.
+priv fn audit_sheet(mut a: App, which: str) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    let list = ""
+    let dir = "${a.data}/audit"
+    let _ = try std.sys.Fs.create_dir(dir)
+    let all: Vec<Preset> = []
+    for p in a.presets { if p.group > 5 { all.push(p.clone()) } }
+    for i in 0..all.len() {
+        if !a.group_name(all[i].group).contains(which) { continue }
+        a.doc.w = 480.0
+        a.doc.h = 200.0
+        a.reset()
+        a.doc.paper = 0.0
+        a.fit_view()
+        let b = all[i].b
+        let own = b.size
+        b.size = fmin(b.size, 100.0)
+        let _ = a.add(bar(0.0, 0.0, 480.0, 200.0, 0xffffff))
+        if b.dab.tool > 0 {
+            let _ = a.add(bar(100.0, 0.0, 200.0, 200.0, 0xc81428))
+            let _ = a.add(bar(200.0, 0.0, 300.0, 200.0, 0xf5d000))
+            let _ = a.add(bar(300.0, 0.0, 400.0, 200.0, 0x1e8c50))
+        }
+        let q: Vec<S> = []
+        for k in 0..=80u64 {
+            let u = k.to_f32() / 80.0
+            let f = 1.0 - std.f32.abs(u * 2.0 - 1.0)
+            q.push(S { p: pt(60.0 + u * 360.0, 100.0 + std.f32.sin(u * 6.2831853) * 14.0), w: b.width_at(f), f: f, v: 0.2 })
+        }
+        let _ = a.add(Shape { paths: [fit(q, false, 0.1, dab_fit(b))], sc: rgb(0x1d4682), sc2: rgb(0xf2b840), brush: b, seed: 0.1 + 0.00137 * i.to_f32() })
+        for _ in 0..100u64 {
+            draw(mut a)
+            if a.want.len() == 0 { break }
+        }
+        a.touch()
+        draw(mut a)
+        let _ = Host.export_as("$dir/$i.png", 480, 200, [0.0, 0.0, a.doc.w, a.doc.h, 0.0, -1.0, 0.0, 0.0, 0.0])
+        list = "$list$i|${a.group_name(all[i].group)}|${b.dab.tool}|${b.dab.stroke_blend()}|$own|${all[i].name}\n"
+    }
+    let _ = try std.sys.write_text("$dir/list.txt", list)
+}
+fn num_of(s: str) -> f32 { (std.num.parse_f64(s.trim()) ?? 0.0).to_f32() }
+priv fn size_sheet(mut a: App, which: str) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    let dir = "${a.data}/sizes"
+    let _ = try std.sys.Fs.create_dir(dir)
+    let all = a.presets.clone()
+    // "NAME@8" draws one size only.
+    let q = which.split("@")
+    let which = q[0].clone()
+    let only = if q.len() > 1 { num_of(q[1]) } else { 0.0 }
+    let n: u64 = 0
+    let log = ""
+    let evs: Vec<Ev> = Vec.filled(4, Ev {})
+    for p in all {
+        if !which.is_empty() && !p.name.contains(which) && !shown_name(p).contains(which) || (which.is_empty() && p.group > 4) { continue }
+        for s in SIZES {
+            if only > 0.0 && s != only { continue }
+            a.doc.w = 640.0 * s / 60.0
+            a.doc.h = 300.0 * s / 60.0
+            a.reset()
+            let _ = Host.pump(mut evs, 0)
+            a.doc.paper = 0.0
+            a.fit_view()
+            let v: u64 = 0
+            for q in size_strokes(p, s) {
+                let id = a.add(q.clone())
+                for g in a.pool[id].segs { v += g.count }
+            }
+            for k in 0..100u64 {
+                draw(mut a)
+                let _ = Host.pump(mut evs, 0)
+                a.touch()
+                if a.want.len() == 0 && k > 3 { break }
+            }
+            let _ = Host.export_as("$dir/$n-${s.to_u64()}.png", 640, 300, [a.doc.x, a.doc.y, a.doc.w, a.doc.h, 0.0, -1.0, 0.0, 0.0, 0.0])
+            log = "$log$n|${s.to_u64()}|$v|${p.b.size}|${p.name}\n"
+        }
+        n += 1
+    }
+    let _ = try std.sys.write_text("$dir/list.txt", log)
+}
+/// A colour written as a plain whole number.
+priv fn hex_of(s: str) -> u32 { (std.num.parse_f64(s.trim()) ?? 0.0).to_u32() }
+/// Development aid: a "-test" copy with a sheet.txt in its folder paints every matching brush, saves sheet.png and quits.
+priv fn brush_sheet(mut a: App) -> bool needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    if !a.data.ends_with("-test") { return false }
+    let .Some(t) = (try std.sys.Fs.read_text("${a.data}/sheet.txt")).ok() else { return false }
+    let rows = t.lines()
+    let want = rows[0].trim()
+    let scale = if rows.len() > 1 { (std.num.parse_f64(rows[1].trim()) ?? 1.0).to_f32() } else { 1.0 }
+    // Further lines name libraries to bring in first.
+    let notes = ""
+    for k in 2..rows.len() { if rows[k].trim() != "" {
+        let from = a.presets.len()
+        let msg = a.import_set("${a.data}/${rows[k].trim()}")
+        let most: u64 = 0
+        for q in a.art { for e in q.parts { most += e.q.len() / 2 } }
+        notes = "$notes${rows[k].trim()}: $msg (${a.presets.len()} from $from, $most points in all)\n"
+        let _ = try std.sys.write_text("${a.data}/sheet.log", notes)
+    } }
+    let pick: Vec<Preset> = []
+    for p in a.presets { if (want == "*" && p.b.mode == MODE_DAB && p.group < 5) || p.name.contains(want) || shown_name(p).contains(want) || (want == "mine" && p.group >= 5) || (want.starts_with("set:") && p.group > 5 && a.group_name(p.group).contains(want.replace("set:", ""))) { pick.push(p.clone()) } }
+    if want.starts_with("sizes") {
+        size_sheet(mut a, want.replace("sizes:", "").replace("sizes", ""))
+        return true
+    }
+    if want == "mix" { return mix_sheet(mut a, scale) }
+    if want == "audit" || want.starts_with("audit:") {
+        audit_sheet(mut a, want.replace("audit:", "").replace("audit", ""))
+        return true
+    }
+    // "doc" shows a saved drawing, doc.slop in the folder.
+    if want == "doc" {
+        if !a.load_text((try std.sys.Fs.read_text("${a.data}/doc.slop")).ok() ?? "") { return true }
+        for _ in 0..600u64 {
+            draw(mut a)
+            if a.want.len() == 0 { break }
+        }
+        a.touch()
+        draw(mut a)
+        sheet_out(mut a, scale)
+        return true
+    }
+    if want == "ref" { return ref_sheet(mut a, scale) }
+    // "stamps" lays out every texture shape, 500 canvas units each, and notes how long each took and how large it is.
+    if want == "stamps" {
+        a.doc.w = 3120.0
+        a.doc.h = 520.0 * ((STAMP_NAMES.len() + 5) / 6).to_f32()
+        a.doc.paper = 0.0
+        a.fit_view()
+        let info = GInfo {}
+        let log = ""
+        for i in 0..STAMP_NAMES.len() {
+            let o = pt((i % 6).to_f32() * 520.0 + 10.0, (i / 6).to_f32() * 520.0 + 10.0)
+            Host.info(mut info)
+            let t = info.ms
+            let ink = stamp_ink(i, a.shelf.seeds.len() + 1)
+            Host.info(mut info)
+            log = "$log${STAMP_NAMES[i]}|${(info.ms - t).to_u64()} ms|${ink.len() / 1024} KB\n"
+            let _ = a.add(Shape { fill: true, fc: rgb(0x17191f), stroke: false, tex: move ink, t0: o, t1: o.add(pt(500.0, 0.0)), t2: o.add(pt(0.0, 500.0)) })
+        }
+        let _ = try std.sys.write_text("${a.data}/stamps.log", log)
+        draw(mut a)
+        a.touch()
+        draw(mut a)
+        sheet_out(mut a, scale)
+        return true
+    }
+    // "list" takes size|name lines from list.txt and lays them out as the Photoshop reference sheets are.
+    let list = want == "list"
+    if list {
+        let text = (try std.sys.Fs.read_text("${a.data}/list.txt")).ok() ?? ""
+        for l in text.lines() {
+            let k = l.split_once("|") ?? continue
+            for p in a.presets { if p.name == k.after && p.group > 5 {
+                let q = p.clone()
+                q.b.size = (std.num.parse_f64(k.before) ?? 20.0).to_f32()
+                pick.push(q)
+                break
+            } }
+        }
+    }
+    let cols: u64 = if pick.len() > 3 { 2 } else { 1 }
+    let ch: f32 = if list { 150.0 } else { 230.0 }
+    a.doc.w = 1000.0 * cols.to_f32()
+    a.doc.h = ch * ((pick.len() + cols - 1) / cols).to_f32()
+    a.doc.paper = 0.0
+    a.fit_view()
+    let inks: [Col; 4] = [rgb(0x22242b), rgb(0x1f4f86), rgb(0x8c2f22), rgb(0x3f6b2c)]
+    for i in 0..pick.len() {
+        let b = pick[i].b
+        let o = pt((i % cols).to_f32() * 1000.0, (i / cols).to_f32() * ch)
+        let c = inks[if pick[i].group == 4 { 3 } else { if pick[i].group == 2 { 1 + i % 2 } else { 0 } }]
+        let runs: Vec<Vec<S>> = []
+        if list {
+            let q: Vec<S> = []
+            for k in 0..=240u64 {
+                let u = k.to_f32() / 240.0
+                let f = std.f32.sin(u * 3.1415927)
+                q.push(S { p: o.add(pt(90.0 + u * 820.0, 75.0 + std.f32.sin(u * 9.0) * 14.0)), w: b.width_at(f), f: f, v: 0.2 })
+            }
+            let _ = a.add(Shape { paths: [fit(q, false, 0.1, 0.02)], sc: rgb(0x1d4682), sc2: rgb(0xf2b840), brush: b, seed: 0.1 + 0.137 * i.to_f32() })
+            continue
+        }
+        let s: Vec<S> = []
+        for k in 0..=80u64 {
+            let u = k.to_f32() / 80.0
+            let f = 0.04 + 0.96 * u
+            s.push(S { p: o.add(pt(50.0 + u * 480.0, 70.0 - std.f32.sin(u * 6.2831853) * 26.0)), w: b.width_at(f), f: f, v: 0.2 })
+        }
+        runs.push(move s)
+        for j in 0..3u64 {
+            let q: Vec<S> = []
+            let f = 0.2 + 0.35 * j.to_f32()
+            for k in 0..=20u64 { q.push(S { p: o.add(pt(60.0 + j.to_f32() * 165.0 + k.to_f32() * 6.0, 175.0 - k.to_f32() * 0.8)), w: b.width_at(f), f: f, v: 0.2 }) }
+            runs.push(move q)
+        }
+        let z: Vec<S> = []
+        for k in 0..=240u64 {
+            let u = k.to_f32() / 240.0
+            let x = 590.0 + u * 340.0
+            let f = 0.35 + 0.5 * u
+            z.push(S { p: o.add(pt(x, 112.0 + (std.f32.abs(((u * 9.0) - std.f32.floor(u * 9.0)) * 2.0 - 1.0) - 0.5) * 130.0)), w: b.width_at(f), f: f, v: 0.3 })
+        }
+        runs.push(move z)
+        for j in 0..runs.len() {
+            let _ = a.add(Shape { paths: [fit(runs[j], false, 0.3, 0.05)], sc: c, sc2: Col { r: 0.95, g: 0.72, b: 0.25 }, brush: b, seed: 0.1 + 0.137 * j.to_f32() })
+        }
+    }
+    for _ in 0..600u64 {
+        draw(mut a)
+        if a.want.len() == 0 { break }
+    }
+    a.touch()
+    draw(mut a)
+    sheet_out(mut a, scale)
+    true
+}
+const LATE_MS: f32 = 3.0
+priv fn hold(mut a: App) {
+    if a.late.on { return }
+    // Holding the pen still at the end of a stroke straightens it.
+    if a.drag != .Ink || a.ink.snapped || a.brush.stab > 0.01 { return }
+    if a.now - a.ink.still < 520.0 || a.ink.pts.len() < 8 { return }
+    if quick_shape(a.held_line(), a.px() * a.dpi) is .Some(q) { a.snap_to(q) }
+}
+priv fn run() needs { Host, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if Host.open() == 0 { return }
+    let a = App {}
+    a.presets = presets()
+    a.brush = a.presets[0].b
+    {
+            let k = a.col
+            a.set_col(k)
+        }
+    a.sync_dirty()
+    a.font = Vec.filled(380, Glyph {})
+    Host.glyphs(mut a.font)
+    let path: Vec<u8> = Vec.filled(1024, 0)
+    let n = Host.datadir(mut path)
+    if n > 0 {
+        path.truncate(n.to_u64())
+        a.data = std.text.from_utf8(path) ?? ""
+    }
+    let info = GInfo {}
+    Host.info(mut info)
+    a.w = info.w
+    a.h = info.h
+    a.dpi = info.scale
+    a.reset()
+    a.fit_view()
+    // What it looked like goes up before anything else is read: the brush in hand, the colours and light or dark are all that shows besides.
+    a.load_kit()
+    if a.look_first() {
+        a.build_ui()
+        a.opening = true
+        draw(mut a)
+        let few: Vec<Ev> = Vec.filled(1, Ev {})
+        let _ = Host.pump(mut few, 0)
+    }
+    a.load_kept()
+    if brush_sheet(mut a) { return }
+    a.load_shelf()
+    // Once more: only now is the brush in hand known by its place in the library.
+    a.load_kit()
+    a.wall = std.time.wall_ns()
+    a.zone = (try std.sys.Clock.zone_offset(std.time.Timestamp { ns: a.wall })).ok() ?? 0
+    a.load_paints()
+    if (try std.sys.Fs.exists("${a.data}/autosave.slop")).ok() ?? false { a.send_for("${a.data}/autosave.slop") }
+    a.mishap_read()
+    a.errand_read()
+    a.scribe.there = true
+    let out: std.sync.Channel<Job> = std.sync.Channel.new(0)
+    let slow: std.sync.Channel<Job> = std.sync.Channel.new(0)
+    let done: std.sync.Channel<Result_> = std.sync.Channel.new(0)
+    // Water under the pen runs on a thread of its own: it must not wait for a drawing being saved.
+    let pond: std.sync.Channel<Pond> = std.sync.Channel.new(0)
+    let back: std.sync.Channel<Pond> = std.sync.Channel.new(0)
+    a.pond_on = true
+    scope {
+        let t = fork { while (try out.recv()).ok() is .Some(j) { let _ = done.send(do_job(move j)) } }
+        let u = fork { while (try slow.recv()).ok() is .Some(j) { let _ = done.send(do_job(move j)) } }
+        let w = fork {
+            let pig = Pig {}
+            while (try pond.recv()).ok() is .Some(o) {
+                let q = move o
+                if pig.up.len() == 0 { pig = pig_table() }
+                q.run(pig)
+                let _ = back.send(move q)
+            }
+        }
+        rounds(mut a, mut info, out, slow, done, pond, back)
+        // Before waiting for the others: a library may still be on its way.
+        a.autosave()
+        std.sync.Channel.close(out)
+        std.sync.Channel.close(slow)
+        std.sync.Channel.close(pond)
+        std.tasks.Task.join_ok(move t)
+        std.tasks.Task.join_ok(move u)
+        std.tasks.Task.join_ok(move w)
+    }
+    std.sync.Channel.release(move out)
+    std.sync.Channel.release(move slow)
+    std.sync.Channel.release(move done)
+    std.sync.Channel.release(move pond)
+    std.sync.Channel.release(move back)
+}
+/// Gives the other thread what there is for it.
+priv fn send_off(mut a: App, out: std.sync.Channel<Job>, slow: std.sync.Channel<Job>) {
+    while a.arrive.long.len() > 0 {
+        let j = a.arrive.long.remove(0) ?? break
+        let _ = slow.send(move j)
+    }
+    if std.mem.replace(mut a.scribe.post, .None) is .Some(q) { a.arrive.jobs.push(.Write { q: move q }) }
+    while a.arrive.jobs.len() > 0 {
+        let j = a.arrive.jobs.remove(0) ?? break
+        let _ = out.send(move j)
+    }
+}
+/// Round and round until the app is closed.
+priv fn rounds(mut a: App, mut info: GInfo, out: std.sync.Channel<Job>, slow: std.sync.Channel<Job>, done: std.sync.Channel<Result_>, pond: std.sync.Channel<Pond>, back: std.sync.Channel<Pond>) needs { Host, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let evs: Vec<Ev> = Vec.filled(512, Ev {})
+    while !a.quit {
+        let live_now = a.merge.on || a.drag == .Ink || a.pad_on || (a.nav && a.nav_new) || a.frames > 0 || info.tick > 0.0 || a.now - a.toast_t < 6000.0 || a.opening
+        let got = Host.pump(mut evs, if live_now || a.saving.on { 0 } else { 200 })
+        if got < 0 { break }
+        Host.info(mut info)
+        a.now = info.ms
+        a.wall = std.time.wall_ns()
+        if info.scale != a.dpi {
+            // The window moved to a screen with another scale: its letters come in another size.
+            Host.glyphs(mut a.font)
+            a.frames = 3
+        }
+        a.dpi = info.scale
+        a.cpu = info.cpu
+        let i: u64 = 0
+        let count = got.to_u64()
+        // Somebody does something while the drawing is still coming in: the rest of it at once.
+        moves_first(mut evs, count)
+        let hurry = false
+        for k in 0..count { if !can_wait(evs[k]) { hurry = true } }
+        while hurry && (a.arrive.on || a.arrive.keeping) {
+            send_off(mut a, out, slow)
+            if a.arrive.keeping || !a.arrive.shaped { if (try done.recv()).ok() is .Some(r) { a.took(move r) } else { break } }
+            a.arrive_step(1.0e9)
+        }
+        // The pen moving is all that goes on while the water is away; anything else waits until it is back, a few milliseconds.
+        let more = false
+        for k in 0..count { if evs[k].kind != 2 && !can_wait(evs[k]) { more = true } }
+        while a.wet_away() {
+            if back.try_recv() is .Ok(o) { a.wet_back(move o) } else {
+                if !more { break }
+                if (try back.recv()).ok() is .Some(o) { a.wet_back(move o) } else { break }
+            }
+        }
+        if more { a.wet_settle() }
+        // The pen comes down: the tip and paper of its brush have to be there.
+        for k in 0..count { if evs[k].kind == 1 { a.hand_tiles() } }
+        // Presses and releases on the interface each get their own pass, so quick taps never vanish.
+        while true {
+            a.press = false
+            a.rel = false
+            a.wheel = 0.0
+            let ui = false
+            // What came while an export was waiting for the chip.
+            if a.while_busy.len() > 0 { for e in std.mem.replace(mut a.while_busy, []) { let _ = a.event(e) } }
+            while i < count && !ui {
+                // Of all the places the pen passed since the last picture only the newest counts for what hangs on it: working out each one
+                // made a heavy selection fall further and further behind.
+                let e = evs[i]
+                i += 1
+                if e.kind == 2 && i < count && evs[i].kind == 2 && evs[i].dev == e.dev && evs[i].id == e.id && a.only_last() { continue }
+                a.more = e.dev == 2 && e.kind == 2 && more_moves(evs, i, count)
+                ui = a.event(e)
+                a.more = false
+            }
+            a.erase_on(info.tick > 0.0)
+            a.lift_rest(info.tick > 1.0)
+            hold(mut a)
+            a.build_ui()
+            if a.rel { a.hot = 0 }
+            if i >= count { break }
+        }
+        // The stroke that just ended: what a tablet can do besides a frame.
+        a.late_step(LATE_MS)
+        // 2: the screen itself is not finished; 1: only pictures for later are still being made.
+        a.loader_step(info.tick > 1.0, Host.painted())
+        a.look_rest(info.tick > 0.0, info.tick > 1.0)
+        a.errand_step()
+        a.merge_step()
+        if a.typing != a.typed {
+            a.typed = a.typing
+            Host.typing(if a.typing { if a.naming.what > 0 { 2 } else { 1 } } else { 0 })
+        }
+        a.open_sent()
+        if count > 0 || live_now { a.calm = a.now } else { if a.now - a.calm > 700.0 { a.warm_up() } }
+        if a.drag == .None { a.watch_shader() }
+        if count > 0 { a.frames = 3 }
+        if count > 0 || live_now || a.view_new {
+            draw(mut a)
+            while a.ponds.len() > 0 {
+                let o = a.ponds.remove(0) ?? break
+                let _ = pond.send(move o)
+            }
+            if a.frames > 0 { a.frames -= 1 }
+        }
+        if a.home.on && !a.down && a.now - a.busy_at > 700.0 && !a.arrive.keeping { a.peek_next() }
+        // Saved as soon as the hand rests for a moment, on another thread, see scribe.blood.
+        if count > 0 || a.drag != .None { a.busy_at = a.now }
+        if !a.down && a.now - a.busy_at > 300.0 { a.tidy() }
+        let _ = a.save_quietly(count == 0 && a.drag == .None && !a.down && !a.merge.on && !a.job.on)
+        if a.save_due() { a.saving = a.save_begin(false) }
+        a.arrive_step(PLACE_MS)
+        a.unload_step()
+        send_off(mut a, out, slow)
+        if done.try_recv() is .Ok(r) { a.took(move r) }
+        // A brush or colour changes without changing the drawing.
+        if a.busy_at > a.kit_at && a.now - a.busy_at > 1500.0 { a.keep_kit() }
+    }
+    // Closed while the drawing was still being written to its file: that first.
+    while a.arrive.keeping {
+        send_off(mut a, out, slow)
+        if (try done.recv()).ok() is .Some(r) { a.took(move r) } else { break }
+    }
+    a.late_step(-1.0)
+}
+pub fn main() -> u8 {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } { run() }
+    0
+}

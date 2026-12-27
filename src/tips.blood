@@ -1,0 +1,809 @@
+/// The built-in library of tips and grains, drawn from scratch by code, and tiles made from artwork or photos.
+namespace drawslop
+
+pub const TILE: u64 = 512
+pub const TIP_KINDS: [str; 24] = ["Soft round", "Hard round", "Pastel", "Rough ink", "Pencil", "Acrylic dab", "Bristle row", "Round bristles", "Flat", "Wet blot", "Spatter", "Wet spatter", "Leaf", "Needle", "Notched block", "Sponge", "Charcoal stick", "Chalk", "Fern", "Comb", "Cloud", "Petal", "Square", "Ink drop"]
+pub const GRAIN_KINDS: [str; 13] = ["None", "Cold press", "Canvas", "Charcoal paper", "Concrete", "Bristles", "Pencil tooth", "Lichen", "Sponge", "Wood", "Linen", "Clouds", "Scratches"]
+pub const USER_TIP: u64 = 32
+pub const USER_GRAIN: u64 = 17
+
+/// A tip or grain made by the user, kept as outlines where there are any, else as a packed picture of w by h
+/// (512 square when not given). nw and nh are its size in the program it came from; far means the picture sits in a file of its own.
+@derive(std.Json)
+pub struct Pic { name: str = "", key: u64 = 0, parts: Vec<Part> = [], data: str = "", ink: str = "", w: u64 = 0, h: u64 = 0, nw: u64 = 0, nh: u64 = 0, far: bool = false }
+pub fn Pic.size(p: Pic) -> (u64, u64) { if p.w == 0 { (TILE, TILE) } else { (p.w, p.h) } }
+/// A square tone picture, n pixels a side, 0 none .. 1 full ink. Below `cut` counts as empty.
+pub struct Tone { n: u64 = 512, v: Vec<f32> = [], cut: f32 = 0.045 }
+/// Filled outlines sharing one tone (0 none .. 1 full ink). Points are x, y pairs; a tip's box runs from 0 to 16000.
+@derive(std.Json)
+pub struct Part { tone: f32 = 1.0, q: Vec<i32> = [], n: Vec<u64> = [] }
+
+@inline @overflow(wrap) fn grid(x: i64, y: i64, s: u64) -> f32 {
+    let h = (x.to_u64() * 0x9E3779B97F4A7C15) ^ (y.to_u64() * 0xC2B2AE3D27D4EB4F) ^ (s * 0x165667B19E3779F9)
+    h = (h ^ (h >> 32)) * 0xD6E8FEB86659FD93
+    ((h ^ (h >> 29)) & 0xffffff).to_f32() / 16777216.0
+}
+/// Value noise that repeats every `per` cells.
+fn waves(x: f32, y: f32, per: i64, perY: i64, s: u64) -> f32 {
+    let fx = std.f32.floor(x)
+    let fy = std.f32.floor(y)
+    let u = x - fx
+    let v = y - fy
+    u = u * u * (3.0 - 2.0 * u)
+    v = v * v * (3.0 - 2.0 * v)
+    let ix = ((fx.to_i64() % per) + per) % per
+    let iy = ((fy.to_i64() % perY) + perY) % perY
+    let jx = if ix + 1 == per { 0 } else { ix + 1 }
+    let jy = if iy + 1 == perY { 0 } else { iy + 1 }
+    mixf(mixf(grid(ix, iy, s), grid(jx, iy, s), u), mixf(grid(ix, jy, s), grid(jx, jy, s), u), v)
+}
+/// Several octaves of it, over the unit square.
+fn cloud(x: f32, y: f32, cells: i64, cellsY: i64, oct: u64, s: u64) -> f32 {
+    let a: f32 = 0.5
+    let t: f32 = 0.0
+    let n: f32 = 0.0
+    let c = cells
+    let d = cellsY
+    for k in 0..oct {
+        t += a * waves(x * c.to_f32(), y * d.to_f32(), c, d, s + k * 17)
+        n += a
+        a *= 0.55
+        c *= 2
+        d *= 2
+    }
+    t / n
+}
+/// Distance to the nearest scattered point, in cells, and that point's own random number.
+fn cells_at(x: f32, y: f32, per: i64, s: u64) -> (f32, f32) {
+    let px = x * per.to_f32()
+    let py = y * per.to_f32()
+    let ix = std.f32.floor(px).to_i64()
+    let iy = std.f32.floor(py).to_i64()
+    let best: f32 = 9.0
+    let who: f32 = 0.0
+    for j in -1..2i64 {
+        for i in -1..2i64 {
+            let gx = (((ix + i) % per) + per) % per
+            let gy = (((iy + j) % per) + per) % per
+            let dx = (ix + i).to_f32() + grid(gx, gy, s) - px
+            let dy = (iy + j).to_f32() + grid(gx, gy, s + 5) - py
+            let e = dx * dx + dy * dy
+            if e < best {
+                best = e
+                who = grid(gx, gy, s + 9)
+            }
+        }
+    }
+    (std.f32.sqrt(best), who)
+}
+
+// ---- Tips. Drawing happens in a box from -1 to 1.
+fn sm(a: f32, b: f32, x: f32) -> f32 {
+    let t = clampf((x - a) / (b - a), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+fn side_of(len: u64) -> u64 { if len == TILE * TILE { TILE } else { std.f32.round(std.f32.sqrt(len.to_f32())).to_u64() } }
+/// An uneven dab: `rough` pushes its outline in and out, `tone` replaces what is under it.
+fn blob(mut v: Vec<f32>, cx: f32, cy: f32, rx: f32, ry: f32, ang: f32, rough: f32, tone: f32, s: u64) {
+    let size = side_of(v.len())
+    let far = fmax(rx, ry) * (1.0 + rough)
+    let half = size.to_f32() * 0.5
+    let x0 = clampf((cx - far + 1.0) * half, 0.0, size.to_f32() - 1.0).to_u64()
+    let x1 = clampf((cx + far + 1.0) * half + 1.0, 0.0, size.to_f32() - 1.0).to_u64()
+    let y0 = clampf((cy - far + 1.0) * half, 0.0, size.to_f32() - 1.0).to_u64()
+    let y1 = clampf((cy + far + 1.0) * half + 1.0, 0.0, size.to_f32() - 1.0).to_u64()
+    let c = std.f32.cos(ang)
+    let n = std.f32.sin(ang)
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            let dx = (x.to_f32() + 0.5) / half - 1.0 - cx
+            let dy = (y.to_f32() + 0.5) / half - 1.0 - cy
+            let u = (dx * c + dy * n) / rx
+            let w = (dy * c - dx * n) / ry
+            let e = std.f32.sqrt(u * u + w * w)
+            if e > 1.0 + rough { continue }
+            if rough > 0.0 {
+                let k = 1.0 / fmax(e, 0.001)
+                let q = waves(u * k * 2.2 + 40.0, w * k * 2.2 + 40.0, 997, 997, s) * 0.6 + waves(u * k * 5.5 + 40.0, w * k * 5.5 + 40.0, 997, 997, s + 3) * 0.4
+                e -= (q - 0.5) * 2.0 * rough
+            }
+            if e < 1.0 { v[y * size + x] = tone }
+        }
+    }
+}
+/// Multiplies or cuts by a function of position.
+fn shade(mut v: Vec<f32>, kind: u64, amount: f32, s: u64) {
+    let size = side_of(v.len())
+    for y in 0..size {
+        for x in 0..size {
+            let i = y * size + x
+            if v[i] <= 0.0 { continue }
+            let u = (x.to_f32() + 0.5) / size.to_f32()
+            let w = (y.to_f32() + 0.5) / size.to_f32()
+            let k: f32 = match kind {
+                0 => 1.0 - amount * cloud(u, w, 24, 24, 3, s)
+                1 => if cloud(u, w, 36, 36, 3, s) < amount { 0.0 } else { 1.0 }
+                2 => if cloud(u, w, 5, 70, 2, s) < amount { 0.0 } else { 1.0 }
+                3 => 1.0 - amount * sm(0.35, 0.65, cloud(u, w, 6, 6, 3, s))
+                _ => 1.0
+            }
+            v[i] = v[i] * k
+        }
+    }
+}
+fn r11(z: u64) -> f32 { rand01(z) * 2.0 - 1.0 }
+pub fn tip_draw(kind: u64) -> Vec<f32> { tip_draw_at(kind, TILE) }
+/// The same tip in a picture `size` pixels a side: small ones for the brush list cost a sixteenth.
+pub fn tip_draw_at(kind: u64, size: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.filled(size * size, 0.0)
+    match kind {
+        0 | 20 => for y in 0..size {
+            for x in 0..size {
+                let u = (x.to_f32() + 0.5) / (size.to_f32() * 0.5) - 1.0
+                let w = (y.to_f32() + 0.5) / (size.to_f32() * 0.5) - 1.0
+                let e = std.f32.sqrt(u * u + w * w)
+                if kind == 20 { e += (cloud(u * 0.5 + 0.5, w * 0.5 + 0.5, 4, 4, 5, 3) - 0.5) * 1.1 }
+                let q = 1.0 - sm(0.0, 0.97, e)
+                v[y * size + x] = q * q * (if kind == 20 { sm(0.0, 0.2, 0.97 - std.f32.sqrt(u * u + w * w)) } else { 1.0 })
+            }
+        }
+        1 => blob(mut v, 0.0, 0.0, 0.94, 0.94, 0.0, 0.0, 1.0, 1)
+        2 => {
+            // For dry media: a hand-dabbed cluster in three greys, heavier on one side, no strays.
+            for i in 0..150u64 {
+                let a = rand01(i * 5 + 1) * 6.2831853
+                let q = std.f32.sqrt(rand01(i * 5 + 2)) * 0.74
+                let x = std.f32.cos(a) * q
+                let r = 0.07 + 0.13 * rand01(i * 5 + 3)
+                let dense = 0.5 + 0.5 * x
+                let g = rand01(i * 5 + 4)
+                let tone: f32 = if g < 0.30 + dense * 0.45 { 1.0 } else { if g < 0.8 { 0.62 } else { 0.3 } }
+                blob(mut v, x, std.f32.sin(a) * q, r * 1.25, r, a, 0.45, tone, i + 60)
+            }
+            shade(mut v, 1, 0.27, 5)
+        }
+        3 => {
+            blob(mut v, 0.0, 0.0, 0.72, 0.70, 0.3, 0.30, 1.0, 3)
+            for i in 0..16u64 {
+                let a = i.to_f32() * 0.3927
+                blob(mut v, std.f32.cos(a) * 0.70, std.f32.sin(a) * 0.66, 0.12 + 0.09 * rand01(i), 0.12, a, 0.4, 1.0, i + 20)
+            }
+        }
+        4 => {
+            // A pencil point seen from the front: narrow, soft washes on top, open at the bottom.
+            for i in 0..90u64 {
+                let t = std.f32.sqrt(rand01(i * 4))
+                let y = 0.88 - t * 1.7
+                let wide = 0.44 * (0.35 + 0.65 * sm(-0.95, 0.2, 0.0 - y))
+                let tone = clampf(1.05 - (y + 0.85) * 0.40 - 0.25 * rand01(i * 4 + 1), 0.22, 1.0)
+                blob(mut v, r11(i * 4 + 2) * wide, y, 0.10 + 0.09 * rand01(i * 4 + 3), 0.08 + 0.06 * rand01(i * 4 + 7), 0.0, 0.4, tone, i + 200)
+            }
+            shade(mut v, 1, 0.33, 12)
+        }
+        5 => {
+            for i in 0..70u64 {
+                let y = r11(i * 3) * 0.78
+                let reach = std.f32.sqrt(fmax(1.0 - y * y, 0.05)) * 0.55
+                blob(mut v, r11(i * 3 + 1) * reach * 0.7, y, 0.22 + 0.24 * rand01(i * 3 + 2), 0.035 + 0.05 * rand01(i * 3 + 7), r11(i + 900) * 0.14, 0.45, 0.45 + 0.55 * rand01(i * 3 + 9), i + 300)
+            }
+            shade(mut v, 2, 0.32, 21)
+        }
+        6 | 7 | 19 => {
+            let n: u64 = if kind == 7 { 120 } else { if kind == 6 { 74 } else { 15 } }
+            for i in 0..n {
+                let a = rand01(i * 6) * 6.2831853
+                let q = std.f32.sqrt(rand01(i * 6 + 1)) * 0.86
+                let x = if kind == 7 { std.f32.cos(a) * q } else { r11(i * 6 + 2) * (if kind == 6 { 0.16 } else { 0.05 }) }
+                let y = if kind == 7 { std.f32.sin(a) * q } else { if kind == 19 { (i.to_f32() + 0.5) / 7.5 - 1.0 + r11(i * 6 + 5) * 0.02 } else { r11(i * 6 + 3) * 0.88 } }
+                let r = if kind == 19 { 0.022 + 0.024 * rand01(i * 6 + 4) } else { 0.028 + 0.05 * rand01(i * 6 + 4) }
+                blob(mut v, x, y * 0.97, r * 1.5, r, 0.0, 0.3, 0.4 + 0.6 * rand01(i * 6 + 5), i + 400)
+            }
+        }
+        8 => {
+            for y in 0..size { for x in 0..size {
+                let u = std.f32.abs((x.to_f32() + 0.5) / (size.to_f32() * 0.5) - 1.0)
+                let w = std.f32.abs((y.to_f32() + 0.5) / (size.to_f32() * 0.5) - 1.0)
+                let q = cloud(x.to_f32() / size.to_f32(), y.to_f32() / size.to_f32(), 14, 40, 3, 31)
+                if u < 0.20 + 0.06 * q && w < 0.84 + 0.1 * q { v[y * size + x] = 0.55 + 0.45 * cloud(x.to_f32() / size.to_f32(), y.to_f32() / size.to_f32(), 4, 46, 2, 33) }
+            } }
+        }
+        9 => {
+            for y in 0..size { for x in 0..size {
+                let fx = x.to_f32() / size.to_f32()
+                let fy = y.to_f32() / size.to_f32()
+                let u = fx * 2.0 - 1.0
+                let w = fy * 2.0 - 1.0
+                let e = std.f32.sqrt(u * u + w * w) + (cloud(fx, fy, 3, 3, 5, 41) - 0.5) * 0.52
+                v[y * size + x] = (1.0 - sm(0.745, 0.785, e)) * (0.62 + 0.38 * cloud(fx, fy, 5, 5, 3, 47)) * (1.0 - sm(0.93, 1.0, std.f32.sqrt(u * u + w * w)))
+            } }
+        }
+        10 | 11 => {
+            let drops: u64 = if kind == 10 { 110 } else { 46 }
+            for i in 0..drops {
+                let a = rand01(i * 7 + 500) * 6.2831853
+                let q = std.f32.pow(rand01(i * 7 + 501), 0.65) * 0.86
+                let big = std.f32.pow(rand01(i * 7 + 502), 5.0)
+                let r = (if kind == 10 { 0.010 } else { 0.03 }) + big * (if kind == 10 { 0.115 } else { 0.2 })
+                blob(mut v, std.f32.cos(a) * q, std.f32.sin(a) * q, r * (1.0 + 0.7 * rand01(i * 7 + 503)), r, a, 0.22, if kind == 10 { 1.0 } else { 0.35 + 0.65 * rand01(i * 7 + 504) }, i + 600)
+            }
+        }
+        12 | 21 => for y in 0..size {
+            for x in 0..size {
+                let u = (x.to_f32() + 0.5) / (size.to_f32() * 0.5) - 1.0
+                let w = (y.to_f32() + 0.5) / (size.to_f32() * 0.5) - 1.0
+                let t = (u + 0.9) / 1.8
+                if t <= 0.0 || t >= 1.0 { continue }
+                let wide = if kind == 12 { std.f32.pow(std.f32.sin(std.f32.pow(t, 0.72) * 3.14159), 0.9) * 0.44 } else { std.f32.pow(std.f32.sin(std.f32.pow(t, 1.5) * 3.14159), 0.7) * 0.66 }
+                let bend = std.f32.sin(t * 2.4) * 0.07
+                let e = w - bend
+                let nib = (waves(t * 19.0, if e > 0.0 { 1.0 } else { 7.0 }, 997, 997, 71) - 0.5) * 0.05
+                if std.f32.abs(e) < wide + nib {
+                    let q = std.f32.abs(e)
+                    let vein = std.f32.abs(((t * 9.0 - q * 6.5) - std.f32.floor(t * 9.0 - q * 6.5)) - 0.5) * 2.0
+                    let g = 0.80 + 0.20 * sm(0.0, 0.4, e) - 0.16 * sm(0.80, 1.0, vein)
+                    if q < 0.016 * (1.3 - t) { g = 0.5 }
+                    v[y * size + x] = if kind == 12 { g } else { clampf(0.55 + 0.45 * t + 0.12 * waves(e * 34.0 + 60.0, t * 3.0, 997, 997, 5), 0.0, 1.0) }
+                } else { if kind == 12 && t < 0.2 && std.f32.abs(e) < 0.018 { v[y * size + x] = 0.9 } }
+            }
+        }
+        13 => for i in 0..5u64 { blob(mut v, r11(i + 40) * 0.12, r11(i + 50) * 0.05, 0.86 - 0.1 * i.to_f32(), 0.035, r11(i + 60) * 0.10, 0.2, 0.7 + 0.3 * rand01(i + 70), i) }
+        14 | 22 => for y in 0..size {
+            for x in 0..size {
+                let u = (x.to_f32() + 0.5) / (size.to_f32() * 0.5) - 1.0
+                let w = (y.to_f32() + 0.5) / (size.to_f32() * 0.5) - 1.0
+                if kind == 22 { if std.f32.abs(u) < 0.9 && std.f32.abs(w) < 0.9 { v[y * size + x] = 1.0 } } else {
+                    if std.f32.abs(u) > 0.9 || std.f32.abs(w) > 0.55 { continue }
+                    let g: f32 = 1.0
+                    if u > 0.42 && w < -0.18 { g = 0.45 }
+                    if u < -0.55 && w > 0.22 { g = 0.0 }
+                    if u > -0.12 && u < 0.10 && w > 0.33 { g = 0.0 }
+                    if std.f32.abs(w - 0.02) < 0.022 && u < 0.3 { g = 0.6 }
+                    v[y * size + x] = g
+                }
+            }
+        }
+        15 => {
+            blob(mut v, 0.0, 0.0, 0.86, 0.84, 0.0, 0.16, 1.0, 81)
+            for y in 0..size { for x in 0..size {
+                let i = y * size + x
+                if v[i] <= 0.0 { continue }
+                let c = cells_at(x.to_f32() / size.to_f32(), y.to_f32() / size.to_f32(), 11, 83)
+                let q = cloud(x.to_f32() / size.to_f32(), y.to_f32() / size.to_f32(), 20, 20, 3, 85)
+                v[i] = if c.0 + q * 0.5 < 0.62 + 0.2 * c.1 { 0.0 } else { 0.5 + 0.5 * q }
+            } }
+        }
+        16 | 17 => {
+            for y in 0..size { for x in 0..size {
+                let fx = x.to_f32() / size.to_f32()
+                let fy = y.to_f32() / size.to_f32()
+                let q = cloud(fx, fy, 16, 16, 4, if kind == 16 { 91 } else { 95 })
+                let u = std.f32.abs(fx * 2.0 - 1.0) + (q - 0.5) * 0.24
+                let w = std.f32.abs(fy * 2.0 - 1.0) + (q - 0.5) * 0.24
+                let half: f32 = if kind == 16 { 0.26 } else { 0.62 }
+                if u < half && w < 0.82 && q > 0.36 { v[y * size + x] = 0.35 + 0.65 * sm(0.36, 0.62, q) }
+            } }
+        }
+        18 => for i in 0..13u64 {
+            let t = i.to_f32() / 12.0
+            let l = std.f32.sin(0.35 + t * 2.5) * 0.52
+            blob(mut v, -0.8 + t * 1.55, 0.0, 0.08, 0.016, 0.0, 0.1, 0.8, i)
+            blob(mut v, -0.72 + t * 1.5 + l * 0.32, l * 0.5, l * 0.58, l * 0.17, 0.95, 0.25, 0.75 + 0.25 * rand01(i), i + 3)
+            blob(mut v, -0.72 + t * 1.5 + l * 0.32, 0.0 - l * 0.5, l * 0.58, l * 0.17, -0.95, 0.25, 0.7 + 0.25 * rand01(i + 9), i + 30)
+        }
+        _ => {
+            blob(mut v, 0.0, 0.0, 0.46, 0.44, 0.0, 0.10, 1.0, 7)
+            for i in 0..11u64 {
+                let a = i.to_f32() * 0.571 + r11(i + 5) * 0.2
+                let q = 0.50 + 0.38 * rand01(i + 15)
+                blob(mut v, std.f32.cos(a) * q * 0.55, std.f32.sin(a) * q * 0.55, q * 0.42, 0.035 + 0.02 * rand01(i), a, 0.2, 1.0, i + 25)
+                blob(mut v, std.f32.cos(a) * q, std.f32.sin(a) * q, 0.05 + 0.04 * rand01(i + 35), 0.05, a, 0.1, 1.0, i + 45)
+            }
+        }
+    }
+    v
+}
+/// Nearest cell of the wanted kind, as offsets, for every cell: two sweeps over the grid.
+fn nearest_to(mask: Vec<bool>, want: bool, side: u64) -> Vec<i32> {
+    let n = side.to_i64()
+    // Offsets come back packed as (dy + 8192) * 16384 + dx + 8192.
+    let dx: Vec<i32> = Vec.filled(side * side, 8000)
+    let dy: Vec<i32> = Vec.filled(side * side, 8000)
+    for i in 0..side * side { if mask[i] == want {
+        dx[i] = 0
+        dy[i] = 0
+    } }
+    for pass in 0..2u64 {
+        for r in 0..n {
+            let y = if pass == 0 { r } else { n - 1 - r }
+            let sy: i64 = if pass == 0 { -1 } else { 1 }
+            for half in 0..2u64 {
+                for c in 0..n {
+                    let x = if (half == 0) == (pass == 0) { c } else { n - 1 - c }
+                    let sx: i64 = if (half == 0) == (pass == 0) { -1 } else { 1 }
+                    let i = (y * n + x).to_u64()
+                    let bx = dx[i]
+                    let by = dy[i]
+                    let best = bx * bx + by * by
+                    if x + sx >= 0 && x + sx < n {
+                        let j = (y * n + x + sx).to_u64()
+                        let qx = dx[j] + sx.to_i32()
+                        let qy = dy[j]
+                        if qx * qx + qy * qy < best {
+                            best = qx * qx + qy * qy
+                            bx = qx
+                            by = qy
+                        }
+                    }
+                    if half == 0 && y + sy >= 0 && y + sy < n {
+                        for k in -1..2i64 {
+                            if x + k < 0 || x + k >= n { continue }
+                            let j = ((y + sy) * n + x + k).to_u64()
+                            let qx = dx[j] + k.to_i32()
+                            let qy = dy[j] + sy.to_i32()
+                            if qx * qx + qy * qy < best {
+                                best = qx * qx + qy * qy
+                                bx = qx
+                                by = qy
+                            }
+                        }
+                    }
+                    dx[i] = bx
+                    dy[i] = by
+                }
+            }
+        }
+    }
+    for i in 0..side * side { dx[i] = (dy[i] + 8192) * 16384 + dx[i] + 8192 }
+    dx
+}
+/// Tone plus distance to the outline, two bytes per pixel. The distance keeps edges sharp at any zoom.
+pub fn tip_tile(t: Tone) -> Vec<u8> {
+    let side = t.n
+    let v = t.v
+    let n = side.to_i64()
+    let mask: Vec<bool> = Vec.filled(side * side, false)
+    for i in 0..side * side { mask[i] = v[i] > t.cut }
+    // Nothing may touch the border, or the dab would show its box.
+    for k in 0..side {
+        mask[k] = false
+        mask[(side - 1) * side + k] = false
+        mask[k * side] = false
+        mask[k * side + side - 1] = false
+    }
+    let to_in = nearest_to(mask, true, side)
+    let to_out = nearest_to(mask, false, side)
+    // A sixteenth of the tip either way.
+    let far = side.to_f32() / 16.0
+    let d: Vec<f32> = Vec.filled(side * side, 0.0)
+    let out: Vec<u8> = Vec.filled(side * side * 2, 0)
+    for y in 0..n {
+        for x in 0..n {
+            let i = (y * n + x).to_u64()
+            let e = if mask[i] { to_out[i] } else { to_in[i] }
+            let ey = (e / 16384 - 8192).to_i64()
+            let ex = (e % 16384 - 8192).to_i64()
+            let r = std.f32.sqrt((ex * ex + ey * ey).to_f32()) - 0.5
+            d[i] = clampf(if mask[i] { r } else { 0.0 - r }, 0.0 - far, far)
+            let tone = v[i]
+            if !mask[i] {
+                // Carry the nearest inside tone outwards, so edges never pick up a pale rim.
+                let qx = x + ex
+                let qy = y + ey
+                tone = if qx >= 0 && qx < n && qy >= 0 && qy < n { v[(qy * n + qx).to_u64()] } else { 0.0 }
+            }
+            out[i * 2] = (clampf(tone, 0.0, 1.0) * 255.0 + 0.5).to_u8()
+        }
+    }
+    for y in 0..n {
+        for x in 0..n {
+            // A light blur takes the pixel stairs out of the outline.
+            let s: f32 = 0.0
+            let w: f32 = 0.0
+            for j in -1..2i64 {
+                for k in -1..2i64 {
+                    if x + k < 0 || x + k >= n || y + j < 0 || y + j >= n { continue }
+                    let q: f32 = if j == 0 && k == 0 { 2.0 } else { 1.0 }
+                    s += d[((y + j) * n + x + k).to_u64()] * q
+                    w += q
+                }
+            }
+            out[(y * n + x).to_u64() * 2 + 1] = clampf(128.0 + s / w * 127.0 / far, 0.0, 255.0).to_u8()
+        }
+    }
+    out
+}
+
+// ---- Grains
+/// Spreads values evenly over 0..255, so a depth setting always hides the same share of the paper.
+pub fn even_out(v: Vec<f32>) -> Vec<u8> {
+    let lo: f32 = 1.0e9
+    let hi: f32 = -1.0e9
+    for x in v {
+        lo = fmin(lo, x)
+        hi = fmax(hi, x)
+    }
+    let k = 2047.0 / fmax(hi - lo, 0.000001)
+    let bins: Vec<u64> = Vec.filled(2048, 0)
+    for x in v { bins[((x - lo) * k).to_u64()] += 1 }
+    let sum: u64 = 0
+    let rank: Vec<u8> = Vec.filled(2048, 0)
+    for i in 0..2048u64 {
+        rank[i] = ((sum + bins[i] / 2).to_f32() / v.len().to_f32() * 255.0).to_u8()
+        sum += bins[i]
+    }
+    let out: Vec<u8> = Vec.filled(v.len(), 0)
+    for i in 0..v.len() { out[i] = rank[((v[i] - lo) * k).to_u64()] }
+    out
+}
+pub fn grain_draw(kind: u64) -> Vec<u8> { grain_draw_at(kind, 1) }
+/// The same paper, looking at every `step`th pixel only.
+pub fn grain_draw_at(kind: u64, step: u64) -> Vec<u8> {
+    let side = TILE / step
+    let v: Vec<f32> = Vec.filled(side * side, 0.0)
+    for y0 in 0..side {
+        for x0 in 0..side {
+            let x = x0 * step
+            let y = y0 * step
+            let u = (x.to_f32() + 0.5) / 512.0
+            let w = (y.to_f32() + 0.5) / 512.0
+            v[y0 * side + x0] = match kind {
+                1 => cloud(u, w, 64, 64, 3, 3) + 0.10 * cloud(u, w, 11, 11, 2, 8) + 0.20 * waves(u * 230.0, w * 230.0, 230, 230, 6)
+                2 => {
+                    let a = u * 48.0 + 0.12 * waves(w * 24.0, u * 6.0, 24, 6, 4)
+                    let b = w * 48.0 + 0.12 * waves(u * 24.0, w * 6.0, 24, 6, 5)
+                    let ia = std.f32.floor(a)
+                    let ib = std.f32.floor(b)
+                    let over = (ia.to_i64() + ib.to_i64()) % 2 == 0
+                    let p = std.f32.sin((a - ia) * 3.14159)
+                    let q = std.f32.sin((b - ib) * 3.14159)
+                    (if over { p * (0.55 + 0.45 * q) } else { q * (0.55 + 0.45 * p) }) + 0.35 * cloud(u, w, 60, 60, 2, 9) + 0.25 * grid(ia.to_i64(), 1, 3) + 0.25 * grid(ib.to_i64(), 2, 3)
+                }
+                3 => cloud(u, w, 210, 170, 1, 11) + 0.10 * cloud(u, w, 34, 120, 2, 12) + 0.45 * grid((x / 2).to_i64(), (y / 2).to_i64(), 13)
+                4 => {
+                    let c = cells_at(u, w, 26, 15)
+                    let pit = sm(0.05 + 0.10 * c.1, 0.12 + 0.20 * c.1, c.0 + 0.5 * (cloud(u, w, 40, 40, 2, 42) - 0.5))
+                    cloud(u, w, 14, 14, 5, 14) * 1.1 + 0.45 * cloud(u, w, 110, 110, 2, 16) - 0.5 * (1.0 - pit) * c.1
+                }
+                5 => cloud(u, w, 1, 58, 2, 17) + 0.55 * cloud(u, w, 3, 140, 2, 18) + 0.12 * cloud(u, w, 20, 100, 1, 19)
+                6 => cloud(u, w, 240, 220, 1, 21) + 0.28 * cloud(u, w, 110, 110, 1, 22) + 0.05 * cloud(u, w, 20, 20, 2, 41) + 0.4 * grid(x.to_i64(), y.to_i64(), 43)
+                7 => {
+                    let c = cells_at(u + 0.03 * waves(w * 12.0, u * 12.0, 12, 12, 24), w + 0.03 * waves(u * 12.0, w * 12.0, 12, 12, 25), 13, 23)
+                    0.9 * (c.1 - 0.5) * (1.0 - sm(0.45, 0.75, c.0)) + 0.7 * cloud(u, w, 22, 22, 4, 26)
+                }
+                8 => {
+                    let c = cells_at(u, w, 20, 27)
+                    let e = cells_at(u, w, 47, 28)
+                    sm(0.15, 0.75, c.0) + 0.5 * sm(0.1, 0.7, e.0) + 0.3 * cloud(u, w, 30, 30, 2, 29)
+                }
+                9 => {
+                    let r = (u + 0.05 * cloud(u, w, 3, 2, 3, 31)) * 26.0
+                    0.6 * std.f32.sin(r * 6.2831853) + 1.2 * cloud(u, w, 110, 4, 2, 32) + 0.4 * cloud(u, w, 24, 3, 2, 33)
+                }
+                10 => cloud(u, w, 128, 9, 2, 34) + cloud(u, w, 9, 128, 2, 35) + 0.2 * cloud(u, w, 128, 128, 1, 36)
+                11 => cloud(u, w, 5, 5, 6, 37)
+                _ => cloud(u, w, 3, 90, 3, 38) * 0.6 + cloud(u, w, 90, 3, 2, 39) * 0.35 + 0.5 * cloud(u, w, 12, 12, 4, 40)
+            }
+        }
+    }
+    even_out(v)
+}
+/// Makes a picture tile without seams: near the borders it fades into itself, shifted half a tile.
+pub fn seamless(px: Vec<u8>) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled(TILE * TILE, 0.0)
+    // Take out slow light falloff first, or the repeat shows as bands.
+    let low: Vec<f32> = Vec.filled(1024, 0.0)
+    for y in 0..TILE { for x in 0..TILE { low[(y / 16) * 32 + x / 16] += px[y * TILE + x].to_f32() / 256.0 } }
+    let mean: f32 = 0.0
+    for q in low { mean += q / 1024.0 }
+    let flat: Vec<f32> = Vec.filled(TILE * TILE, 0.0)
+    for y in 0..TILE {
+        for x in 0..TILE {
+            let u = clampf(x.to_f32() / 16.0 - 0.5, 0.0, 30.999)
+            let v = clampf(y.to_f32() / 16.0 - 0.5, 0.0, 30.999)
+            let i = u.to_u64()
+            let j = v.to_u64()
+            let g = mixf(mixf(low[j * 32 + i], low[j * 32 + i + 1], u - i.to_f32()), mixf(low[j * 32 + 32 + i], low[j * 32 + 33 + i], u - i.to_f32()), v - j.to_f32())
+            flat[y * TILE + x] = px[y * TILE + x].to_f32() - (g - mean) * 0.8
+        }
+    }
+    for y in 0..TILE {
+        for x in 0..TILE {
+            let ex = fmin(x.to_f32(), 511.0 - x.to_f32()) / 90.0
+            let ey = fmin(y.to_f32(), 511.0 - y.to_f32()) / 90.0
+            let wob = waves(x.to_f32() / 23.0, y.to_f32() / 23.0, 997, 997, 3) * 0.7
+            let kx = sm(0.15, 0.85, ex + (wob - 0.35) * sm(0.0, 0.3, ex))
+            let ky = sm(0.15, 0.85, ey + (wob - 0.35) * sm(0.0, 0.3, ey))
+            let a = mixf(flat[y * TILE + (x + 256) % TILE], flat[y * TILE + x], kx)
+            let b = mixf(flat[((y + 256) % TILE) * TILE + (x + 256) % TILE], flat[((y + 256) % TILE) * TILE + x], kx)
+            out[y * TILE + x] = mixf(b, a, ky)
+        }
+    }
+    out
+}
+
+// ---- User tiles
+/// Fills outlines (even-odd) into a tone picture, four sub-lines per row.
+pub fn fill_parts(parts: Vec<Part>) -> Vec<f32> {
+    let v: Vec<f32> = Vec.filled(TILE * TILE, 0.0)
+    let line: Vec<f32> = Vec.filled(TILE + 1, 0.0)
+    for p in parts {
+        // Edges, bucketed by nothing fancier than their row span: tips are small.
+        let xa: Vec<f32> = []
+        let ya: Vec<f32> = []
+        let xb: Vec<f32> = []
+        let yb: Vec<f32> = []
+        let at: u64 = 0
+        let k: f32 = 0.032
+        for n in p.n {
+            for i in 0..n {
+                let j = if i + 1 == n { 0 } else { i + 1 }
+                let y0 = p.q[(at + i) * 2 + 1].to_f32() * k
+                let y1 = p.q[(at + j) * 2 + 1].to_f32() * k
+                if y0 == y1 { continue }
+                xa.push(p.q[(at + i) * 2].to_f32() * k)
+                ya.push(y0)
+                xb.push(p.q[(at + j) * 2].to_f32() * k)
+                yb.push(y1)
+            }
+            at += n
+        }
+        let heads: Vec<Vec<u64>> = []
+        for _ in 0..TILE { heads.push([]) }
+        for e in 0..xa.len() {
+            let lo = clampf(fmin(ya[e], yb[e]), 0.0, 511.0).to_u64()
+            let hi = clampf(fmax(ya[e], yb[e]), 0.0, 511.0).to_u64()
+            for r in lo..=hi { heads[r].push(e) }
+        }
+        for y in 0..TILE {
+            if heads[y].len() == 0 { continue }
+            for x in 0..=TILE { line[x] = 0.0 }
+            for sub in 0..4u64 {
+                let sy = y.to_f32() + (sub.to_f32() + 0.5) * 0.25
+                let xs: Vec<(f32, f32)> = []
+                for e in heads[y] {
+                    if (ya[e] <= sy) != (yb[e] <= sy) { xs.push((xa[e] + (sy - ya[e]) / (yb[e] - ya[e]) * (xb[e] - xa[e]), if yb[e] > ya[e] { 1.0 } else { -1.0 })) }
+                }
+                xs.sort_by { a, b => if a.0 < b.0 { Ordering.Less } else { if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal } } }
+                // Overlapping outlines add up; a hole runs the other way and takes one off.
+                let wind: f32 = 0.0
+                for i in 1..xs.len() {
+                    wind += xs[i - 1].1
+                    let l = clampf(xs[i - 1].0, 0.0, 512.0)
+                    let r = clampf(xs[i].0, 0.0, 512.0)
+                    if r <= l || std.f32.abs(wind) < 0.5 { continue }
+                    let a = l.to_u64()
+                    let b = r.to_u64()
+                    if a == b { line[a] += (r - l) * 0.25 } else {
+                        line[a] += (a.to_f32() + 1.0 - l) * 0.25
+                        for x in a + 1..b { line[x] += 0.25 }
+                        line[b] += (r - b.to_f32()) * 0.25
+                    }
+                }
+            }
+            for x in 0..TILE { if line[x] > 0.0 { v[y * TILE + x] = mixf(v[y * TILE + x], p.tone, fmin(line[x], 1.0)) } }
+        }
+    }
+    v
+}
+/// The packed picture, wherever it is kept.
+pub fn pic_px(p: Pic, data: str) -> Vec<u8> needs { std.sys.Fs } { px_of(p, pic_raw(p, data)) }
+/// What lies on the disk of a picture with a file of its own.
+pub fn pic_raw(p: Pic, data: str) -> Vec<u8> needs { std.sys.Fs } { if p.far { (try std.sys.Fs.read(pic_path(data, p.key))).ok() ?? [] } else { [] } }
+pub fn px_of(p: Pic, raw: Vec<u8>) -> Vec<u8> {
+    let q = p.size()
+    let most = q.0 * q.1
+    if !p.far { return unpack_px(p.data, most) }
+    (try std.compress.deflate.inflate_zlib(raw, std.compress.deflate.Options { max_out: most })).ok() ?? []
+}
+pub fn pic_path(data: str, key: u64) -> str { "$data/Brushes/pics/$key.px" }
+pub fn pic_tone(p: Pic, px: Vec<u8>) -> Tone {
+    if p.parts.len() > 0 { return Tone { v: fill_parts(p.parts) } }
+    if p.w > 0 { return tone_in(px, p.w, p.h) }
+    let v: Vec<f32> = Vec.filled(TILE * TILE, 0.0)
+    if px.len() == TILE * TILE { for i in 0..px.len() { v[i] = px[i].to_f32() / 255.0 } }
+    Tone { v: move v }
+}
+/// Weights that turn n0 pixels into n1: smooth when enlarging, averaging when shrinking.
+fn taps(n0: u64, n1: u64) -> (Vec<i64>, Vec<f32>, u64) {
+    let k = n0.to_f32() / n1.to_f32()
+    let wide = fmax(k, 1.0)
+    let per = (std.f32.ceil(wide * 2.0) * 2.0 + 1.0).to_u64()
+    let at: Vec<i64> = []
+    let w: Vec<f32> = []
+    for i in 0..n1 {
+        let c = (i.to_f32() + 0.5) * k - 0.5
+        let first = std.f32.floor(c - wide * 2.0).to_i64() + 1
+        let sum: f32 = 0.0
+        let from = w.len()
+        for j in 0..per {
+            let x = std.f32.abs((first + j.to_i64()).to_f32() - c) / wide
+            // Mitchell's cubic: no ringing to speak of, no staircase.
+            let y = if x < 1.0 { (7.0 * x * x * x - 12.0 * x * x + 16.0 / 3.0) / 6.0 } else { if x < 2.0 { ((0.0 - 7.0 / 3.0) * x * x * x + 12.0 * x * x - 20.0 * x + 32.0 / 3.0) / 6.0 } else { 0.0 } }
+            w.push(y)
+            sum += y
+        }
+        for j in from..w.len() { w[j] = w[j] / sum }
+        at.push(first)
+    }
+    (at, w, per)
+}
+/// Resizes a grey picture. Outside it there is nothing, or itself again when `wrap` is set.
+pub fn resize(px: Vec<u8>, w: u64, h: u64, tw: u64, th: u64, wrap: bool) -> Vec<f32> {
+    let a = taps(w, tw)
+    let b = taps(h, th)
+    let mid: Vec<f32> = Vec.filled(tw * h, 0.0)
+    let iw = w.to_i64()
+    let ih = h.to_i64()
+    for y in 0..h {
+        for x in 0..tw {
+            let s: f32 = 0.0
+            for j in 0..a.2 {
+                let c = a.0[x] + j.to_i64()
+                if c < 0 || c >= iw {
+                    if !wrap { continue }
+                    c = ((c % iw) + iw) % iw
+                }
+                s += px[y * w + c.to_u64()].to_f32() * a.1[x * a.2 + j]
+            }
+            mid[y * tw + x] = s / 255.0
+        }
+    }
+    let out: Vec<f32> = Vec.filled(tw * th, 0.0)
+    for y in 0..th {
+        for j in 0..b.2 {
+            let c = b.0[y] + j.to_i64()
+            if c < 0 || c >= ih {
+                if !wrap { continue }
+                c = ((c % ih) + ih) % ih
+            }
+            let k = b.1[y * b.2 + j]
+            if k == 0.0 { continue }
+            let from = c.to_u64() * tw
+            let to = y * tw
+            for x in 0..tw { out[to + x] += mid[from + x] * k }
+        }
+    }
+    out
+}
+/// A sampled tip in a square tile: the longer side spans 500 of every 512 pixels.
+fn tone_in(px: Vec<u8>, w: u64, h: u64) -> Tone {
+    let big = if w > h { w } else { h }
+    let n: u64 = if big <= 110 { 256 } else { if big <= 560 { 512 } else { 1024 } }
+    if px.len() != w * h || big == 0 { return Tone { n: 8, v: Vec.filled(64, 0.0) } }
+    let k = n.to_f32() * 500.0 / 512.0 / big.to_f32()
+    let tw = clampf(std.f32.round(w.to_f32() * k), 1.0, n.to_f32()).to_u64()
+    let th = clampf(std.f32.round(h.to_f32() * k), 1.0, n.to_f32()).to_u64()
+    let q = resize(px, w, h, tw, th, false)
+    let v: Vec<f32> = Vec.filled(n * n, 0.0)
+    let ox = (n - tw) / 2
+    let oy = (n - th) / 2
+    for y in 0..th { for x in 0..tw { v[(y + oy) * n + x + ox] = clampf(q[y * tw + x], 0.0, 1.0) } }
+    Tone { n: n, v: move v, cut: 0.012 }
+}
+/// Two bytes per pixel: the picture, and the two tones an enlargement chooses between, the dark one of the three by three pixels around in even
+/// columns and the light one in odd columns. Both are the plain mean where the tone only runs evenly, so soft tips stay soft.
+pub fn guided(px: Vec<u8>, w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(w * h * 2, 0)
+    if px.len() != w * h { return out }
+    let g = near_all(px, w, h, true)
+    for y in 0..h { for x in 0..w {
+        let i = (y * w + x) * 2
+        out[i] = px[y * w + x]
+        out[i + 1] = g[i + x % 2]
+    } }
+    out
+}
+/// A smaller grey picture, every pixel the mean of those it covers.
+pub fn shrink(px: Vec<u8>, w: u64, h: u64, tw: u64, th: u64) -> Vec<u8> {
+    if (tw >= w && th >= h) || px.len() != w * h { return px.clone() }
+    let sum: Vec<u32> = Vec.filled(tw * th, 0)
+    // How many pixels become one: so many columns times so many rows.
+    let across: Vec<u32> = Vec.filled(tw, 0)
+    let down: Vec<u32> = Vec.filled(th, 0)
+    let to: Vec<u64> = []
+    for x in 0..w {
+        to.push(x * tw / w)
+        across[x * tw / w] += 1
+    }
+    for y in 0..h {
+        down[y * th / h] += 1
+        let row = (y * th / h) * tw
+        let from = y * w
+        for x in 0..w {
+            sum[row + to[x]] += px[from + x].to_u32()
+        }
+    }
+    let out: Vec<u8> = Vec.filled(tw * th, 0)
+    for y in 0..th {
+        let row = y * tw
+        for x in 0..tw {
+            let n = across[x] * down[y]
+            if n > 0 { out[row + x] = ((sum[row + x] + n / 2) / n).to_u8() }
+        }
+    }
+    out
+}
+/// Small tips are kept enlarged, so a zoomed-in dab costs one look instead of five.
+pub fn tip_grow(w: u64, h: u64) -> u64 {
+    let big = if w > h { w } else { h }
+    if big <= 104 { 4 } else { if big <= 284 { 2 } else { 1 } }
+}
+/// A tip as the graphics card wants it, four bytes per pixel: the picture itself, the dark and the light tone around, and the smooth curve through it.
+pub fn tip_layers(px: Vec<u8>, w: u64, h: u64) -> (Vec<u8>, u64, u64) { tip_layers_by(px, w, h, tip_grow(w, h)) }
+pub fn tip_layers_by(px: Vec<u8>, w: u64, h: u64, k: u64) -> (Vec<u8>, u64, u64) {
+    let g = near_all(px, w, h, false)
+    let tw = w * k
+    let th = h * k
+    let out: Vec<u8> = Vec.filled(tw * th * 4, 0)
+    if px.len() != w * h { return (out, tw, th) }
+    for y in 0..th { for x in 0..tw { out[(y * tw + x) * 4] = px[(y / k) * w + x / k] } }
+    let side: Vec<u8> = Vec.filled(w * h, 0)
+    for l in 0..2u64 {
+        for i in 0..w * h { side[i] = g[i * 2 + l] }
+        grow_into(mut out, l + 1, side, w, h, k)
+    }
+    grow_into(mut out, 3, px, w, h, k)
+    (out, tw, th)
+}
+/// Writes `px` enlarged k times into one of the four layers of `out`, with a smooth cubic (half way between a spline and Catmull-Rom).
+fn grow_into(mut out: Vec<u8>, layer: u64, px: Vec<u8>, w: u64, h: u64, k: u64) {
+    if k == 1 {
+        for i in 0..w * h { out[i * 4 + layer] = px[i] }
+        return
+    }
+    let share: Vec<f32> = []
+    for j in 0..k {
+        let c = (j.to_f32() + 0.5) / k.to_f32() - 0.5
+        for i in -2..3i64 {
+            let x = std.f32.abs(i.to_f32() - c)
+            share.push(if x < 1.0 { ((6.0 * x - 10.5) * x * x + 5.0) / 6.0 } else { if x < 2.0 { (((10.5 - 2.0 * x) * x - 18.0) * x + 10.0) / 6.0 } else { 0.0 } })
+        }
+    }
+    let tw = w * k
+    let mid: Vec<f32> = Vec.filled(tw * h, 0.0)
+    // Two empty pixels frame a tip, so nothing is lost by leaving out what lies past them.
+    for y in 0..h { for x in 2..w - 2 { for j in 0..k {
+        let s: f32 = 0.0
+        for i in 0..5u64 { s += px[y * w + x + i - 2].to_f32() * share[j * 5 + i] }
+        mid[y * tw + x * k + j] = s
+    } } }
+    for y in 2..h - 2 { for j in 0..k { for x in 0..tw {
+        let s: f32 = 0.0
+        for i in 0..5u64 { s += mid[(y + i - 2) * tw + x] * share[j * 5 + i] }
+        out[((y * k + j) * tw + x) * 4 + layer] = clampf(s + 0.5, 0.0, 255.0).to_u8()
+    } } }
+}
+pub fn pack_px(px: Vec<u8>) -> str { std.enc.base64_str(std.compress.deflate.deflate_zlib(px), .Standard) }
+pub fn unpack_px(s: str, most: u64) -> Vec<u8> {
+    let raw = (try std.enc.base64_decode_vec(s, .Standard)).ok() ?? []
+    (try std.compress.deflate.inflate_zlib(raw, std.compress.deflate.Options { max_out: most })).ok() ?? []
+}
+/// How strongly a round Photoshop tip paints, measured from its middle outwards in fortieths of the radius: one row per hardness.
+const HARDS: [f32; 7] = [0.0, 10.0, 25.0, 50.0, 75.0, 90.0, 100.0]
+const HARD_FALL: [u8; 490] = [255, 254, 252, 250, 247, 244, 240, 235, 229, 224, 217, 210, 203, 196, 188, 181, 172, 164, 156, 148, 139, 131, 124, 116, 108, 100, 93, 86, 79, 73, 67, 61, 56, 51, 46, 42, 38, 34, 30, 27, 24, 22, 19, 17, 15, 13, 11, 10, 8, 7, 6, 5, 5, 4, 3, 3, 2, 2, 2, 2, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 254, 254, 252, 249, 245, 241, 236, 230, 223, 215, 208, 199, 190, 181, 172, 163, 153, 144, 134, 125, 116, 107, 98, 90, 82, 75, 68, 62, 55, 49, 44, 39, 35, 31, 27, 23, 20, 17, 15, 13, 11, 10, 8, 7, 6, 4, 4, 3, 2, 2, 2, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 253, 251, 247, 241, 234, 227, 218, 208, 197, 186, 175, 163, 151, 139, 127, 115, 104, 94, 84, 75, 66, 57, 50, 43, 37, 32, 27, 23, 19, 16, 13, 11, 9, 7, 6, 4, 3, 2, 2, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 252, 246, 236, 224, 209, 191, 172, 153, 134, 115, 98, 81, 66, 54, 42, 33, 25, 19, 14, 10, 8, 6, 4, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 254, 248, 228, 197, 160, 121, 86, 57, 36, 21, 11, 6, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 247, 207, 133, 66, 25, 7, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 246, 145, 27, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+pub fn hard_tone(hard: f32) -> Tone {
+    let n: u64 = if hard > 60.0 { 512 } else { 256 }
+    let r: u64 = 0
+    while r < 5 && hard > HARDS[r + 1] { r += 1 }
+    let f = clampf((hard - HARDS[r]) / (HARDS[r + 1] - HARDS[r]), 0.0, 1.0)
+    let v: Vec<f32> = Vec.filled(n * n, 0.0)
+    let k = 2.0 * HARD_REACH * 40.0 / n.to_f32()
+    for y in 0..n {
+        for x in 0..n {
+            let u = x.to_f32() + 0.5 - n.to_f32() * 0.5
+            let w = y.to_f32() + 0.5 - n.to_f32() * 0.5
+            let e = std.f32.sqrt(u * u + w * w) * k
+            if hard > 99.5 {
+                if e < 40.0 { v[y * n + x] = 1.0 }
+                continue
+            }
+            if e >= 68.9 { continue }
+            let i = e.to_u64()
+            let t = e - i.to_f32()
+            let a = mixf(HARD_FALL[r * 70 + i].to_f32(), HARD_FALL[r * 70 + i + 1].to_f32(), t)
+            let b = mixf(HARD_FALL[r * 70 + 70 + i].to_f32(), HARD_FALL[r * 70 + 71 + i].to_f32(), t)
+            v[y * n + x] = mixf(a, b, f) / 255.0
+        }
+    }
+    Tone { n: n, v: move v, cut: 0.006 }
+}

@@ -1,0 +1,59 @@
+/// The print looks as tiles, and their fine tuning.
+namespace drawslop
+
+pub const SCREEN_ANGLES: [f32; 4] = [15.0, 75.0, 0.0, 45.0]
+/// Eight finished looks. Returns the one tapped, else what came in.
+pub fn App.print_tiles(mut a: App, k: Look, x: f32, y: f32, w: f32, c: Col) -> Look {
+    let d = a.dpi
+    let t = a.theme()
+    let cw = w / 4.0
+    let r = k
+    a.text(1, x + 2.0 * d, y + 8.0 * d, "Print", t.ink)
+    for i in 0..8u64 {
+        let e = ink_look(i)
+        let bx = x + (i % 4).to_f32() * cw
+        let by = y + 24.0 * d + (i / 4).to_f32() * 82.0 * d
+        let on = k.prints() && k.kind == e.kind
+        a.box(bx + 2.0 * d, by, cw - 6.0 * d, 54.0 * d, 9.0 * d, if on { t.on } else { t.field })
+        a.box(bx + 4.5 * d, by + 2.5 * d, cw - 11.0 * d, 49.0 * d, 7.0 * d, rgb(0xf4f3f0))
+        let s = e
+        s.scale = e.scale * 1.2 / std.f32.sqrt(d)
+        a.preview(Brush { size: 60.0, min_size: 1.0, look: s }, bx + 8.0 * d, by + 5.0 * d, cw - 18.0 * d, 44.0 * d, if c.r + c.g + c.b > 2.4 { rgb(0x2b7bf3) } else { c }, false)
+        a.text_mid(3, bx + cw * 0.5 - 1.0 * d, by + 65.0 * d, INK_NAMES[i], if on { t.ink } else { t.dim })
+        if a.tap(1600 + i, bx, by, cw, 78.0 * d) { r = e }
+    }
+    r
+}
+pub fn App.print_rows(a: App, k: Look) -> f32 { if k.prints() { print_end(k) + GRAIN_ROWS + 60.0 } else { 440.0 } }
+/// Where print_page() ends.
+pub fn print_end(k: Look) -> f32 { 256.0 + (if k.kind > 7 { 112.0 } else { 0.0 }) + (if k.fade > 0 { 144.0 } else { 44.0 }) }
+pub fn App.print_page(mut a: App, from: Look, x: f32, q: f32, w: f32) -> Look {
+    let d = a.dpi
+    let t = a.theme()
+    let r = 50.0 * d
+    let k = from
+    let dots = k.kind > 7
+    k.amount = a.slider(1610, x, q, w, "Ink on the paper", k.amount, 0.0, 1.0, 1.0, 0)
+    k.scale = a.slider(1611, x, q + r, w, if dots { "Finer dots" } else { "Finer grain" }, k.scale, 0.1, 8.0, 2.5, 0)
+    k.uneven = a.slider(1612, x, q + r * 2.0, w, "Patchy", k.uneven, 0.0, 1.0, 1.0, 0)
+    k.grit = a.slider(1613, x, q + r * 3.0, w, "Light touch: less ink", k.grit, 0.0, 1.0, 1.0, 0)
+    k.angle = a.slider(1614, x, q + r * 4.0, w, "Angle", k.angle, 0.0, 3.1415927, 1.0, 2)
+    let y = q + r * 5.0
+    if dots {
+        let ds: [str; 3] = ["Dots", "Lines", "Squares"]
+        for i in 0..3u64 { if a.btn(1620 + i, x + i.to_f32() * w / 3.0, y, w / 3.0 - 6.0 * d, 32.0 * d, ds[i], k.kind == 8 + i) { k.kind = 8 + i } }
+        a.text(3, x, y + 48.0 * d, "One angle for each colour", t.dim)
+        for i in 0..4u64 {
+            let g = SCREEN_ANGLES[i] * 0.0174533
+            if a.btn(1624 + i, x + i.to_f32() * w / 4.0, y + 62.0 * d, w / 4.0 - 6.0 * d, 32.0 * d, "${SCREEN_ANGLES[i].to_u64()}°", std.f32.abs(k.angle - g) < 0.005) { k.angle = g }
+        }
+        y += 112.0 * d
+    }
+    let fs: [str; 3] = ["No fade", "Fade", "Fade across"]
+    for i in 0..3u64 { if a.btn(1630 + i, x + i.to_f32() * w / 3.0, y, w / 3.0 - 6.0 * d, 32.0 * d, fs[i], k.fade == i) { k.fade = i } }
+    if k.fade > 0 {
+        k.fade_to = a.slider(1634, x, y + 44.0 * d, w, "Fades to", k.fade_to, 0.0, 1.0, 1.0, 0)
+        k.fade_dir = a.slider(1635, x, y + 44.0 * d + r, w, "Direction in a fill", k.fade_dir, 0.0, 6.2831853, 1.0, 2)
+    }
+    k
+}

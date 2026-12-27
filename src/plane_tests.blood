@@ -1,0 +1,149 @@
+namespace drawslop
+
+priv fn whole(ps: Vec<Path>, tol: f32) -> Vec<Vec<P>> {
+    let out: Vec<Vec<P>> = []
+    for q in ps {
+        let r: Vec<P> = []
+        for e in flatten(q, tol, 1) { r.push(e.p) }
+        out.push(move r)
+    }
+    out
+}
+priv fn far_from(rs: Vec<Vec<P>>, p: P, r: f32) -> bool {
+    for q in rs { for k in 0..q.len() { if seg_dist(p, q[k], q[(k + 1) % q.len()]) < r { return false } } }
+    true
+}
+priv fn agree(a: Vec<Vec<P>>, b: Vec<Vec<P>>, c: Vec<Vec<P>>, op: BoolOp, size: f32, seed: u64, n: u64) -> bool {
+    for k in 0..n {
+        let p = pt((rand01(seed + k * 2) * 1.2 - 0.1) * size, (rand01(seed + k * 2 + 1) * 1.2 - 0.1) * size)
+        if !far_from(a, p, size * 0.0002) || !far_from(b, p, size * 0.0002) { continue }
+        let u = inside_all(a, p)
+        let v = inside_all(b, p)
+        let want = match op {
+            .Unite => u || v
+            .Subtract => u && !v
+            .Intersect => u && v
+            .Exclude => u != v
+        }
+        if want != inside_all(c, p) { return false }
+    }
+    true
+}
+priv fn op_of(i: u64) -> BoolOp {
+    match i % 4 {
+        0 => .Unite
+        1 => .Subtract
+        2 => .Intersect
+        _ => .Exclude
+    }
+}
+priv fn wild(seed: u64, n: u64, size: f32, grid: f32) -> Vec<P> {
+    let r: Vec<P> = []
+    for k in 0..n {
+        let p = pt(rand01(seed + k * 2) * size, rand01(seed + k * 2 + 1) * size)
+        r.push(if grid > 0.0 { pt(std.f32.round(p.x / grid) * grid, std.f32.round(p.y / grid) * grid) } else { p })
+    }
+    r
+}
+test "random polygons, crossing themselves and sharing edges, combine without a mistake" {
+    for i in 0..240u64 {
+        // Points on a coarse grid give shared edges, touching corners and pieces on top of each other.
+        let grid: f32 = [0.0f32, 10.0, 25.0][i % 3]
+        let size: f32 = [100.0f32, 0.5, 60000.0][(i / 3) % 3]
+        let k = size / 100.0
+        let a: Vec<Vec<P>> = []
+        let b: Vec<Vec<P>> = []
+        for j in 0..1 + i % 3 { a.push(wild(i * 9176 + j * 211, 3 + (i + j * 5) % 14, size, grid * k)) }
+        for j in 0..1 + (i / 2) % 2 { b.push(wild(i * 7351 + 90001 + j * 317, 3 + (i * 3 + j) % 11, size, grid * k)) }
+        for o in 0..4u64 {
+            let c = combine(a, b, op_of(o))
+            if !agree(a, b, c, op_of(o), size, i * 1000 + o, 300) { assert i * 10 + o == 99999 }
+        }
+    }
+}
+priv fn wavy_blob(seed: u64, n: u64, c: P, r: f32) -> Path {
+    let q = Path { closed: true }
+    for k in 0..n {
+        let g = k.to_f32() / n.to_f32() * 6.2831853
+        let u = r * (0.5 + 0.5 * rand01(seed + k * 3))
+        let d = pt(std.f32.cos(g), std.f32.sin(g))
+        let h = d.perp().mul(u * (0.3 + rand01(seed + k * 3 + 1)) * 2.4 / n.to_f32())
+        let p = c.add(d.mul(u))
+        q.a.push(if rand01(seed + k * 3 + 2) < 0.25 { corner_at(p) } else { Anchor { p: p, i: p.sub(h), o: p.add(h) } })
+    }
+    q
+}
+test "random curved shapes combine without a mistake and stay light" {
+    let bad: Vec<u64> = []
+    for i in 0..90u64 {
+        let size: f32 = [100.0f32, 0.8, 20000.0][i % 3]
+        let a: Vec<Path> = [wavy_blob(i * 977 + 5, 3 + i % 9, pt(size * 0.4, size * 0.45), size * 0.4)]
+        let b: Vec<Path> = [wavy_blob(i * 577 + 70001, 3 + i % 7, pt(size * 0.6, size * 0.55), size * 0.38), ellipse_path(pt(size * 0.6, size * 0.55), size * 0.1, size * 0.07)]
+        for o in 0..4u64 {
+            let c = combine_paths(a, b, op_of(o), true)
+            if !agree(whole(a, size * 0.00004), whole(b, size * 0.00004), whole(c, size * 0.00004), op_of(o), size, i * 1000 + o, 150) { bad.push(i * 10 + o) }
+            let n: u64 = 0
+            for q in c { n += q.a.len() }
+            if n > 90 { assert i * 10 + o == 88888 }
+        }
+    }
+    if bad.len() > 0 {
+        for k in 0..fmin(bad.len().to_f32(), 12.0).to_u64() { let _ = dbg(bad[k]) }
+        assert bad.len() == 0
+    }
+}
+test "squares that share an edge become one ring of four corners" {
+    let q = combine_paths([poly_path([pt(0.0, 0.0), pt(10.0, 0.0), pt(10.0, 10.0), pt(0.0, 10.0)])], [poly_path([pt(10.0, 0.0), pt(20.0, 0.0), pt(20.0, 10.0), pt(10.0, 10.0)])], .Unite, true)
+    assert q.len() == 1 && q[0].a.len() == 4
+    for e in q[0].a { assert (e.p.x == 0.0 || e.p.x == 20.0) && (e.p.y == 0.0 || e.p.y == 10.0) }
+    // Taking a shape from itself leaves nothing, not a hair.
+    let c: Vec<Path> = [ellipse_path(pt(50.0, 50.0), 30.0, 20.0)]
+    assert combine_paths(c, c, .Subtract, true).len() == 0
+    assert combine_paths(c, c, .Unite, true)[0].a.len() == 4
+}
+test "untouched nodes stay exactly where they were" {
+    let a = ellipse_path(pt(100.0, 100.0), 50.0, 50.0)
+    let c = combine_paths([a.clone()], [poly_path([pt(130.0, 60.0), pt(170.0, 60.0), pt(170.0, 90.0), pt(130.0, 90.0)])], .Subtract, true)
+    assert c.len() == 1 && c[0].a.len() < 8
+    let same: u64 = 0
+    for u in a.a { for v in c[0].a { if u.p.dist(v.p) < 0.0001 && u.i.dist(v.i) + u.o.dist(v.o) < 0.001 { same += 1 } } }
+    assert same >= 2
+    // New nodes lie on the circle itself.
+    for v in c[0].a { if v.p.x < 149.0 && v.p.x > 131.0 && v.p.y < 89.0 { assert std.f32.abs(v.p.dist(pt(100.0, 100.0)) - 50.0) < 0.03 } }
+}
+test "many shapes unite in one go, holes included" {
+    let sets: Vec<Vec<Path>> = []
+    let so_far: Vec<Vec<P>> = []
+    for i in 0..30u64 {
+        let c = pt(rand01(i * 2) * 200.0, rand01(i * 2 + 1) * 200.0)
+        let v: Vec<Path> = [ellipse_path(c, 30.0, 24.0), ellipse_path(c, 14.0, 12.0)]
+        so_far = combine(so_far, whole(v, 0.002), .Unite)
+        sets.push(move v)
+    }
+    assert agree(so_far, [], whole(unite_all(sets), 0.002), .Unite, 200.0, 77, 1500)
+}
+test "what lies under a point is counted as if every piece was looked at" {
+    // A wild scribble: many crossings, upright pieces, long and short ones, and some that lie on each other.
+    let es: Vec<Bit> = []
+    for i in 0..900u64 {
+        let x = (rand01(i * 5 + 1) * 4000.0).to_i64()
+        let y = (rand01(i * 5 + 2) * 4000.0).to_i64()
+        let far = if i % 7 == 0 { 3000.0 } else { 160.0 }
+        let to = (if i % 9 == 0 { x } else { x + (rand01(i * 5 + 3) * far).to_i64() }, y + ((rand01(i * 5 + 4) - 0.5) * far).to_i64())
+        lay_bit(mut es, Bit { ax: x, ay: y, bx: to.0, by: to.1, da: if i % 3 == 0 { -1 } else { 1 }, db: (i % 2).to_i64() })
+    }
+    es = settle_bits(move es)
+    assert es.len() > 900
+    for i in 0..es.len() { for j in i + 1..es.len() {
+        // Settled: no two pass through each other any more.
+        let a = es[i]
+        let b = es[j]
+        if b.ax > a.bx { break }
+        let s0 = turn_of(a.ax, a.ay, a.bx, a.by, b.ax, b.ay)
+        let s1 = turn_of(a.ax, a.ay, a.bx, a.by, b.bx, b.by)
+        let s2 = turn_of(b.ax, b.ay, b.bx, b.by, a.ax, a.ay)
+        let s3 = turn_of(b.ax, b.ay, b.bx, b.by, a.bx, a.by)
+        assert !((s0 > 0 && s1 < 0 || s0 < 0 && s1 > 0) && (s2 > 0 && s3 < 0 || s2 < 0 && s3 > 0))
+    } }
+    assert counts_right(es)
+}

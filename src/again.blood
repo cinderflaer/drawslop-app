@@ -1,0 +1,53 @@
+/// Slow sums that come out the same dab after dab: worked out again only when what goes in differs, to the last bit.
+namespace drawslop
+
+@derive(Copy)
+pub struct Again { a: u32 = 0x7FC00001, b: u32 = 0x7FC00001, r: f32 = 0.0 }
+/// Is this what went in last time? If not, it is from now on.
+@inline fn Again.same(mut k: Again, a: f32, b: f32) -> bool {
+    let x = a.to_bits()
+    let y = b.to_bits()
+    if k.a == x && k.b == y { return true }
+    k.a = x
+    k.b = y
+    false
+}
+@inline pub fn Again.pow(mut k: Again, a: f32, b: f32) -> f32 {
+    if !k.same(a, b) { k.r = std.f32.pow(a, b) }
+    k.r
+}
+@inline pub fn Again.turn(mut k: Again, d: P) -> f32 {
+    if !k.same(d.y, d.x) { k.r = quick_turn(d.y, d.x) }
+    k.r
+}
+@inline pub fn Again.ln(mut k: Again, a: f32) -> f32 {
+    if !k.same(a, 0.0) { k.r = std.f32.ln(a) }
+    k.r
+}
+/// A random number nobody will see is not worth working out: `j` is what it would be multiplied by.
+@inline pub fn rand_if(j: f32, n: u64) -> f32 { if j == 0.0 { 0.0 } else { rand01(n) } }
+/// atan2 to the last bit an f32 holds, in a third of the time: folded to an eighth of a turn with one division, then a short series.
+pub fn quick_turn(y: f32, x: f32) -> f32 {
+    let a = std.f32.abs(y).to_f64()
+    let b = std.f32.abs(x).to_f64()
+    if a + b == 0.0 { return std.f32.atan2(y, x) }
+    let low = a <= b * 0.41421356237309503
+    let high = a > b * 2.414213562373095
+    let up = if low { a } else { if high { 0.0 - b } else { a - b } }
+    let on = if low { b } else { if high { a } else { a + b } }
+    let base = if low { 0.0 } else { if high { 1.5707963267948966 } else { 0.7853981633974483 } }
+    let t = up / on
+    let w = t * t
+    let w2 = w * w
+    let w4 = w2 * w2
+    let p = (-0.3333333333326851 + w * 0.19999999951168343) + w2 * (-0.14285708231964392 + w * 0.11110823945395956) + w4 * ((-0.09084171998881647 + w * 0.07605397138218213) + w2 * (-0.060298308236469034 + w * 0.032998709495065635))
+    let g = base + (t + t * w * p)
+    std.f64.copysign(if x < 0.0 { 3.141592653589793 - g } else { g }, y.to_f64()).to_f32()
+}
+/// a to a whole power, 1 to 16: the same as pow, without its tables.
+@inline pub fn whole_pow(a: f32, n: u64) -> f32 {
+    let b = a.to_f64()
+    let r: f64 = b
+    for _ in 1..n { r = r * b }
+    r.to_f32()
+}

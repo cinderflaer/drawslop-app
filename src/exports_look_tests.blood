@@ -1,0 +1,145 @@
+/// Quick or the best look for strokes that go to Illustrator.
+namespace drawslop
+
+test "nobody chose: quick on a tablet, the best look on a computer; what was chosen stays" {
+    assert look_of(ExportSet {}, true) == LOOK_QUICK && look_of(ExportSet {}, false) == LOOK_BEST
+    assert look_of(ExportSet { look: LOOK_BEST }, true) == LOOK_BEST && look_of(ExportSet { look: LOOK_QUICK }, false) == LOOK_QUICK
+}
+test "what was chosen before there was a choice still opens" {
+    let s = (try std.json.decode<ExportSet>("{\"kind\":4,\"strokes\":true}")).ok() ?? ExportSet { kind: 9 }
+    assert s.kind == 4 && s.look == LOOK_AUTO
+}
+test "quick gives no stroke artwork of its own, and every stroke is there" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        for look in [LOOK_QUICK, LOOK_BEST] {
+            let a = App {}
+            a.presets = presets()
+            a.sync_dirty()
+            a.reset()
+            for i in 0..6u64 { let _ = a.add(Shape { paths: [Path { a: [corner_at(pt(100.0, 100.0 + i.to_f32() * 30.0)), corner_at(pt(500.0, 100.0 + i.to_f32() * 30.0))] }], brush: Brush { size: 20.0, look: Look { mat: 2 } } }) }
+            let set = ExportSet { kind: OUT_AI, paper: false, look: look }
+            let j = a.pens_begin(set)
+            assert j.quick == (look == LOOK_QUICK)
+            let n: u64 = 0
+            while a.pens_step(mut j) { n += 1 }
+            assert n < 1000 && (look == LOOK_BEST || j.own_n == 0 && j.own_ids.len() == 0)
+            let lines: u64 = 0
+            for q in a.stroke_blocks(j, set, a.export_area(set), a.doc.w, a.doc.h) { for l in (std.bytes.Bytes.from_vec(inflated(q)).to_str() ?? "").split("\n") { if l.starts_with("1 (Drawslop ") || l == "S" { lines += 1 } } }
+            assert lines == 6
+        }
+    }
+}
+priv fn some_lines(n: u64) -> App needs { Host } {
+    let a = App {}
+    a.presets = presets()
+    a.sync_dirty()
+    a.reset()
+    for i in 0..n { let _ = a.add(Shape { paths: [Path { a: [corner_at(pt(100.0, 60.0 + i.to_f32() * 8.0)), corner_at(pt(500.0, 60.0 + i.to_f32() * 8.0))] }], brush: Brush { size: 6.0 } }) }
+    a
+}
+test "Cancel works while the file is being written, and what was made is let go" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = some_lines(60)
+        let set = ExportSet { kind: OUT_AI, paper: false, look: LOOK_QUICK }
+        a.pens = a.pens_begin(set)
+        let j = std.mem.replace(mut a.pens, StrokeJob {})
+        while a.pens_step(mut j) {}
+        j.on = false
+        a.pens = move j
+        let z = a.export_area(set)
+        a.job = SvgJob { on: true, last: true, pdf: true, live: true, set: set, x: z.x, y: z.y, w: z.w, h: z.h }
+        let was: f32 = 0.0
+        for _ in 0..12u64 {
+            assert a.write_bit()
+            let now = a.export_part()
+            // The bar goes on, never back.
+            assert now >= was && now <= 1.0
+            was = now
+        }
+        assert was > 0.9 && was < 1.0 && a.writing.w.n + a.writing.w.o.len() > 0
+        assert a.svg_event(Ev { kind: 5, key: 27 })
+        assert !a.job.on && a.writing.n == 0 && a.writing.w.o.len() == 0 && a.pens.kinds.len() == 0 && a.pens.mixed.len() == 0
+    }
+}
+test "no piece of the writing holds more than a few strokes" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = some_lines(200)
+        let set = ExportSet { kind: OUT_AI, paper: false, look: LOOK_QUICK }
+        let j = a.pens_begin(set)
+        while a.pens_step(mut j) {}
+        let q = a.writing_of(set, a.export_area(set))
+        let n: u64 = 0
+        while a.writing_step(mut q, j, a.doc.w, a.doc.h) { n += 1 }
+        assert n >= 200 / FEW_STROKES
+    }
+}
+test "how long it takes is said in round words, rounded up" {
+    assert told_time(3.0) == "About 10 seconds" && told_time(41.0) == "About 50 seconds" && told_time(52.0) == "About 1 minute"
+    assert told_time(61.0) == "About 1.5 minutes" && told_time(119.0) == "About 2 minutes" && told_time(121.0) == "About 2.5 minutes"
+    assert told_time(301.0) == "About 6 minutes"
+}
+test "the best look takes longer than quick, a tablet longer than a computer, and hidden layers nothing" {
+    provide { Host, std.sys.Host } {
+        let a = some_lines(100)
+        let quick = ExportSet { kind: OUT_AI, look: LOOK_QUICK }
+        let best = ExportSet { kind: OUT_AI, look: LOOK_BEST }
+        assert a.strokes_time(best, true) > a.strokes_time(quick, true) + 30.0 && a.strokes_time(quick, true) > a.strokes_time(quick, false) * 7.0
+        a.doc.layers[a.cur].visible = false
+        assert a.strokes_time(best, true) == 2.0
+    }
+}
+test "somebody who wants to stop is heard between two portions of work, and nothing is painted after that" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = some_lines(12)
+        a.job = SvgJob { on: true, set: ExportSet { kind: OUT_AI, look: LOOK_QUICK }, stop: Zone { x: 10.0, y: 20.0, w: 100.0, h: 44.0 } }
+        assert a.stops(Ev { kind: 1, x: 50.0, y: 40.0 }) && !a.stops(Ev { kind: 1, x: 5.0, y: 40.0 }) && a.stops(Ev { kind: 5, key: 27 }) && !a.stops(Ev { kind: 5, key: 13 })
+        a.job.stopped = true
+        let n = a.pool.len()
+        let end = a.end
+        let v: Vec<Asked> = []
+        for i in 0..5u64 { v.push(Asked { s: a.pool[a.doc.layers[a.cur].items[i]].sh.clone(), lo: pt(50.0, 0.0), hi: pt(550.0, 300.0) }) }
+        let z = a.samples(v)
+        assert z.len() == 5 && a.pool.len() == n && a.end == end
+        for e in z { assert e.is_none() }
+    }
+}
+test "strokes that are painted for an export leave the places undo gave back alone" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = some_lines(12)
+        let items = a.doc.layers[a.cur].items.clone()
+        // Places nobody uses any more, in the middle of the pool.
+        let gone: Vec<u64> = [items[3], items[7]]
+        a.doc.layers[a.cur].items = [items[0], items[1]]
+        a.frees = gone.clone()
+        let n = a.pool.len()
+        let was = a.pool[items[3]].ver
+        let v: Vec<Asked> = []
+        for i in 0..5u64 { v.push(Asked { s: a.pool[items[i]].sh.clone(), lo: pt(50.0, 0.0), hi: pt(550.0, 300.0) }) }
+        let _ = a.samples(v)
+        assert a.pool.len() == n && a.frees == gone && a.pool[items[3]].ver == was
+        let _ = a.wiped_shot([items[0]], pt(50.0, 0.0), pt(550.0, 300.0), 1.0)
+        assert a.pool.len() == n && a.frees == gone && a.pool[items[3]].ver == was
+    }
+}
+test "the panel can be drawn anew without the rest of the interface" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = some_lines(3)
+        a.w = 1400.0
+        a.h = 1000.0
+        a.dpi = 1.0
+        a.font = Vec.filled(4096, Glyph { adv: 6.0 })
+        a.job = SvgJob { on: true, bar: 0.2, set: ExportSet { kind: OUT_AI, look: LOOK_QUICK } }
+        a.build_ui()
+        let q = a.panel_at
+        assert q[1] > q[0] && q[3] > q[2] && q[1] <= a.ui.len()
+        let rest = a.ui.len() - (q[1] - q[0])
+        // Long ago; and a clock that went back counts as long ago too.
+        a.job.looked = 1.0e9
+        a.job.bar = 0.7
+        a.listens()
+        let w = a.panel_at
+        assert w[0] == q[0] && w[1] > w[0] && a.ui.len() - (w[1] - w[0]) == rest
+        let last = a.cmds[a.cmds.len() - 1]
+        assert last.start.to_u64() + last.count.to_u64() == a.ui.len()
+    }
+}

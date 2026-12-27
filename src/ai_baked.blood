@@ -1,0 +1,212 @@
+/// How strokes look in a mask. Illustrator does not draw brushes there when it opens the file, so their look is written next to their line. That is
+/// taken from the paint itself, not from the brush: softness, grain, pressure and everything left to chance are in it, whatever the brush does.
+/// The line under it is live: once it is changed, Illustrator draws it anew with its brush.
+namespace drawslop
+
+/// How many points the looks in all masks have together, and one of them at most.
+const LOOK_POINTS: f32 = 60000.0
+const LOOK_MOST: f32 = 4000.0
+/// The strokes that masks are made of: erasers, and the paint that strokes show on when its outline alone does not tell where it is.
+fn App.masking(a: App, j: StrokeJob) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for l in j.layers {
+        let items = a.with_hidden(l, j.hidden)
+        for i in 0..items.len() {
+            let s = a.pool[items[i]].sh.clone()
+            if rubs_out(s) && s.stroke && !out.contains(items[i]) { out.push(items[i]) }
+            if !s.atop || rubs_out(s) { continue }
+            let on: Vec<u64> = []
+            for k in 0..i { if a.meets(items[k], items[i]) { on.push(items[k]) } }
+            a.add_masking(on, mut out)
+        }
+        let below = l
+        while below > 0 && a.doc.layers[below].clip { below -= 1 }
+        if a.doc.layers[l].clip && below < l { a.add_masking(a.doc.layers[below].items, mut out) }
+    }
+    out
+}
+fn App.add_masking(a: App, on: Vec<u64>, mut out: Vec<u64>) {
+    if a.solid_cut(on).is_some() { return }
+    for i in on {
+        let s = a.pool[i].sh.clone()
+        if s.stroke && s.tex.is_empty() && s.burn.len() == 0 && !s.fill && !(s.atop && !rubs_out(s)) && !smears(s) && !out.contains(i) { out.push(i) }
+    }
+}
+/// What has to be painted for the look of one stroke by itself. .None when it needs none, or can not be seen. Outlines are made of it in baked_bits.
+fn App.baked_ask(a: App, id: u64) -> Option<Asked> {
+    let s = a.pool[id].sh.clone()
+    // A line of one strength with a crisp border is told better by itself.
+    if live_kind(s.brush, a.art) == LIVE_LINE && !inky(s.brush) { return .None }
+    let lo = a.pool[id].lo
+    let hi = a.pool[id].hi
+    let wide = fmax(hi.x - lo.x, hi.y - lo.y)
+    if wide <= 0.0 { return .None }
+    // Fine enough for the grain of a small brush, and no larger than it takes.
+    let k = clampf(1500.0 / wide, 0.05, clampf(90.0 / fmax(s.brush.size, 0.1), 1.5, 8.0))
+    .Some(if rubs_out(s) { Asked { s: Shape { atop: false, area: [], own: [], bit: false, ..s.clone() }, lo: lo, hi: hi, k: k } } else { Asked { items: true, ids: [id], lo: lo, hi: hi, k: k } })
+}
+fn baked_bits(z: Shot, most: u64) -> Vec<AiBit> { trace_bits(alpha_of(z), z.w, z.h, z.k, pt(z.x, z.y), most) }
+fn look_points(n: u64) -> u64 { clampf(LOOK_POINTS / fmax(n.to_f32(), 1.0), 400.0, LOOK_MOST).to_u64() }
+
+// ---- Erasers that went over one another
+/// From how many textured erasers in one mask on they are looked at together: what several of them left standing are thin lines and specks, that no
+/// trace of each of them alone would hold. What they took is then shared out again: each has its part of it for a look, and as those lie over each other
+/// they take away just what all did. So every eraser stays an object of its own: once it is moved, Illustrator draws it anew and its part is gone.
+const WIPES: u64 = 3
+/// How many points all of them have at most, however few they are, and one at least. A mask takes no more than it has to draw.
+const WIPE_MOST: f32 = 60000.0
+const WIPE_LEAST: f32 = 200.0
+/// The erasers of each mask that are to be traced together.
+fn App.wiped_sets(a: App, j: StrokeJob) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for l in j.layers { for e in a.mask_ends(a.doc.layers[l].items) {
+        let rough: Vec<u64> = []
+        for i in e.1 { if a.pool[i].sh.stroke && live_kind(a.pool[i].sh.brush, a.art) != LIVE_LINE { rough.push(i) } }
+        if rough.len() < WIPES { continue }
+        // Those that lie apart are told well enough one by one.
+        let met: u64 = 0
+        for i in 0..rough.len() { for k in 0..i { if a.meets(rough[i], rough[k]) {
+            met += 1
+            break
+        } } }
+        if met + 1 >= WIPES { out.push(e.1.clone()) }
+    } }
+    out
+}
+/// What these erasers take away of solid paint, all of them together, within this box.
+fn App.wiped_shot(mut a: App, ids: Vec<u64>, lo: P, hi: P, k: f32) -> Option<Shot> needs { Host } {
+    let n = a.pool.len()
+    let end = a.end
+    let rooms = a.rooms.clone()
+    let rim = pt(9.0 / k, 9.0 / k)
+    let frees = std.mem.replace(mut a.frees, [])
+    let all: Vec<u64> = [a.alloc(Shape { paths: [poly_path(corners4(lo.sub(rim), hi.add(rim)))], fill: true, stroke: false })]
+    for i in ids { all.push(i) }
+    Host.shapes(a.table)
+    let z = a.shot(all, lo, hi, k, false)
+    a.pool.truncate(n)
+    a.frees = move frees
+    a.end = end
+    a.rooms = move rooms
+    if z.bad || z.w == 0 || z.h == 0 { return .None }
+    for q in 0..z.px.len() / 4 { z.px[q * 4 + 3] = 255 - z.px[q * 4 + 3] }
+    .Some(move z)
+}
+/// What one eraser takes by itself: a part of the picture of all, from x, y on.
+struct Rub { id: u64 = 0, x: u64 = 0, y: u64 = 0, w: u64 = 0, h: u64 = 0, a: Vec<u8> = [] }
+/// The part each of them has in what they took together. At every place the two that took most there have one, or only the first when the second took far
+/// less: more of them would draw the same specks over and over. Two have equal parts, so that both laid over each other are the whole. Who took most is
+/// told over `near` pixels around, or it would change from bristle to bristle.
+fn rub_shares(all: Vec<u8>, w: u64, h: u64, v: Vec<Rub>, near: u64) -> Vec<Vec<u8>> {
+    let first: Vec<u8> = Vec.filled(w * h, 0)
+    let next: Vec<u8> = Vec.filled(w * h, 0)
+    let who: Vec<u32> = Vec.filled(w * h, 0)
+    let then: Vec<u32> = Vec.filled(w * h, 0)
+    for n in 0..v.len() {
+        let r = v[n]
+        let soft = blurred(r.a, r.w, r.h, near)
+        for y in 0..r.h { for x in 0..r.w {
+            if r.y + y >= h || r.x + x >= w { continue }
+            let i = (r.y + y) * w + r.x + x
+            let q = clampf(soft[y * r.w + x] + 0.5, 0.0, 255.0).to_u8()
+            if q < 4 { continue }
+            if q > first[i] {
+                next[i] = first[i]
+                then[i] = who[i]
+                first[i] = q
+                who[i] = (n + 1).to_u32()
+            } else { if q > next[i] {
+                next[i] = q
+                then[i] = (n + 1).to_u32()
+            } }
+        } }
+    }
+    let half: Vec<u8> = []
+    for e in 0..256u64 { half.push(((1.0 - std.f32.sqrt(1.0 - e.to_f32() / 255.0)) * 255.0 + 0.5).to_u8()) }
+    let out: Vec<Vec<u8>> = []
+    for n in 0..v.len() {
+        let r = v[n]
+        let me = (n + 1).to_u32()
+        let m: Vec<u8> = Vec.filled(r.w * r.h, 0)
+        for y in 0..r.h { for x in 0..r.w {
+            if r.y + y >= h || r.x + x >= w { continue }
+            let i = (r.y + y) * w + r.x + x
+            let two = next[i].to_u64() * 5 >= first[i].to_u64() * 2 && next[i] > 0
+            if who[i] == me || two && then[i] == me { m[y * r.w + x] = if two { half[all[i].to_u64()] } else { all[i] } }
+        } }
+        out.push(move m)
+    }
+    out
+}
+/// The next set of them; false when all are done.
+fn App.wipe_step(mut a: App, mut j: StrokeJob) -> bool needs { Host, std.tasks.Tasks } {
+    if j.wipe_at >= j.wipes.len() { return false }
+    let ids = j.wipes[j.wipe_at].clone()
+    j.wipe_at += 1
+    let lo = a.pool[ids[0]].lo
+    let hi = a.pool[ids[0]].hi
+    for i in ids {
+        lo = pt(fmin(lo.x, a.pool[i].lo.x), fmin(lo.y, a.pool[i].lo.y))
+        hi = pt(fmax(hi.x, a.pool[i].hi.x), fmax(hi.y, a.pool[i].hi.y))
+    }
+    let wide = fmax(hi.x - lo.x, hi.y - lo.y)
+    let k = clampf(2600.0 / fmax(wide, 0.01), 0.05, 3.0)
+    let seen = if wide > 0.0 { a.wiped_shot(ids, lo, hi, k) } else { Option<Shot>.None }
+    let v: Vec<Rub> = []
+    if seen is .Some(z) { for i in ids {
+        // On the same pixels as the picture of all.
+        let x = clampf(std.f32.floor((a.pool[i].lo.x - z.x) * k), 0.0, z.w.to_f32()).to_u64()
+        let y = clampf(std.f32.floor((a.pool[i].lo.y - z.y) * k), 0.0, z.h.to_f32()).to_u64()
+        let to = pt(fmin(std.f32.ceil((a.pool[i].hi.x - z.x) * k), z.w.to_f32()), fmin(std.f32.ceil((a.pool[i].hi.y - z.y) * k), z.h.to_f32()))
+        if to.x <= x.to_f32() || to.y <= y.to_f32() { continue }
+        let from = pt(z.x + x.to_f32() / k, z.y + y.to_f32() / k)
+        if a.wiped_shot([i], from, pt(z.x + to.x / k, z.y + to.y / k), k) is .Some(e) { v.push(Rub { id: i, x: x, y: y, w: e.w, h: e.h, a: alpha_of(e) }) }
+    } }
+    let .Some(z) = seen else { return j.wiped_alone(ids) }
+    if v.len() == 0 { return j.wiped_alone(ids) }
+    // Over about a sixth of the width of a brush.
+    let size: f32 = 0.0
+    for i in ids { size = fmax(size, a.pool[i].sh.brush.size) }
+    let parts = rub_shares(alpha_of(z), z.w, z.h, v, clampf(size * k / 6.0, 2.0, 40.0).to_u64())
+    // Points go by how much there is to draw: flat parts take none, however large they are.
+    let much: Vec<f32> = []
+    let all: f32 = 0.0
+    for m in parts {
+        let n: f32 = 0.0
+        for i in 1..m.len() { if m[i] > 5 || m[i - 1] > 5 { n += 0.02 + clampf(std.f32.abs(m[i].to_f32() - m[i - 1].to_f32()) / 40.0, 0.0, 1.0) } }
+        much.push(n)
+        all += n
+    }
+    let work: Vec<u64> = []
+    for i in 0..v.len() { work.push(i) }
+    let may: Vec<f32> = []
+    for e in much { may.push(fmax(WIPE_MOST * e / fmax(all, 1.0), WIPE_LEAST)) }
+    let made = std.tasks.par_map_dynamic(work, 1, { i => rub_traced(parts[i], v[i], z, k, may[i]) })
+    // What some did not need is for those that had too little.
+    let left = WIPE_MOST
+    let want: f32 = 0.0
+    let short: Vec<u64> = []
+    for i in 0..made.len() {
+        let n = anchors_of(made[i]).to_f32()
+        left -= n
+        if n > may[i] * 0.6 {
+            short.push(i)
+            want += much[i]
+        }
+    }
+    if short.len() > 0 && left > WIPE_MOST * 0.1 {
+        for i in short { may[i] = anchors_of(made[i]).to_f32() + left * much[i] / fmax(want, 1.0) }
+        let more = std.tasks.par_map_dynamic(short, 1, { i => rub_traced(parts[i], v[i], z, k, may[i]) })
+        for n in 0..short.len() { if anchors_of(more[n]) > anchors_of(made[short[n]]) { made[short[n]] = more[n].clone() } }
+    }
+    // A line with a crisp border is told better by itself; its share is whole anyway.
+    for i in 0..v.len() { if live_kind(a.pool[v[i].id].sh.brush, a.art) != LIVE_LINE { j.looks.insert(v[i].id, made[i].clone()) } }
+    true
+}
+/// The outlines of the part one of them has.
+fn rub_traced(m: Vec<u8>, r: Rub, z: Shot, k: f32, most: f32) -> Vec<AiBit> { trace_bits(m, r.w, r.h, k, pt(z.x + r.x.to_f32() / k, z.y + r.y.to_f32() / k), most.to_u64()) }
+/// They could not be looked at together: then one by one, as others.
+fn StrokeJob.wiped_alone(mut j: StrokeJob, ids: Vec<u64>) -> bool {
+    for i in ids { if !j.bake.contains(i) { j.bake.push(i) } }
+    true
+}

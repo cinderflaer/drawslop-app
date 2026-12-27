@@ -1,0 +1,1397 @@
+/// The interface: toolbar, taskbar, sliders, panels and canvas overlays.
+namespace drawslop
+
+priv const TOOLS: [str; 10] = [I_BRUSH, I_ERASER, I_PEN, I_SELECT, I_NODE, I_WIDTH, I_FILL, I_SHAPE, I_CUT, I_PICK]
+
+fn tool_at(i: u64) -> Tool {
+    match i {
+        0 => .Brush
+        1 => .Eraser
+        2 => .Pen
+        3 => .Select
+        4 => .Node
+        5 => .Width
+        6 => .Fill
+        7 => .Shape
+        8 => .Cut
+        _ => .Pick
+    }
+}
+priv fn toggle_pop(mut a: App, p: Pop) { a.pop = if a.pop == p { .None } else { p } }
+
+priv fn toolbar(mut a: App) needs { Host, std.sys.Fs } {
+    let d = a.dpi
+    let t = a.theme()
+    let h = a.top()
+    a.zone(0.0, 0.0, a.w, h)
+    a.box(-4.0, -4.0, a.w + 8.0, h + 4.0, 0.0, t.bar)
+    a.box(0.0, h - 1.0, a.w, 1.0, 0.0, t.line)
+    let y = 26.0 * d
+    let b = 40.0 * d
+    if a.icon_btn(4, I_FULL, a.w - 26.0 * d, y, b, false, true) { a.full_screen() }
+    if a.icon_btn(5, I_SHARE, a.w - 72.0 * d, y, b, a.pop == .File, true) { toggle_pop(mut a, .File) }
+    if a.icon_btn(1, I_HOME, 30.0 * d, y, b, false, true) { a.go_home() }
+    let cu = a.undo.len() > 0 || a.pen_live
+    let cr = a.redo.len() > 0
+    if a.icon_btn(2, I_UNDO, 84.0 * d, y, b, false, cu) { a.do_undo() }
+    if a.icon_btn(3, I_REDO, 128.0 * d, y, b, false, cr) { a.do_redo() }
+    let step = 46.0 * d
+    // A narrow window has the tools and colours in a row of their own.
+    if a.two_rows() { y = 72.0 * d }
+    let x0 = fmax(a.w * 0.5 - step * 5.0, (if a.two_rows() { 30.0 } else { 172.0 }) * d)
+    for i in 0..10u64 {
+        let k = tool_at(i)
+        let cx = x0 + i.to_f32() * step
+        if a.icon_btn(10 + i, TOOLS[i], cx, y, b, a.tool == k, true) {
+            if a.pen_live { a.finish_pen(false) }
+            let again = a.tool == k
+            a.tool = k
+            if k != .Select && k != .Node && k != .Width && k != .Eraser { a.sel.clear() }
+            if !again { a.only.clear() }
+            a.tying = false
+            if k != .Select && k != .Eraser { a.within = .None }
+            a.nodes.clear()
+            let p = match k {
+                .Brush => Pop.Brushes
+                .Eraser => Pop.Erase
+                .Shape => Pop.Shapes
+                .Fill => Pop.Fill
+                _ => Pop.None
+            }
+            if again { toggle_pop(mut a, p) } else { a.pop = .None }
+            if k == .Eraser && !again { a.tell_eraser() }
+        }
+        if i == 0 || i == 1 || i == 6 || i == 7 {
+            let c = if a.tool == k { rgb(0xffffff) } else { t.dim }
+            let e = pt(cx + 16.0 * d, y + 16.0 * d)
+            a.line(e.sub(pt(4.0 * d, 0.0)), e.sub(pt(0.0, 4.0 * d)), 1.6 * d, c)
+        }
+    }
+    a.colour_dots(x0 + 10.0 * step + 8.0 * d, y)
+    // In a narrow window the bar is full, and the help button goes to the side bar.
+    let hm = if a.w > 815.0 * d { pt(a.w - 118.0 * d, y) } else { pt(a.w - 26.0 * d, a.h - 102.0 * d) }
+    a.tell.home = Zone { x: hm.x - b * 0.5, y: hm.y - b * 0.5, w: b, h: b }
+    if a.icon_btn(T_HELP, I_HELP, hm.x, hm.y, b, a.help, true) { a.set_help(true) }
+}
+priv fn taskbar(mut a: App) {
+    let d = a.dpi
+    let t = a.theme()
+    let w = 52.0 * d
+    let x = a.w - w
+    let top = a.top()
+    a.zone(x, top, w, a.h - top)
+    a.box(x, top, w + 4.0, a.h - top + 4.0, 0.0, t.bar)
+    a.box(x, top, 1.0, a.h - top, 0.0, t.line)
+    let cx = x + w * 0.5
+    let b = 40.0 * d
+    let y = top + 30.0 * d
+    if a.icon_btn(40, I_LAYERS, cx, y, b, a.pop == .Layers || a.pop == .Blend || a.pop == .Grain, true) { a.pop = if a.pop == .Layers || a.pop == .Blend || a.pop == .Grain { .None } else { .Layers } }
+    if a.icon_btn(41, I_STUDIO, cx, y + 46.0 * d, b, a.studio, true) { a.studio = !a.studio }
+    if a.icon_btn(42, I_GRID, cx, y + 92.0 * d, b, a.pop == .Canvas || a.pop == .Size, true) { a.pop = if a.pop == .Canvas || a.pop == .Size { .None } else { .Canvas } }
+    a.box(x + 14.0 * d, y + 120.0 * d, w - 28.0 * d, 1.0, 0.0, t.line)
+    if a.icon_btn(43, I_PLUS, cx, y + 150.0 * d, b, false, true) {
+        a.mark()
+        a.new_layer("Layer ${a.doc.layers.len() + 1}")
+    }
+    let vis = a.doc.layers[a.cur].visible
+    if a.icon_btn(44, if vis { I_EYE } else { I_EYE_OFF }, cx, y + 196.0 * d, b, false, true) {
+        a.mark()
+        a.doc.layers[a.cur].visible = !vis
+        a.touch()
+    }
+    let clip = a.doc.layers[a.cur].clip
+    if a.icon_btn(45, I_CLIP, cx, y + 242.0 * d, b, clip, a.cur > 0) {
+        a.mark()
+        a.doc.layers[a.cur].clip = !clip
+        a.touch()
+    }
+    a.box(x + 14.0 * d, y + 275.0 * d, w - 28.0 * d, 1.0, 0.0, t.line)
+    if a.icon_btn(48, I_PHOTO, cx, y + 308.0 * d, b, a.pop == .Photo, true) { toggle_pop(mut a, .Photo) }
+    if a.icon_btn(49, if a.still { I_LOCK } else { I_OPEN }, cx, y + 354.0 * d, b, a.still, true) {
+        a.still = !a.still
+        a.say(if a.still { "Canvas locked: your hand can't move it. Tap the lock again to move it" } else { "Canvas free: fingers move, zoom and turn it again" })
+    }
+    let z = "${std.f32.round(a.zoom / a.dpi * 100.0).to_i64()}%"
+    a.text_mid(3, cx, a.h - 22.0 * d, z, t.dim)
+    let hit = a.tap(46, x, a.h - 36.0 * d, w, 36.0 * d)
+    if a.icon_btn(47, I_ZOOM, cx, a.h - 56.0 * d, b, a.nav, true) || hit {
+        a.nav = !a.nav
+        a.nav_new = true
+    }
+}
+/// The whole canvas in a small window: drag to move around, slide to zoom.
+priv fn navigator(mut a: App) {
+    let d = a.dpi
+    let t = a.theme()
+    let w = 300.0 * d
+    let mw = w - 28.0 * d
+    let mh = mw * a.doc.h / a.doc.w
+    let most = fmin(230.0 * d, a.h - 260.0 * d - a.bar_room() - (a.top() - 52.0 * d))
+    if mh > most {
+        mw = mw * most / mh
+        mh = most
+    }
+    let h = mh + 128.0 * d
+    let x = a.right_x(w)
+    let y = a.h - h - 12.0 * d - a.bar_room()
+    a.panel(x, y, w, h)
+    let o = pt(x + (w - mw) * 0.5, y + 14.0 * d)
+    // Turned the way the canvas is turned, and as large as then fits.
+    let cs_ = std.f32.cos(a.rot)
+    let sn_ = std.f32.sin(a.rot)
+    let ac = std.f32.abs(cs_)
+    let as_ = std.f32.abs(sn_)
+    let k = fmin(mw / (a.doc.w * ac + a.doc.h * as_), mh / (a.doc.w * as_ + a.doc.h * ac))
+    let mid = pt(o.x + mw * 0.5, o.y + mh * 0.5)
+    let dc = a.doc.middle()
+    let map = Mat { a: cs_ * k, b: sn_ * k, c: 0.0 - sn_ * k, d: cs_ * k, e: mid.x - (cs_ * dc.x - sn_ * dc.y) * k, f: mid.y - (sn_ * dc.x + cs_ * dc.y) * k }
+    if std.f32.abs(a.nav_w - mw * 2.0) > 0.5 {
+        a.nav_w = mw * 2.0
+        a.nav_new = true
+    }
+    let c = pt(a.w * 0.5, a.h * 0.5)
+    let cs: [P; 4] = [pt(0.0, 0.0), pt(a.w, 0.0), pt(a.w, a.h), pt(0.0, a.h)]
+    if a.grabs(950, o.x, o.y, mw, mh, "") {
+        a.hot = 950
+        // Grab the frame where it was touched; a touch outside it jumps there.
+        let q: Vec<P> = []
+        for e in cs { q.push(map.apply(a.world(e))) }
+        a.nav_grab = if inside(q, a.mouse) { map.apply(a.world(c)).sub(a.mouse) } else { pt(0.0, 0.0) }
+    }
+    if a.hot == 950 && a.down {
+        let r = a.mouse.add(a.nav_grab).sub(mid).mul(1.0 / k)
+        let g = pt(dc.x + r.x * cs_ + r.y * sn_, dc.y + r.y * cs_ - r.x * sn_)
+        a.pan = a.pan.add(c.sub(a.screen(pt(clampf(g.x, a.doc.x, a.doc.x + a.doc.w), clampf(g.y, a.doc.y, a.doc.y + a.doc.h)))))
+        a.view_new = true
+        a.busy = true
+    }
+    a.nav_image(map)
+    a.clip_to(o.x, o.y, mw, mh)
+    let q: Vec<P> = []
+    for e in cs { q.push(map.apply(a.world(e))) }
+    let rim = [a.doc.corner(), pt(a.doc.x + a.doc.w, a.doc.y), a.doc.far(), pt(a.doc.x, a.doc.y + a.doc.h)]
+    for i in 0..4u64 { a.line(map.apply(rim[i]), map.apply(rim[(i + 1) % 4]), 1.0 * d, t.line) }
+    for i in 0..4u64 { a.line(q[i], q[(i + 1) % 4], 4.0 * d, rgb(0xffffff).fade(0.7)) }
+    for i in 0..4u64 { a.line(q[i], q[(i + 1) % 4], 2.0 * d, t.on) }
+    a.clip_off()
+    let sy = o.y + mh + 10.0 * d
+    let v = std.f32.log2(a.zoom / d)
+    if a.icon_btn(951, I_LESS, x + 26.0 * d, sy + 28.0 * d, 36.0 * d, false, true) { a.zoom_at(c, 0.8) }
+    if a.icon_btn(952, I_PLUS, x + w - 26.0 * d, sy + 28.0 * d, 36.0 * d, false, true) { a.zoom_at(c, 1.25) }
+    let n = a.slider(953, x + 58.0 * d, sy, w - 116.0 * d, "Zoom", v, -4.4, 5.0, 1.0, 4)
+    if n != v { a.zoom_at(c, std.f32.pow(2.0, n - v)) }
+    let bw = (w - 36.0 * d) / 3.0
+    let by = sy + 58.0 * d
+    if a.btn(954, x + 14.0 * d, by, bw, 34.0 * d, "Fit", false) { a.fit_view() }
+    if a.btn(955, x + 18.0 * d + bw, by, bw, 34.0 * d, "100%", false) { a.zoom_at(c, d / a.zoom) }
+    if a.btn(956, x + 22.0 * d + bw * 2.0, by, bw, 34.0 * d, "Straighten", false) { a.turn_view(c, 0.0 - a.rot) }
+}
+/// Procreate-style size and opacity sliders within thumb reach.
+priv fn sidebar(mut a: App) needs { std.sys.Fs } {
+    let d = a.dpi
+    let t = a.theme()
+    let w = 40.0 * d
+    let x = 10.0 * d
+    // Between the bar at the top, with the switch for painting inside, and the corner circle.
+    let room = a.h - a.top() - 196.0 * d
+    let len = clampf(fmin(a.h * 0.24, (room - 80.0 * d) * 0.5), 60.0 * d, 210.0 * d)
+    let h = len * 2.0 + 80.0 * d
+    let y = fmax((a.h - h) * 0.46 + 10.0 * d, a.top() + 118.0 * d)
+    let erase = (a.tool == .Eraser || a.tmp_erase || (a.circle && a.tool == .Brush)) && !a.own_eraser()
+    if !erase && (a.tool == .Brush || a.tool == .Shape) { a.inside_switch(x, y, w) }
+    a.zone(x, y, w, h)
+    a.shadow(x, y, w, h, 12.0 * d)
+    a.box(x, y, w, h, 12.0 * d, t.panel)
+    a.ring(x, y, w, h, 12.0 * d, t.line)
+    for k in 0..2u64 {
+        let ty = y + 16.0 * d + k.to_f32() * (len + 48.0 * d)
+        let size = if erase { a.eraser } else { a.brush.size }
+        let v = if k == 0 { std.f32.pow(clampf((size - 0.5) / (SIZE_MAX - 0.5), 0.0, 1.0), 1.0 / SIZE_CURVE) } else { if erase { if a.cuts() { 1.0 } else { a.erase_op } } else { a.brush.opacity } }
+        // Cutting is all or nothing: its second slider rests.
+        let rests = k == 1 && erase && a.cuts()
+        if a.grabs(50 + k, x, ty - 8.0 * d, w, len + 16.0 * d, "") { a.hot = 50 + k }
+        a.bare(50 + k)
+        if rests && a.hot == 51 && a.press { a.no_half() }
+        let on = a.hot == 50 + k && a.down && !rests
+        if on {
+            v = clampf(1.0 - (a.mouse.y - ty) / len, 0.0, 1.0)
+            if k == 0 {
+                let s = 0.5 + (SIZE_MAX - 0.5) * std.f32.pow(v, SIZE_CURVE)
+                if erase { a.eraser = s } else { a.brush.size = s }
+            } else { if erase {
+                if !a.cuts() { a.erase_op = fmax(v, 0.02) }
+            } else { a.brush.opacity = fmax(v, 0.02) } }
+        }
+        a.box(x + w * 0.5 - 2.0 * d, ty, 4.0 * d, len, 2.0 * d, t.field.mix(t.ink, 0.1))
+        let ky = ty + (1.0 - v) * len
+        a.box(x + 7.0 * d, ky - 8.0 * d, w - 14.0 * d, 16.0 * d, 6.0 * d, if rests { t.field.mix(t.ink, 0.1) } else { if on { t.on } else { if a.light { t.dim } else { rgb(0xd9d9de) } } })
+        if on {
+            let label = if k == 0 { "${std.f32.round(if erase { a.eraser } else { a.brush.size }).to_i64()} px" } else { "${std.f32.round((if erase { a.erase_op } else { a.brush.opacity }) * 100.0).to_i64()}%" }
+            // The size itself shows over the canvas, see show_size.
+            let r = if k == 0 { 0.0 } else { 24.0 * d }
+            let bx = x + w + 14.0 * d
+            let bw = fmax(r * 2.0 + 28.0 * d, 76.0 * d)
+            let bh = r * 2.0 + (if k == 0 { 34.0 } else { 48.0 }) * d
+            a.shadow(bx, ky - bh * 0.5, bw, bh, 12.0 * d)
+            a.box(bx, ky - bh * 0.5, bw, bh, 12.0 * d, t.panel)
+            let mx = bx + bw * 0.5
+            if k == 1 {
+                a.dot(pt(mx, ky - 10.0 * d), r, if erase { t.ink.fade(a.erase_op) } else { a.col.fade(a.brush.opacity) })
+                a.ring(mx - r, ky - 10.0 * d - r, r * 2.0, r * 2.0, r, t.dim)
+            }
+            a.text_mid(1, mx, ky + bh * 0.5 - (if k == 0 { 17.0 } else { 15.0 }) * d, label, t.ink)
+        }
+    }
+    a.icon(I_PICK, x + w * 0.5, y + len + 40.0 * d, 17.0 * d, t.dim)
+    if a.tap(53, x, y + len + 28.0 * d, w, 22.0 * d) { a.tool = .Pick }
+    a.bare(53)
+}
+/// Fresco's touch shortcut: hold it for the tool's second function, or tap to lock it on.
+priv fn circle(mut a: App) {
+    let word = a.round_word()
+    if word.len() == 0 { return }
+    let d = a.dpi
+    let r = 25.0 * d
+    let c = a.circle_at()
+    a.zone(c.x - r, c.y - r, r * 2.0, r * 2.0)
+    a.mean(T_CIRCLE, c.x - r, c.y - r, r * 2.0, r * 2.0, word)
+    let white = rgb(0xffffff)
+    let on = a.theme().on
+    if a.circ_lock {
+        a.ring(c.x - r - 4.0 * d, c.y - r - 4.0 * d, r * 2.0 + 8.0 * d, r * 2.0 + 8.0 * d, r + 4.0 * d, on)
+        a.dot(c, r, on)
+        a.icon(I_LOCK, c.x, c.y - 9.0 * d, 13.0 * d, white)
+        a.text_mid(3, c.x, c.y + 7.0 * d, word, white)
+        return
+    }
+    if a.circ_trim && !a.circ_on {
+        // A clear blue ring, as in Fresco: the brush slices now.
+        a.dot(c, r + 2.0 * d, on)
+        a.dot(c, r - 3.5 * d, Col { r: 0.14, g: 0.14, b: 0.16 })
+        a.icon(I_CUT, c.x, c.y - 7.0 * d, 14.0 * d, white)
+        a.text_mid(3, c.x, c.y + 9.0 * d, "Trim", white)
+        return
+    }
+    a.dot(c, r, if a.circ_on { on.fade(0.85) } else { Col { r: 0.3, g: 0.3, b: 0.34, a: 0.8 } })
+    a.ring(c.x - r, c.y - r, r * 2.0, r * 2.0, r, white.fade(0.6))
+    a.text_mid(3, c.x, c.y, word, white)
+}
+
+priv fn layers(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    let d = a.dpi
+    let t = a.theme()
+    // Wider when a layer is open: its rows have more to show.
+    let some = false
+    for k in 0..a.doc.layers.len() { if a.is_open(k) { some = true } }
+    let w = (if some { 336.0 } else { 300.0 }) * d
+    if a.book.grab.len() > 0 { a.busy = true }
+    let n = a.doc.layers.len()
+    let rh = 62.0 * d
+    let half = a.cur < n && (a.has_clipped(a.cur) || a.doc.layers[a.cur].ghost)
+    let most = a.h - a.top() - (if half { 396.0 } else { 358.0 }) * d
+    // The bars for a selection stay free.
+    if some && a.bar_tall > 0.0 { most = fmax(most - fmax(a.bar_tall - 90.0 * d, 0.0), fmin(most, 190.0 * d)) }
+    a.book_begin(fmin(a.book.tall, most))
+    let list = fmin(a.book.tall, most)
+    let h = list + (if half { 288.0 } else { 250.0 }) * d
+    let x = a.right_x(w)
+    let y = a.top() + 10.0 * d
+    a.panel(x, y, w, h)
+    a.text(2, x + 18.0 * d, y + 28.0 * d, "Layers", t.ink)
+    if a.btn(398, x + w - 138.0 * d, y + 13.0 * d, 82.0 * d, 30.0 * d, "Print it", false) { let _ = a.print_it() }
+    if a.icon_btn(400, I_PLUS, x + w - 30.0 * d, y + 28.0 * d, 34.0 * d, false, true) {
+        a.mark()
+        a.new_layer("Layer ${n + 1}")
+    }
+    let ly = y + 52.0 * d
+    let turn = a.book.turn
+    let marks = a.marks
+    a.clip_to(x, ly, w, list)
+    a.from_all_of(x, y, w, ly - y + list)
+    let off = a.scroller(1, a.book.tall)
+    a.book.z = Zone { x: x, y: ly, w: w, h: list }
+    let rows = a.book.rows.clone()
+    for i in 0..rows.len() {
+        let l = rows[i].l
+        let ry = ly + rows[i].y - off
+        if ry > ly + list || ry + rh < ly { continue }
+        // Something above changed the drawing: the rest of the rows comes in the next frame.
+        if l >= a.doc.layers.len() || rows[i].to > a.doc.layers[l].items.len() { break }
+        if rows[i].kind > 0 {
+            a.book_row(i, x, ry, w)
+            if a.book.turn != turn || a.marks != marks { break }
+            continue
+        }
+        let on = a.cur == l
+        // With something picked inside the layer, only that is blue; the layer keeps a thin line.
+        let part = on && a.picked_inside()
+        let ix = if a.doc.layers[l].clip { 16.0 * d } else { 0.0 }
+        a.box(x + 10.0 * d + ix, ry + 3.0 * d, w - 20.0 * d - ix, rh - 6.0 * d, 10.0 * d, if on && !part { t.on } else { if a.over(x, ry, w, rh) { t.field } else { t.panel } })
+        // A small arrow opens the layer.
+        a.layer_fold(i, l, x + 6.0 * d + ix, ry, 30.0 * d, rh, if on && !part { rgb(0xffffff) } else { t.dim })
+        if part { a.ring(x + 10.0 * d + ix, ry + 3.0 * d, w - 20.0 * d - ix, rh - 6.0 * d, 10.0 * d, t.on.fade(0.6)) }
+        ix += 16.0 * d
+        a.thumb(l, x + 18.0 * d + ix, ry + 9.0 * d, 64.0 * d, rh - 18.0 * d)
+        let name = a.doc.layers[l].name.clone()
+        let ink = if on && !part { rgb(0xffffff) } else { t.ink }
+        a.text(1, x + 92.0 * d + ix, ry + rh * 0.5 - 8.0 * d, a.fitted(1, plain(name), w - (if on { 178.0 } else { 146.0 }) * d - ix), ink)
+        let sub = "${BLENDS[a.doc.layers[l].blend % 12]}  ${(a.doc.layers[l].opacity * 100.0).to_u64()}%"
+        if a.doc.layers[l].ghost { sub = "Hidden, still clips" }
+        a.text(3, x + 92.0 * d + ix, ry + rh * 0.5 + 9.0 * d, sub, ink.fade(0.7))
+        let ex = x + w - 32.0 * d
+        a.icon(if a.doc.layers[l].visible && !a.doc.layers[l].ghost { I_EYE } else { I_EYE_OFF }, ex, ry + rh * 0.5, 18.0 * d, ink.fade(if a.doc.layers[l].visible { 0.9 } else { 0.5 }))
+        if a.held(410 + l, ex - 18.0 * d, ry, 40.0 * d, rh, 450.0, 0.0) { a.solo(l) }
+        let eye = a.tap(410 + l, ex - 18.0 * d, ry, 40.0 * d, rh)
+        a.bare(410 + l)
+        if eye {
+            if a.hold_id == 410 + l && a.hold_n > 0 { continue }
+            a.mark()
+            a.doc.layers[l].visible = !a.doc.layers[l].visible
+            a.touch()
+        } else { if a.tap(480 + l, x + 20.0 * d + ix, ry, w - 70.0 * d - ix, rh) {
+            // Tapping the layer itself is about the whole layer again.
+            if a.picked_inside() {
+                a.sel.clear()
+                a.nodes.clear()
+                a.within = .None
+            }
+            a.only.clear()
+            a.cur = l
+            // Another layer has a mode of its own: the list belonged to the last one.
+            if a.pop == .Blend { a.pop = .Layers }
+            if a.twice(480 + l) { a.name_it(1, l) }
+        } }
+        a.reads(480 + l, name)
+        if on {
+            a.icon(I_NAME, ex - 38.0 * d, ry + rh * 0.5, 17.0 * d, ink.fade(0.9))
+            if a.tap(7200, ex - 58.0 * d, ry, 40.0 * d, rh) { a.name_it(1, l) }
+            a.bare(7200)
+        }
+    }
+    a.clip_off()
+    a.book_drag(x, ly - off, w, Zone { x: x, y: ly, w: w, h: list })
+    a.book_rest()
+    let c = a.cur
+    let by = ly + list + 8.0 * d
+    let v = a.doc.layers[c].opacity
+    let inner = a.picked_inside()
+    if inner {
+        let v = a.picked_solid()
+        let q = a.slider(3705, x + 18.0 * d, by, w - 36.0 * d, "Opacity of what you picked", v, 0.02, 1.0, 1.0, 0)
+        if q != v { a.fade_picked(q) }
+    } else {
+        let q = a.slider(401, x + 18.0 * d, by, w - 36.0 * d, "Opacity", v, 0.0, 1.0, 1.0, 0)
+        if q != v { a.doc.layers[c].opacity = q }
+    }
+    let bl = a.doc.layers[c].blend
+    let hw = (w - 42.0 * d) * 0.5
+    if a.btn(402, x + 18.0 * d, by + 50.0 * d, hw, 30.0 * d, "${if inner { "Layer: " } else { "" }}${BLENDS[bl % 12]}", false) { a.pop = if a.pop == .Blend { .Layers } else { .Blend } }
+    let gr = a.doc.layers[c].grain
+    if a.btn(409, x + 24.0 * d + hw, by + 50.0 * d, hw, 30.0 * d, if gr == 0 { if inner { "Layer: Grain" } else { "Grain" } } else { "Grain: ${INK_NAMES[(gr - 1) % 8]}" }, gr > 0) { a.pop = if a.pop == .Grain { .Layers } else { .Grain } }
+    // A layer others are clipped to can be hidden while its shape still counts.
+    if half {
+        if a.btn(3710, x + 18.0 * d, by + 88.0 * d, w - 36.0 * d, 30.0 * d, "Hide, still clip", a.doc.layers[c].ghost) { a.toggle_ghost(c) }
+        by += 38.0 * d
+    }
+    a.shift_row(x + 18.0 * d, by + 90.0 * d, w - 36.0 * d)
+    let c = a.cur
+    let iy = by + 154.0 * d
+    let s = (w - 36.0 * d) / 6.0
+    let ix = x + 18.0 * d + s * 0.5
+    let inner = a.picked_inside()
+    if a.icon_btn(403, I_UP, ix, iy, 34.0 * d, false, if inner { a.can_step(true) } else { c + 1 < n }) { if inner { a.step_picked(true) } else {
+        a.mark()
+        a.doc.layers.swap(c, c + 1)
+        a.cur = c + 1
+        a.touch()
+    } }
+    if a.icon_btn(404, I_DOWN, ix + s, iy, 34.0 * d, false, if inner { a.can_step(false) } else { c > 0 }) { if inner { a.step_picked(false) } else {
+        a.mark()
+        a.doc.layers.swap(c, c - 1)
+        a.cur = c - 1
+        a.touch()
+    } }
+    if a.icon_btn(405, I_COPY, ix + s * 2.0, iy, 34.0 * d, false, true) { if a.picked_inside() { a.duplicate_sel() } else {
+        a.mark()
+        let k = a.doc.layers[c].clone()
+        a.new_layer("${k.name} copy")
+        // Ids may be shared: the first edit to either copy gives it its own geometry.
+        a.doc.layers[a.cur].items = k.items.clone()
+        a.groups_again(a.cur, k.groups)
+        a.doc.layers[a.cur].blend = k.blend
+        a.doc.layers[a.cur].opacity = k.opacity
+        a.doc.layers[a.cur].clip = k.clip
+        a.doc.layers[a.cur].grain = k.grain
+        a.doc.layers[a.cur].grain_size = k.grain_size
+        a.doc.layers[a.cur].grain_ink = k.grain_ink
+        a.doc.layers[a.cur].run = k.run
+    } }
+    let lk = a.doc.layers[a.cur].locked
+    if a.icon_btn(406, if lk { I_LOCK } else { I_OPEN }, ix + s * 3.0, iy, 34.0 * d, lk, true) { if a.picked_inside() { a.put_picked_by(false) } else { a.doc.layers[a.cur].locked = !lk } }
+    if inner { if a.icon_btn(3706, I_EYE_OFF, ix + s * 4.0, iy, 34.0 * d, false, true) && a.picked_inside() { a.put_picked_by(true) } } else {
+    if a.icon_btn(407, I_JOIN, ix + s * 4.0, iy, 34.0 * d, false, c > 0) {
+        let own = a.doc.layers[c].blend != 0 || a.doc.layers[c].opacity < 0.999 || a.doc.layers[c].clip || a.doc.layers[c].grain != a.doc.layers[c - 1].grain || a.burnt(c)
+        if own && a.now - a.warned > 6000.0 {
+            a.warned = a.now
+            a.say("This layer blends or clips: merging changes the look. Tap again to merge")
+            return
+        }
+        a.warned = -100000.0
+        a.mark()
+        let up = a.doc.layers[c].items.clone()
+        for i in up { a.doc.layers[c - 1].items.push(i) }
+        for g in a.doc.layers[c].groups.clone() { a.doc.layers[c - 1].groups.push(g.clone()) }
+        let _ = a.doc.layers.remove(c) ?? Layer {}
+        a.cur = c - 1
+        if a.pop != .None { a.pop = .Layers }
+        a.touch()
+        a.say("Merged down")
+    } }
+    if a.icon_btn(408, I_TRASH, ix + s * 5.0, iy, 34.0 * d, false, a.doc.layers.len() > 1 || a.picked_inside()) { if a.picked_inside() { a.delete_sel() } else {
+        a.mark()
+        let _ = a.doc.layers.remove(a.cur) ?? Layer {}
+        if a.cur > 0 { a.cur -= 1 }
+        a.pop = .Layers
+        a.sel.clear()
+        a.touch()
+    } }
+    if a.pop == .Grain {
+        a.level = 6
+        a.grain_menu(a.beside(x, 210.0 * d, w), by)
+    }
+    if a.pop == .Blend {
+        let bw = 150.0 * d
+        let bx = a.beside(x, bw, w)
+        let bh = 12.0 * 30.0 * d + 16.0 * d
+        let yy = fmax(fmin(by, a.h - bh - 12.0 * d), a.top() + 10.0 * d)
+        a.level = 6
+        a.panel(bx, yy, bw, bh)
+        for i in 0..12u64 {
+            let ry = yy + 8.0 * d + i.to_f32() * 30.0 * d
+            let on = i == a.doc.layers[a.cur].blend
+            if on || a.over(bx, ry, bw, 30.0 * d) { a.box(bx + 6.0 * d, ry, bw - 12.0 * d, 30.0 * d, 7.0 * d, if on { t.on } else { t.field }) }
+            a.text(0, bx + 16.0 * d, ry + 15.0 * d, BLENDS[i], if on { rgb(0xffffff) } else { t.ink })
+            if a.tap(560 + i, bx, ry, bw, 30.0 * d) {
+                if !on {
+                    a.mark()
+                    a.doc.layers[a.cur].blend = i
+                }
+                a.pop = .Layers
+            }
+        }
+    }
+}
+priv fn row_btn(mut a: App, id: u64, x: f32, y: f32, w: f32, s: str, key: str) -> bool {
+    let d = a.dpi
+    let t = a.theme()
+    if a.over(x, y, w, 36.0 * d) { a.box(x, y, w, 36.0 * d, 8.0 * d, t.field) }
+    a.text(0, x + 12.0 * d, y + 18.0 * d, s, t.ink)
+    let kw = a.text_w(3, key)
+    a.text(3, x + w - kw - 12.0 * d, y + 18.0 * d, key, t.dim)
+    let hit = a.tap(id, x, y, w, 36.0 * d)
+    a.reads(id, s)
+    hit
+}
+priv fn file_menu(mut a: App) needs { Host, std.sys.Fs } {
+    let d = a.dpi
+    let t = a.theme()
+    let w = 270.0 * d
+    let x = fmax(10.0 * d, a.w - 62.0 * d - w - a.studio_w())
+    let top = a.top() + 8.0 * d
+    let y = a.tall_panel(x, top, w, 292.0 * d)
+    let ix = x + 8.0 * d
+    let iw = w - 16.0 * d
+    let k = 36.0 * d
+    let q = y + 8.0 * d
+    let hit = false
+    if row_btn(mut a, 602, ix, q, iw, "Save", "Ctrl S") {
+        a.save(false)
+        hit = true
+    }
+    if row_btn(mut a, 603, ix, q + k, iw, "Save as...", "Ctrl Shift S") {
+        a.save(true)
+        hit = true
+    }
+    a.box(ix + 12.0 * d, q + k * 2.0 + 6.0 * d, iw - 24.0 * d, 1.0, 0.0, t.line)
+    let z = q + k * 2.0 + 12.0 * d
+    if row_btn(mut a, 604, ix, z, iw, "Place SVG artwork...", "") {
+        a.place_svg()
+        hit = true
+    }
+    if row_btn(mut a, 605, ix, z + k, iw, "Export or share...", "") {
+        a.pop = .Export
+        return
+    }
+    a.box(ix + 12.0 * d, z + k * 2.0 + 6.0 * d, iw - 24.0 * d, 1.0, 0.0, t.line)
+    let s = z + k * 2.0 + 12.0 * d
+    if a.switch(607, ix + 12.0 * d, s, iw - 24.0 * d, "Light interface", a.light) { a.light = !a.light }
+    if a.switch(608, ix + 12.0 * d, s + 36.0 * d, iw - 24.0 * d, "Draw with finger", a.finger) { a.finger = !a.finger }
+    a.text(3, ix + 12.0 * d, s + 88.0 * d, "Tab hides the interface", t.dim)
+    if hit { a.pop = .None }
+}
+/// The reference photo beside the drawing: drag it anywhere, pull its corner to resize.
+priv fn photo_window(mut a: App) {
+    let d = a.dpi
+    let t = a.theme()
+    let p = a.doc.photo.clone()
+    let most = fmin(a.w - 140.0 * d, (a.h - a.top() - 38.0 * d) * p.w / p.h)
+    let w = clampf(p.sw * d, fmin(120.0 * d, most), most)
+    let h = w * p.h / p.w
+    let x = clampf(p.sx * d, 60.0 * d, fmax(a.w - 60.0 * d - w, 60.0 * d))
+    let y = clampf(p.sy * d, a.top() + 8.0 * d, fmax(a.h - 12.0 * d - h, a.top() + 8.0 * d))
+    a.zone(x, y, w, h)
+    a.lids_new.push(Lid { z: Zone { x: x, y: y, w: w, h: h }, level: a.level })
+    a.shadow(x, y, w, h, 6.0 * d)
+    a.photo_image(x, y, w, h)
+    a.ring(x, y, w, h, 2.0 * d, t.line)
+    let c = 30.0 * d
+    a.line(pt(x + w - 16.0 * d, y + h - 5.0 * d), pt(x + w - 5.0 * d, y + h - 16.0 * d), 5.0 * d, Col { a: 0.55 })
+    a.line(pt(x + w - 16.0 * d, y + h - 5.0 * d), pt(x + w - 5.0 * d, y + h - 16.0 * d), 2.5 * d, rgb(0xffffff))
+    if a.grabs(7130, x, y, w, h, "") {
+        let edge = a.over(x + w - c, y + h - c, c, c)
+        a.hot = if edge { 7131 } else { 7130 }
+        a.grab = if edge { pt(x + w, y + h).sub(a.mouse) } else { pt(x, y).sub(a.mouse) }
+    }
+    if a.down && (a.hot == 7130 || a.hot == 7131) {
+        let q = a.mouse.add(a.grab)
+        if a.hot == 7130 {
+            a.doc.photo.sx = q.x / d
+            a.doc.photo.sy = q.y / d
+        } else {
+            a.doc.photo.sx = x / d
+            a.doc.photo.sy = y / d
+            a.doc.photo.sw = clampf(fmax(q.x - x, (q.y - y) * p.w / p.h), 120.0 * d, most) / d
+        }
+        a.changed = true
+        a.busy = true
+    }
+}
+priv fn photo_menu(mut a: App) needs { Host, std.sys.Fs } {
+    let d = a.dpi
+    let t = a.theme()
+    let w = 290.0 * d
+    let x = a.right_x(w)
+    let y = a.top() + 10.0 * d
+    let ix = x + 18.0 * d
+    let iw = w - 36.0 * d
+    let has = !a.doc.photo.file.is_empty()
+    let behind = has && a.doc.photo.how == 2
+    // While the photo is being placed, the whole canvas belongs to it.
+    if behind && a.photo_move { a.zone(0.0, 0.0, a.w, a.h) }
+    let h = (if behind { 334.0 } else { if has { 200.0 } else { 136.0 } }) * d
+    a.panel(x, y, w, h)
+    a.text(2, ix, y + 28.0 * d, "Reference photo", t.ink)
+    if !has {
+        a.text(3, ix, y + 58.0 * d, "Only for you: never in the export", t.dim)
+        if a.btn(7110, ix, y + 80.0 * d, iw, 38.0 * d, "Add a photo", true) { a.photo_ask = true }
+        return
+    }
+    let names: [str; 3] = ["Beside", "Behind", "Hidden"]
+    let on: [u64; 3] = [1, 2, 0]
+    let bw = iw / 3.0
+    for i in 0..3u64 { if a.btn(7111 + i, ix + i.to_f32() * bw, y + 54.0 * d, bw - 5.0 * d, 34.0 * d, names[i], a.doc.photo.how == on[i]) {
+        a.doc.photo.how = on[i]
+        a.photo_move = false
+        a.changed = true
+    } }
+    let z = y + 104.0 * d
+    if behind {
+        let op = a.slider(7115, ix, z, iw, "Strength", a.doc.photo.op, 0.05, 1.0, 1.0, 0)
+        let fit = fmin(a.doc.w / a.doc.photo.w, a.doc.h / a.doc.photo.h)
+        let k = a.slider(7116, ix, z + 50.0 * d, iw, "Size", a.doc.photo.k / fit, 0.1, 5.0, 2.0, 0) * fit
+        if op != a.doc.photo.op || k != a.doc.photo.k { a.changed = true }
+        a.doc.photo.op = op
+        a.doc.photo.k = k
+        let half = iw * 0.5
+        if a.btn(7117, ix, z + 104.0 * d, half - 4.0 * d, 34.0 * d, if a.photo_move { "Done moving" } else { "Move photo" }, a.photo_move) { a.photo_move = !a.photo_move }
+        if a.btn(7118, ix + half + 4.0 * d, z + 104.0 * d, half - 4.0 * d, 34.0 * d, "Fit canvas", false) { a.fit_photo() }
+        z += 150.0 * d
+    } else { a.text(3, ix, z + 6.0 * d, if a.doc.photo.how == 1 { "Drag it anywhere, pull its corner to resize" } else { "Pick Beside or Behind to show it" }, t.dim) }
+    let half = iw * 0.5
+    let by = y + h - 52.0 * d
+    if a.btn(7119, ix, by, half - 4.0 * d, 34.0 * d, "Replace", false) { a.photo_ask = true }
+    if a.btn(7120, ix + half + 4.0 * d, by, half - 4.0 * d, 34.0 * d, "Remove", false) {
+        a.doc.photo = Photo {}
+        a.photo_move = false
+        a.changed = true
+    }
+    if !behind || !a.photo_move { return }
+    if a.press && !a.help && a.hot == 0 && !a.over(x, y, w, h) {
+        a.hot = 7132
+        a.grab = pt(a.doc.photo.x, a.doc.photo.y).sub(a.world(a.mouse))
+    }
+    if a.down && a.hot == 7132 {
+        let q = a.world(a.mouse).add(a.grab)
+        a.doc.photo.x = q.x
+        a.doc.photo.y = q.y
+        a.changed = true
+        a.busy = true
+    }
+}
+priv fn canvas_menu(mut a: App) needs { Host } {
+    if a.paper_open {
+        let d = a.dpi
+        let w = 330.0 * d
+        let x = a.right_x(w)
+        let y = a.tall_panel(x, a.top() + 10.0 * d, w, 740.0 * d)
+        a.text(2, x + 58.0 * d, y + 28.0 * d, "Paper on top", a.theme().ink)
+        if a.icon_btn(646, I_BACKWARD, x + 30.0 * d, y + 28.0 * d, 44.0 * d, false, true) { a.paper_open = false }
+        return a.paper_page(x + 16.0 * d, y + 60.0 * d, w - 32.0 * d)
+    }
+    let d = a.dpi
+    let t = a.theme()
+    let w = 290.0 * d
+    let x = a.right_x(w)
+    let y = a.tall_panel(x, a.top() + 10.0 * d, w, 518.0 * d)
+    let ix = x + 18.0 * d
+    let iw = w - 36.0 * d
+    if a.btn(645, ix, y + 456.0 * d, iw, 44.0 * d, if a.doc.sheet.kind > 0 && a.doc.sheet.kind <= PAPERS.len() { "Paper on top: ${PAPERS[a.doc.sheet.kind - 1]}" } else { "Paper on top" }, a.doc.sheet.kind > 0) { a.paper_open = true }
+    a.text(2, ix, y + 28.0 * d, "Canvas", t.ink)
+    a.text(3, ix, y + 60.0 * d, "Symmetry", t.dim)
+    let names: [str; 5] = ["Off", "Left", "Top", "Quad", "Spin"]
+    let bw = iw / 5.0
+    for i in 0..5u64 { if a.btn(620 + i, ix + i.to_f32() * bw, y + 72.0 * d, bw - 5.0 * d, 30.0 * d, names[i], a.sym == i) { a.sym = i } }
+    a.sym_n = std.f32.round(a.slider(626, ix, y + 114.0 * d, iw, "Spin copies", a.sym_n, 2.0, 24.0, 1.0, 3))
+    if a.switch(627, ix, y + 164.0 * d, iw, "Show grid", a.grid) { a.grid = !a.grid }
+    if a.switch(628, ix, y + 200.0 * d, iw, "Snap to grid", a.snap) { a.snap = !a.snap }
+    a.text(0, ix, y + 253.0 * d, "Turning stops at", t.ink)
+    let stops: [str; 3] = ["Off", "45", "90"]
+    for i in 0..3u64 { if a.btn(647 + i, ix + iw - (3 - i).to_f32() * 44.0 * d + 4.0 * d, y + 238.0 * d, 40.0 * d, 30.0 * d, stops[i], a.turn_snap == i * 45) { a.turn_snap = i * 45 } }
+    let paper = a.slider(629, ix, y + 284.0 * d, iw, "Paper texture", a.doc.paper, 0.0, 1.0, 1.0, 0)
+    if paper != a.doc.paper { a.changed = true }
+    a.doc.paper = paper
+    a.text(3, ix, y + 344.0 * d, "Canvas colour", t.dim)
+    let cs: [u32; 7] = [0xffffff, 0xf6efe2, 0xe8e2d4, 0xd9e4ea, 0x2a2c33, 0x101114, 0xf2d8c9]
+    let s = iw / 8.0
+    {
+        // No background: squares in a ring.
+        let c = pt(ix + s * 0.5, y + 372.0 * d)
+        a.dot(c, if a.doc.clear { 16.0 * d } else { 14.0 * d }, if a.doc.clear { t.on } else { t.dim })
+        a.dot(c, 12.8 * d, rgb(0xededed))
+        for k in 0..4u64 { if k % 2 == k / 2 { a.box(c.x - 8.5 * d + (k % 2).to_f32() * 8.5 * d, c.y - 8.5 * d + (k / 2).to_f32() * 8.5 * d, 8.5 * d, 8.5 * d, 0.0, rgb(0xa9a9b0)) } }
+        let none = a.tap(637, ix, y + 354.0 * d, s, 36.0 * d)
+        a.bare(637)
+        if none {
+            a.doc.clear = true
+            a.changed = true
+        }
+    }
+    for i in 0..7u64 {
+        let cx = ix + (i + 1).to_f32() * s + s * 0.5
+        a.dot(pt(cx, y + 372.0 * d), 14.0 * d, t.dim)
+        a.dot(pt(cx, y + 372.0 * d), 12.8 * d, rgb(cs[i]))
+        if a.tap(630 + i, cx - s * 0.5, y + 354.0 * d, s, 36.0 * d) {
+            a.doc.bg = rgb(cs[i])
+            a.doc.clear = false
+            a.changed = true
+        }
+    }
+    if a.btn(640, ix, y + 404.0 * d, iw, 44.0 * d, "Canvas size: ${a.doc.w.to_i64()} x ${a.doc.h.to_i64()}", false) {
+        a.form_from_doc()
+        a.pop = .Size
+    }
+}
+priv fn shape_tabs(mut a: App, x: f32, y: f32, w: f32) {
+    let d = a.dpi
+    let bw = (w - 44.0 * d) * 0.5
+    let names: [str; 2] = ["Shapes", "Textures"]
+    for i in 0..2u64 { if a.btn(4890 + i, x + 18.0 * d + i.to_f32() * (bw + 8.0 * d), y + 10.0 * d, bw, 44.0 * d, names[i], a.shape_tab == i) { a.shape_tab = i } }
+}
+priv fn texture_menu(mut a: App) needs { Host, std.sys.Fs } {
+    let d = a.dpi
+    let w = fmin(716.0 * d, a.w - 72.0 * d)
+    let x = fmax(clampf(a.w * 0.5 + 92.0 * d - w * 0.5, 62.0 * d, a.w - w - 64.0 * d), 8.0 * d)
+    let y = a.top() + 8.0 * d
+    let h = fmin(690.0 * d, a.h - a.top() - 20.0 * d)
+    a.panel(x, y, w, h)
+    shape_tabs(mut a, x, y, w)
+    a.stamp_shelf(x + 12.0 * d, y + 62.0 * d, w - 24.0 * d, h - 70.0 * d)
+}
+priv fn shape_menu(mut a: App) {
+    let d = a.dpi
+    let w = 262.0 * d
+    let x = clampf(a.w * 0.5 + 92.0 * d - w * 0.5, 62.0 * d, a.w - w - 60.0 * d)
+    let y = a.top() + 8.0 * d
+    a.panel(x, y, w, 298.0 * d)
+    shape_tabs(mut a, x, y, w)
+    y += 50.0 * d
+    let ds: [str; 5] = ["M4 5H20V19H4Z", "M12 3.5A8.5 8.5 0 1 0 12 20.5A8.5 8.5 0 1 0 12 3.5", "M12 3L20.6 9.2L17.3 19.3H6.7L3.4 9.2Z", "M12 3L14.6 9L21 9.6L16.2 13.9L17.6 20.3L12 16.9L6.4 20.3L7.8 13.9L3 9.6L9.4 9Z", "M4 20L20 4"]
+    for i in 0..5u64 { if a.icon_btn(650 + i, ds[i], x + 31.0 * d + i.to_f32() * 50.0 * d, y + 32.0 * d, 40.0 * d, a.shape_kind == i, true) { a.shape_kind = i } }
+    a.sides = std.f32.round(a.slider(656, x + 18.0 * d, y + 62.0 * d, w - 36.0 * d, "Points", a.sides, 3.0, 16.0, 1.0, 3))
+    if a.switch(657, x + 18.0 * d, y + 112.0 * d, w - 36.0 * d, "Fill", a.shape_fill) { a.shape_fill = !a.shape_fill }
+    if a.switch(658, x + 18.0 * d, y + 148.0 * d, w - 36.0 * d, "Brush outline", a.shape_stroke) { a.shape_stroke = !a.shape_stroke }
+    a.grad_choice(x + 18.0 * d, y + 196.0 * d, w - 36.0 * d)
+}
+
+/// Room the studio takes on the right, including its gap.
+pub fn App.studio_w(a: App) -> f32 { if a.studio && !a.zen { clampf(a.w * 0.36, 332.0 * a.dpi, 460.0 * a.dpi) + 8.0 * a.dpi } else { 0.0 } }
+/// Brush Studio. With strokes selected it restyles them in place; otherwise it edits the current brush.
+priv fn studio(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    let d = a.dpi
+    let t = a.theme()
+    let w = a.studio_w() - 8.0 * d
+    let x = a.w - 60.0 * d - w
+    let y = a.top() + 10.0 * d
+    let h = a.h - a.top() - 22.0 * d - a.bar_room()
+    a.panel(x, y, w, h)
+    let ix = x + 18.0 * d
+    let iw = w - 36.0 * d
+    let sel = a.sel.len() > 0
+    let on_fill = if sel { !a.pool[a.sel[0]].sh.stroke } else { a.tool == .Fill || (a.tool == .Shape && a.shape_fill && !a.shape_stroke) }
+    a.text(2, ix, y + 28.0 * d, if on_fill { "Fill style" } else { if sel { "Edit strokes" } else { "Brush Studio" } }, t.ink)
+    if a.icon_btn(700, I_CLOSE, x + w - 30.0 * d, y + 28.0 * d, 34.0 * d, false, true) { a.studio = false }
+    let b = if sel && !on_fill { a.pool[a.sel[0]].sh.brush } else { a.brush }
+    if on_fill { b.look = if sel { a.pool[a.sel[0]].sh.flook } else { a.fill_look } }
+    let was_look = b.look
+    let was = b
+    let c = if sel { if on_fill { a.pool[a.sel[0]].sh.fc } else { a.pool[a.sel[0]].sh.sc } } else { a.col }
+    let strip = if on_fill { 0.0 } else { a.own_strip_h(b, iw) }
+    let ph = if on_fill { 120.0 * d } else { fmax(clampf(h * 0.36, fmin(130.0 * d, h * 0.25), 330.0 * d) - strip * 0.6, 120.0 * d) }
+    let paper = if c.r + c.g + c.b < 0.9 || a.light { rgb(0xf4f3f0) } else { rgb(0x18181b) }
+    a.box(ix, y + 52.0 * d, iw, ph, 10.0 * d, paper)
+    if on_fill { a.preview(Brush { size: 110.0, min_size: 1.0, look: b.look }, ix + 10.0 * d, y + 56.0 * d, iw - 20.0 * d, ph - 8.0 * d, c, false) } else {
+        a.pad_z = Zone { x: ix, y: y + 52.0 * d, w: iw, h: ph }
+        a.pad_b = b
+        a.mean(T_PAD, ix, y + 52.0 * d, iw, ph, "")
+        a.clip_to(ix, y + 52.0 * d, iw, ph)
+        a.draw_pad(b, c)
+        a.clip_off()
+        let note = if paper.r > 0.5 { rgb(0x77777f) } else { rgb(0x9c9ca5) }
+        let say = if a.pad_on { if a.pad_real { "Pen pressure ${std.f32.round(a.pad_p * 100.0).to_i64()}%" } else { "No pen pressure: using speed" } } else { if a.pad.len() == 0 { if sel { "Your stroke. Draw here to try it on another one" } else { "Draw here to try the brush" } } else { "" } }
+        a.text(3, ix + 12.0 * d, y + 38.0 * d + ph, say, note)
+        if a.pad.len() > 0 && !a.pad_on {
+            let bx = ix + iw - 20.0 * d
+            let by = y + 72.0 * d
+            a.icon(I_TRASH, bx, by, 18.0 * d, note)
+            if a.tap(701, bx - 20.0 * d, by - 20.0 * d, 40.0 * d, 40.0 * d) { a.pad.clear() }
+            a.bare(701)
+        }
+    }
+    if strip > 0.0 {
+        let q = a.own_strip(b, c, ix, y + 60.0 * d + ph, iw)
+        // Its colours were changed under our hands: nothing here to restyle.
+        if q.tip != b.tip { return a.clip_off() }
+        if !sel && (q.own != b.own || q.mine != b.mine) {
+            a.brush.own = q.own
+            a.brush.mine = q.mine
+            a.brush_colours_kept()
+            was = q
+        }
+        b = q
+    }
+    let py = y + 62.0 * d + ph + strip
+    let pages: [str; 8] = ["Stroke", "Pressure", "Taper", "Tip", "Type", "Material", "Texture", "More"]
+    let bw = iw / 4.0
+    let dab = b.mode == MODE_DAB && !on_fill
+    for i in 0..(if dab { 13u64 } else { 8u64 }) {
+        if on_fill && i != 5 && i != 6 { continue }
+        let label = if dab { DAB_PAGES[i].clone() } else { pages[i].clone() }
+        if a.btn(T_PAGES + i, ix + (i % 4).to_f32() * bw, py + (i / 4).to_f32() * 34.0 * d, bw - 6.0 * d, 29.0 * d, label, a.page == i) {
+            a.page = i
+            a.scroll[2] = 0.0
+        }
+    }
+    // Shared pages keep their one place in the code; textured brushes only list them in another order.
+    let page = if on_fill && a.page != 5 && a.page != 6 { 5 } else { if dab { match a.page {
+        9 => 1
+        10 => 2
+        11 => 7
+        _ => 20
+    } } else { a.page % 8 } }
+    let top = py + (if dab { 146.0 } else { 78.0 }) * d
+    a.clip_to(x + 4.0 * d, top - 4.0 * d, w - 8.0 * d, y + h - top - 4.0 * d)
+    let rows: f32 = match page {
+        5 => 650.0
+        6 => a.print_rows(b.look)
+        4 => 660.0
+        1 => 420.0 + 50.0
+        20 => a.page_h / d
+        0 => if b.mode == MODE_OIL { 470.0 } else { 420.0 }
+        _ => 420.0
+    }
+    a.from_all_of(x, py, w, y + h - py)
+    let q = top - a.scroller(2, rows * d)
+    let r = 50.0 * d
+    match page {
+        0 => {
+            b.size = a.slider(720, ix, q, iw, "Size", b.size, 0.5, SIZE_MAX, SIZE_CURVE, 1)
+            b.opacity = a.slider(721, ix, q + r, iw, if b.mode == MODE_WATER { "Paint" } else { "Opacity" }, b.opacity, 0.02, 1.0, 1.0, 0)
+            b.smooth = a.slider(722, ix, q + r * 2.0, iw, "Smoothing", b.smooth, 0.0, 1.0, 1.0, 0)
+            b.stab = a.slider(723, ix, q + r * 3.0, iw, "Stabiliser rope", b.stab, 0.0, 1.0, 1.0, 0)
+            b.wobble = a.slider(724, ix, q + r * 4.0, iw, "Hand wobble", b.wobble, 0.0, 1.0, 1.0, 0)
+            if b.mode == MODE_RIBBON && a.switch(726, ix, q + r * 5.0, iw, "Crossing itself, new paint goes on top", !b.under) { b.under = !b.under }
+            if b.mode == MODE_WATER {
+                b.wet = a.slider(725, ix, q + r * 5.0, iw, "Water", b.wet, 0.0, 1.0, 1.0, 0)
+                a.text(3, ix, q + r * 6.0 + 10.0 * d, "More water: paint runs further into wet paint.", t.dim)
+            }
+            if b.mode == MODE_OIL {
+                b.wet = a.slider(726, ix, q + r * 5.0, iw, "Mixing", b.wet, 0.0, 1.0, 1.0, 0)
+                b.load = a.slider(727, ix, q + r * 6.0, iw, "Paint on the brush", b.load, 0.02, 1.0, 1.0, 0)
+                b.look.amount = a.slider(728, ix, q + r * 7.0, iw, "Thickness", b.look.amount, 0.0, 1.0, 1.0, 0)
+            }
+        }
+        1 => {
+            b.min_size = a.slider(730, ix, q, iw, "Smallest width", b.min_size, 0.0, 1.0, 1.0, 0)
+            b.curve = a.slider(731, ix, q + r, iw, "Pressure curve", b.curve, 0.25, 4.0, 2.0, 1)
+            b.press_op = a.slider(732, ix, q + r * 2.0, iw, "Pressure to opacity", b.press_op, 0.0, 1.0, 1.0, 0)
+            b.speed = a.slider(733, ix, q + r * 3.0, iw, "Thinner with speed", b.speed, 0.0, 1.0, 1.0, 0)
+            b.tilt = a.slider(734, ix, q + r * 4.0, iw, "Wider with tilt", b.tilt, 0.0, 1.0, 1.0, 0)
+            b.lead = a.lead_slider(735, ix, q + r * 5.0, iw, b.lead)
+            // The curve itself, so the setting can be read at a glance.
+            let gy = q + r * 6.0 + 6.0 * d
+            a.box(ix, gy, iw, 92.0 * d, 10.0 * d, t.field)
+            let pr = pt(ix + 8.0 * d, gy + 84.0 * d - b.width_at(0.0) * 76.0 * d)
+            for k in 1..=30u64 {
+                let u = k.to_f32() / 30.0
+                let e = pt(ix + 8.0 * d + u * (iw - 16.0 * d), gy + 84.0 * d - b.width_at(u) * 76.0 * d)
+                a.line(pr, e, 2.4 * d, t.on)
+                pr = e
+            }
+        }
+        2 => {
+            b.taper_in = a.slider(740, ix, q, iw, "Start taper", b.taper_in, 0.0, 8.0, 2.0, 1)
+            b.taper_out = a.slider(741, ix, q + r, iw, "End taper", b.taper_out, 0.0, 8.0, 2.0, 1)
+            a.text(3, ix, q + r * 2.0 + 10.0 * d, "Tapers stay live: select a stroke to retune it.", t.dim)
+        }
+        3 => {
+            b.round = a.slider(750, ix, q, iw, "Roundness", b.round, 0.04, 1.0, 1.0, 0)
+            b.angle = a.slider(751, ix, q + r, iw, "Angle", b.angle, 0.0, 3.1415927, 1.0, 2)
+            a.text(3, ix, q + r * 2.0 + 10.0 * d, "Low roundness gives a broad-nib pen.", t.dim)
+        }
+        4 => {
+            let ms: [str; 5] = ["Ribbon", "Stamps", "Art", "Pattern", "Textured"]
+            for i in 0..5u64 { if a.btn(if i == 4 { 709 } else { 760 + i }, ix + i.to_f32() * iw / 5.0, q, iw / 5.0 - 5.0 * d, 30.0 * d, ms[i], b.mode == i) {
+                b.mode = i
+                if i == MODE_DAB {
+                    b.dab = start_brush("Rough Inker").dab
+                    a.page = 0
+                }
+            } }
+            for i in 0..6u64 { if a.btn(764 + i, ix + (i % 3).to_f32() * iw / 3.0, q + 40.0 * d + (i / 3).to_f32() * 36.0 * d, iw / 3.0 - 6.0 * d, 30.0 * d, TIP_NAMES[i], b.tip == i) {
+                b.tip = i
+                b.mode = MODE_STAMP
+            } }
+            let z = q + 120.0 * d
+            b.spacing = a.slider(770, ix, z, iw, "Spacing", b.spacing, 0.03, 4.0, 2.0, 0)
+            b.scatter = a.slider(771, ix, z + r, iw, "Scatter", b.scatter, 0.0, 5.0, 2.0, 0)
+            b.count = std.f32.round(a.slider(772, ix, z + r * 2.0, iw, "Count", b.count, 1.0, 12.0, 1.0, 3))
+            b.turn = a.slider(773, ix, z + r * 3.0, iw, "Rotation jitter", b.turn, 0.0, 1.0, 1.0, 0)
+            b.size_jit = a.slider(774, ix, z + r * 4.0, iw, "Size jitter", b.size_jit, 0.0, 1.0, 1.0, 0)
+            b.col_jit = a.slider(775, ix, z + r * 5.0, iw, "Colour jitter to second", b.col_jit, 0.0, 1.0, 1.0, 0)
+            b.flow_jit = a.slider(776, ix, z + r * 6.0, iw, "Opacity jitter", b.flow_jit, 0.0, 1.0, 1.0, 0)
+            if a.switch(777, ix, z + r * 7.0, iw, "Turn with the stroke", b.along > 0.5) { b.along = if b.along > 0.5 { 0.0 } else { 1.0 } }
+            if b.tip >= 6 && b.tip - 6 < a.art.len() && a.art[b.tip - 6].cols.len() > 0 {
+                if a.switch(778, ix, z + r * 7.0 + 38.0 * d, iw, "Colours of the artwork", b.own) {
+                    b.own = !b.own
+                    b.mine = false
+                }
+                if b.mode == MODE_PATTERN { b.ends = a.slider(779, ix, z + r * 8.0 + 36.0 * d, iw, "End pieces", b.ends, 0.0, 0.45, 1.0, 0) }
+            }
+        }
+        20 => {
+            let ink = if c.r + c.g + c.b > 1.6 { rgb(0x24252b) } else { c }
+            let e = a.dab_page(a.page, b, ix, q, iw, ink)
+            b = e.0
+            a.page_h = e.1 + 20.0 * d
+        }
+        5 => {
+            let cw = iw / 4.0
+            b.look = a.print_tiles(b.look, ix, q, iw, c)
+            q += 190.0 * d
+            for i in 0..16u64 {
+                let bx = ix + (i % 4).to_f32() * cw
+                let by = q + (i / 4).to_f32() * 82.0 * d
+                let on = b.look.mat == i
+                a.box(bx + 2.0 * d, by, cw - 6.0 * d, 54.0 * d, 9.0 * d, if on { t.on } else { t.field })
+                a.box(bx + 4.5 * d, by + 2.5 * d, cw - 11.0 * d, 49.0 * d, 7.0 * d, rgb(0xf4f3f0))
+                a.preview(Brush { size: 52.0, min_size: 1.0, look: Look { mat: i, amount: 0.75, rough: 0.1, scale: 1.0 } }, bx + 8.0 * d, by + 6.0 * d, cw - 18.0 * d, 42.0 * d, if c.r + c.g + c.b > 2.4 { rgb(0x2b7bf3) } else { c }, false)
+                a.text_mid(3, bx + cw * 0.5 - 1.0 * d, by + 65.0 * d, MAT_NAMES[i], if on { t.ink } else { t.dim })
+                let hit = a.tap(780 + i, bx, by, cw, 78.0 * d)
+                a.reads(780 + i, MAT_NAMES[i])
+                if hit {
+                    b.look.mat = i
+                    b.look.print = false
+                    b.look.bite = on_fill && (i == 2 || i == 3)
+                }
+            }
+            if a.btn(797, ix, q + 336.0 * d, iw * 0.5 - 4.0 * d, 34.0 * d, "Load texture", false) {
+                a.load_texture()
+                b.look.mat = 14
+            }
+            if a.btn(798, ix + iw * 0.5 + 4.0 * d, q + 336.0 * d, iw * 0.5 - 4.0 * d, 34.0 * d, "Edit shader", false) {
+                a.edit_shader()
+                b.look.mat = 15
+            }
+            a.text(3, ix, q + 390.0 * d, "Edit shader opens HLSL that reloads on save.", t.dim)
+        }
+        6 if b.look.prints() => {
+            b.look = a.print_page(b.look, ix, q, iw)
+            if !on_fill { b = a.grain_rows(b, ix, q + print_end(b.look) * d, iw) }
+        }
+        6 => {
+            b.look.scale = a.slider(800, ix, q, iw, "Texture scale", b.look.scale, 0.05, 8.0, 2.5, 0)
+            b.look.amount = a.slider(801, ix, q + r, iw, "Strength", b.look.amount, 0.0, 1.0, 1.0, 0)
+            b.look.angle = a.slider(802, ix, q + r * 2.0, iw, "Texture angle", b.look.angle, 0.0, 3.1415927, 1.0, 2)
+            b.look.soft = a.slider(803, ix, q + r * 3.0, iw, "Edge softness", b.look.soft, 0.0, 1.0, 1.0, 0)
+            b.look.rough = a.slider(804, ix, q + r * 4.0, iw, "Edge roughness", b.look.rough, 0.0, 1.0, 1.0, 0)
+            if a.switch(805, ix, q + r * 5.0, iw, "Grain follows the stroke", b.look.follow > 0.5) { b.look.follow = if b.look.follow > 0.5 { 0.0 } else { 1.0 } }
+            if !on_fill && b.mode != MODE_WATER && b.mode != MODE_OIL { b = a.grain_rows(b, ix, q + r * 5.0 + 44.0 * d, iw) }
+        }
+        _ => {
+            if a.btn(810, ix, q, iw, 36.0 * d, "Save as new brush", true) {
+                let mine: u64 = 1
+                for p in a.presets { if p.group == 5 { mine += 1 } }
+                a.new_preset("My brush $mine", b)
+                a.keep_brushes()
+                a.say("Saved to Mine")
+                a.name_it(2, a.preset)
+            }
+            if a.btn(811, ix, q + 44.0 * d, iw, 36.0 * d, "Export brush file", false) { a.share_brush() }
+            if a.btn(812, ix, q + 88.0 * d, iw, 36.0 * d, "Import .ai, brush file or SVG", false) { a.load_brush(MODE_ART) }
+            if a.btn(813, ix, q + 132.0 * d, iw, 36.0 * d, "Reset to preset", false) { if a.preset < a.presets.len() { b = a.presets[a.preset].b } }
+            if a.preset < a.presets.len() && a.presets[a.preset].group >= 5 {
+                if a.btn(814, ix, q + 176.0 * d, iw * 0.5 - 4.0 * d, 36.0 * d, "Save changes", false) {
+                    a.presets[a.preset].b = b
+                    a.keep_group(a.presets[a.preset].group)
+                    a.say("Brush updated")
+                }
+                if a.btn(815, ix + iw * 0.5 + 4.0 * d, q + 176.0 * d, iw * 0.5 - 4.0 * d, 36.0 * d, "Delete brush", false) {
+                    let g = a.presets[a.preset].group
+                    let _ = a.presets.remove(a.preset) ?? Preset {}
+                    a.preset = 0
+                    a.keep_group(g)
+                    a.say("Brush deleted. You can still draw with it until you pick another.")
+                }
+            }
+            if !dab && a.btn(816, ix, q + 220.0 * d, iw, 36.0 * d, "Turn into a textured brush", false) {
+                b.mode = MODE_DAB
+                b.dab = start_brush("Rough Inker").dab
+                a.page = 0
+            }
+            if a.preset < a.presets.len() && !a.held.is_empty() && a.btn(818, ix, q + 264.0 * d, iw, 36.0 * d, "Rename brush", false) { a.name_it(2, a.preset) }
+            if dab && a.btn(817, ix, q + 220.0 * d, iw, 36.0 * d, "Turn into a plain ribbon", false) {
+                b.mode = MODE_RIBBON
+                a.page = 0
+            }
+        }
+    }
+    a.clip_off()
+    let changed = std.json.encode(was) != std.json.encode(b)
+    if !changed { return }
+    if !sel {
+        if on_fill { a.fill_look = b.look } else { a.brush = homed(b) }
+        return
+    }
+    if !a.styling {
+        a.edit_sel_soon()
+        a.styling = true
+    }
+    let _ = was_look
+    // Only stronger or weaker: nothing of it moves.
+    let plain = !on_fill && a.hand.owed.len() == 0
+    let like = std.json.encode(Brush { opacity: 1.0, ..b })
+    let from = b.opacity
+    if plain { for i in a.sel {
+        if a.pool[i].sh.fill || a.shaped_by_ink(i) || std.json.encode(Brush { opacity: 1.0, ..a.pool[i].sh.brush }) != like { plain = false }
+        from = a.pool[i].sh.brush.opacity
+    } }
+    if plain && from > 0.0 {
+        let ids = a.sel.clone()
+        for i in ids { a.pool[i].sh.brush.opacity = b.opacity }
+        a.tinted(ids)
+        a.soil_all(ids)
+        if !a.hand.fades {
+            a.hand.base = from
+            a.hand.fades = true
+        }
+        return a.hand_look(.None, b.opacity / a.hand.base)
+    }
+    a.hand.fades = false
+    for k in 0..a.sel.len() {
+        let id = a.sel[k]
+        if on_fill {
+            a.pool[id].sh.flook = b.look
+            a.pool[id].sh.grad = Grad {}
+            continue
+        }
+        let old = a.pool[id].sh.brush
+        if old.min_size != b.min_size || old.curve != b.curve {
+            // The pen force is kept with the stroke, so its width can follow a new pressure response.
+            for q in mut a.pool[id].sh.paths { press_anew(mut q, old, b) }
+        }
+        a.pool[id].sh.new_brush(b)
+    }
+    a.refresh_soon()
+}
+/// Actions for the selection, where a thumb can reach them.
+priv fn context(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    if a.sel.len() == 0 { a.same.ask = false }
+    if a.sel.len() == 0 || a.drag == .Move || a.drag == .Scale || a.drag == .Bend { return }
+    let d = a.dpi
+    let t = a.theme()
+    let many = a.sel.len() > 1
+    let ds: [str; 16] = [I_COPY, I_UNITE, I_MINUS, I_INTER, I_XOR, I_OUTLINE, I_SMOOTH, I_JOIN, I_FLIPH, I_FLIPV, I_FRONT, I_BACK, I_STUDIO, I_DROP, I_DISTORT, I_TRASH]
+    let s = 42.0 * d
+    // One row where it fits; else as many as it takes. "Make brush" is as wide as three buttons.
+    let w = s * 16.0 + 128.0 * d
+    let cols: u64 = 16
+    let rows: u64 = 1
+    if w > a.bar_most() {
+        cols = clampf(std.f32.floor((a.bar_most() - 20.0 * d) / s), 5.0, 15.0).to_u64()
+        rows = (19 + cols - 1) / cols
+        // No wider than that many rows need.
+        while cols > 5 && (19 + cols - 2) / (cols - 1) == rows { cols -= 1 }
+        w = s * cols.to_f32() + 20.0 * d
+    }
+    let lh = 44.0 * d
+    let h = 52.0 * d + lh * (rows - 1).to_f32()
+    let x = a.bar_x(w)
+    let y = a.h - h - 18.0 * d
+    a.panel(x, y, w, h)
+    a.bar_top(y)
+    let bb = a.sel_box()
+    let c = bb.0.mix(bb.1, 0.5)
+    for i in 0..16u64 {
+        let cx = x + 10.0 * d + s * ((i % cols).to_f32() + 0.5)
+        let ly = y + lh * (i / cols).to_f32()
+        let ok = many || i == 0 || i > 4
+        if a.icon_btn(900 + i, ds[i], cx, ly + 26.0 * d, 38.0 * d, (i == 12 && a.studio) || (i == 13 && a.same.ask) || (i == 14 && a.bend.on), ok) {
+            match i {
+                0 => a.duplicate_sel()
+                1 => a.bool_sel(.Unite)
+                2 => a.bool_sel(.Subtract)
+                3 => a.bool_sel(.Intersect)
+                4 => a.bool_sel(.Exclude)
+                5 => a.outline_sel()
+                6 => a.pop = if a.pop == .Simplify { .None } else { .Simplify }
+                7 => a.join_sel()
+                8 => a.map_sel(Mat.scale_at(c, -1.0, 1.0))
+                9 => a.map_sel(Mat.scale_at(c, 1.0, -1.0))
+                10 => a.order_sel(true)
+                11 => a.order_sel(false)
+                12 => a.studio = !a.studio
+                13 => a.same.ask = !a.same.ask
+                14 => {
+                    let on = !a.bend.on
+                    a.tool = .Select
+                    a.bend = Bend { on: on }
+                    if on { a.say("Pull a corner for perspective, or a side to skew") }
+                }
+                _ => a.delete_sel()
+            }
+        }
+    }
+    if a.tool == .Node && a.sel.len() > 0 && a.nodes.len() > 0 { node_bar(mut a, x, y - 60.0 * d) }
+    if a.sel.len() == 0 { return }
+    if a.same.ask { a.same_menu(x + s * ((13 % cols).to_f32() + 0.5) + 10.0 * d, y) }
+    let bx = if rows == 1 { x + s * 16.0 + 16.0 * d } else { x + w - 114.0 * d }
+    if a.btn(920, bx, y + h - 43.0 * d, 104.0 * d, 34.0 * d, "Make brush", true) {
+        let v: Vec<Shape> = []
+        for i in a.sel { v.push(a.pool[i].sh.clone()) }
+        let e = a.sel_box()
+        let long = e.1.x - e.0.x > (e.1.y - e.0.y) * 2.2
+        if a.colour_brush(v, "Art ${a.art.len() + 1}") {
+            a.sel.clear()
+            a.studio = true
+            a.page = 4
+            a.keep_brushes()
+            a.say("Brush in its own colours: draw with it")
+        } else { if a.brush_from(v, if long { MODE_ART } else { MODE_STAMP }, "Art ${a.art.len() + 1}") {
+            a.sel.clear()
+            a.studio = true
+            a.page = 3
+            a.keep_brushes()
+            a.say(if long { "Art brush ready: draw with it" } else { "Scatter brush ready: draw with it" })
+        } }
+    }
+    let _ = t
+}
+
+/// What the chosen nodes are, and what they can become.
+priv fn node_bar(mut a: App, x: f32, y: f32) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    let d = a.dpi
+    let t = a.theme()
+    if !a.simp.told {
+        a.simp.told = true
+        a.keep_prefs()
+        a.say("Round node: smooth. Square node: corner. Switch with the buttons, or double tap the node")
+        a.toast_t += 6000.0
+    }
+    if a.drag == .Node || a.drag == .HandleIn || a.drag == .HandleOut { return }
+    let kind = a.nodes_kind()
+    let n = a.nodes.len()
+    let ns: [str; 3] = ["Smooth", "Corner", "Break handle"]
+    let ds: [str; 3] = [I_ROUND, I_SHARP, I_BREAK]
+    let ws: [f32; 3] = [104.0, 100.0, 136.0]
+    let label = if n == 1 { "1 node" } else { "$n nodes" }
+    let lw = a.text_w(0, label) + 30.0 * d
+    let x = clampf(x, 6.0 * d, fmax(a.bar_end() - lw - 464.0 * d, 6.0 * d))
+    a.panel(x, y, lw + 458.0 * d, 52.0 * d)
+    a.bar_top(y)
+    a.text(0, x + 16.0 * d, y + 26.0 * d, label, t.dim)
+    let q = x + lw
+    for i in 0..3u64 {
+        let to: NodeKind = match i {
+            0 => .Smooth
+            1 => .Corner
+            _ => .Broken
+        }
+        let on = kind == .Some(to)
+        if on { a.box(q - 1.5 * d, y + 6.5 * d, ws[i] * d + 3.0 * d, 39.0 * d, 9.5 * d, t.on) }
+        if a.word_btn(930 + i, q, y + 8.0 * d, ws[i] * d, 36.0 * d, ds[i], ns[i], true) && !on { a.set_nodes(to) }
+        q += (ws[i] + 6.0) * d
+    }
+    if a.word_btn(933, q, y + 8.0 * d, 96.0 * d, 36.0 * d, I_TRASH, "Delete", true) { a.delete_nodes() }
+}
+
+// ---- On the canvas
+fn outline_of(mut a: App, q: Path, w: f32, c: Col) {
+    let m = a.view()
+    let f = flatten(q, 0.3 / a.zoom, 1)
+    for k in 1..f.len() { a.line(m.apply(f[k - 1].p), m.apply(f[k].p), w, c) }
+}
+priv fn knob(mut a: App, p: P, on: bool, square: bool) {
+    let d = a.dpi
+    let r = 5.0 * d
+    let c = a.theme().on
+    if square {
+        a.box(p.x - r, p.y - r, r * 2.0, r * 2.0, 1.5 * d, c)
+        if !on { a.box(p.x - r + 1.5 * d, p.y - r + 1.5 * d, r * 2.0 - 3.0 * d, r * 2.0 - 3.0 * d, 1.0 * d, rgb(0xffffff)) }
+    } else {
+        a.dot(p, r, c)
+        if !on { a.dot(p, r - 1.5 * d, rgb(0xffffff)) }
+    }
+}
+priv fn overlay(mut a: App) needs { Host, std.tasks.Tasks } {
+    a.look_draw()
+    let d = a.dpi
+    let c = a.theme().on
+    let m = a.view()
+    a.hide_outside()
+    if a.sym > 0 {
+        let o = a.doc.middle()
+        let g = c.fade(0.55)
+        if a.sym == 1 || a.sym == 3 { a.line(m.apply(pt(o.x, a.doc.y)), m.apply(pt(o.x, a.doc.y + a.doc.h)), 1.2 * d, g) }
+        if a.sym == 2 || a.sym == 3 { a.line(m.apply(pt(a.doc.x, o.y)), m.apply(pt(a.doc.x + a.doc.w, o.y)), 1.2 * d, g) }
+        if a.sym == 4 {
+            let n = a.sym_n.to_u64()
+            for k in 0..n {
+                let q = k.to_f32() / n.to_f32() * 6.2831853 - 1.5707963
+                a.line(m.apply(o), m.apply(o.add(pt(std.f32.cos(q), std.f32.sin(q)).mul(fmin(a.doc.w, a.doc.h) * 0.5))), 1.0 * d, g)
+            }
+        }
+    }
+    if a.tool == .Eraser { a.only_marks() }
+    if a.drag == .Erase && a.trail_on && !a.picky() {
+        // Strokes vanish as the eraser passes. Filled shapes are cut on release: until then, cover the path with the canvas colour.
+        let paper = a.doc.bg
+        for k in 1..a.trail.len() { a.line(m.apply(a.trail[k - 1]), m.apply(a.trail[k]), a.eraser * a.zoom, paper) }
+    }
+    if a.drag == .Trim { for k in 1..a.trail.len() { a.line(m.apply(a.trail[k - 1]), m.apply(a.trail[k]), 2.0 * d, if a.trimming() { c } else { rgb(0xe5484d) }) } }
+    if a.drag == .Lasso {
+        let t = a.lasso()
+        for k in 0..t.len() { a.line(m.apply(t[k]), m.apply(t[(k + 1) % t.len()]), 1.6 * d, if k + 1 == t.len() && t.len() > 4 { c.fade(0.4) } else { c }) }
+    }
+    if a.drag == .Shape { outline_of(mut a, shape_path(a.shape_kind, a.from, if a.last.dist(a.from) < 1.0e8 { a.last } else { a.from }, a.sides, a.shift || a.circle), 2.0 * d, c) }
+    if a.pen.a.len() > 0 {
+        let q = a.pen.clone()
+        let n = q.a.len()
+        if a.drag != .PenPt && a.tool == .Pen { q.a.push(corner_at(a.world(a.mouse))) }
+        outline_of(mut a, q, 2.0 * d, c)
+        for k in 0..n {
+            let e = a.pen.a[k]
+            if k + 1 == n && e.o.dist(e.p) > 0.01 {
+                a.line(m.apply(e.i), m.apply(e.o), 1.2 * d, c)
+                knob(mut a, m.apply(e.i), false, false)
+                knob(mut a, m.apply(e.o), false, false)
+            }
+            knob(mut a, m.apply(e.p), k == 0, true)
+        }
+    }
+    if a.tool == .Width { return a.width_overlay() }
+    if a.sel.len() == 0 { return }
+    if a.tool == .Node {
+        let id = a.sel[0]
+        let ps = a.pool[id].sh.paths.clone()
+        for j in 0..ps.len() {
+            outline_of(mut a, ps[j], 1.4 * d, c)
+            for k in 0..ps[j].a.len() {
+                let e = ps[j].a[k]
+                let on = false
+                for z in a.nodes { if z.path == j && z.at == k { on = true } }
+                if on {
+                    if e.i.dist(e.p) > 0.01 {
+                        a.line(m.apply(e.i), m.apply(e.p), 1.2 * d, c)
+                        knob(mut a, m.apply(e.i), false, false)
+                    }
+                    if e.o.dist(e.p) > 0.01 {
+                        a.line(m.apply(e.o), m.apply(e.p), 1.2 * d, c)
+                        knob(mut a, m.apply(e.o), false, false)
+                    }
+                }
+                knob(mut a, m.apply(e.p), on, !e.smooth)
+            }
+        }
+        if a.drag == .None || a.drag == .Ui { for g in a.corner_grips() {
+            // A ring in every corner: drag it inwards to round the corner.
+            let q = m.apply(g.1)
+            a.dot(q, 6.0 * d, c)
+            a.dot(q, 4.6 * d, rgb(0xffffff))
+            a.dot(q, 2.2 * d, c)
+        } }
+        return
+    }
+    if a.lift.on { return a.lift_shown() }
+    if a.lift.rest { a.lift_shown() }
+    if a.tool != .Select { return }
+    // While all of one colour gets another one, nothing covers it.
+    if !(a.same.on && a.pop == .Color) && !a.grad.on && !a.bend.due && !(a.sel.len() > 40 && a.whole_layers()) { a.trace_picked(1.4 * d, c.fade(0.8)) }
+    if a.bending() { return a.bend_overlay(c) }
+    if a.grad.on { return a.grad_overlay() }
+    let b = a.sel_box()
+    if a.drag != .Move && a.drag != .Scale && a.drag != .Turn {
+        a.box_lo = b.0
+        a.box_hi = b.1
+    }
+    let q: [P; 4] = [b.0, pt(b.1.x, b.0.y), b.1, pt(b.0.x, b.1.y)]
+    for k in 0..4u64 { a.line(m.apply(q[k]), m.apply(q[(k + 1) % 4]), 1.2 * d, c) }
+    if a.drag == .Turn { return }
+    for k in 0..4u64 {
+        knob(mut a, m.apply(q[k]), false, false)
+        knob(mut a, m.apply(q[k].mix(q[(k + 1) % 4], 0.5)), false, true)
+    }
+    let top = m.apply(q[0].mix(q[1], 0.5))
+    let mid = m.apply(b.0.mix(b.1, 0.5))
+    let h = top.sub(mid.sub(top).unit().mul(34.0 * d))
+    a.line(top, h, 1.2 * d, c)
+    knob(mut a, h, true, false)
+    a.group_tag()
+}
+pub fn App.build_ui(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    a.ui.clear()
+    a.cmds.clear()
+    a.zones.clear()
+    a.bars.clear()
+    a.lids = std.mem.replace(mut a.lids_new, [])
+    a.level = 0
+    a.nested = false
+    a.bar_tall = a.bar_new
+    a.bar_new = 0.0
+    if a.pop != a.pop_was {
+        a.pop_was = a.pop
+        a.scroll[5] = 0.0
+    }
+    a.pad_z = Zone {}
+    a.run = 0
+    a.slot = 8
+    a.busy = false
+    let d = a.dpi
+    // While a name is typed, everything behind that window lies still.
+    let (hover, down, press, rel, wheel) = (a.hover, a.down, a.press, a.rel, a.wheel)
+    let renaming = a.naming.what > 0
+    if renaming {
+        a.hover = false
+        a.down = false
+        a.press = false
+        a.rel = false
+        a.wheel = 0.0
+    }
+    a.swap_do()
+    a.tell_begin()
+    if a.home.on { a.home_screen() } else {
+        a.settle_colour()
+        overlay(mut a)
+    a.show_size()
+        if a.pop == .Size { a.size_outline() } else { a.form.field = 0 }
+    }
+    if !a.zen && !a.home.on {
+        sidebar(mut a)
+        circle(mut a)
+        if a.stamp_bar() || a.grad.on {} else { if a.tool == .Width { a.width_bar() } else { if a.tool == .Select || a.tool == .Node || a.tool == .Cut { context(mut a) } } }
+        if a.grad.on { a.grad_bar() } else { a.carry_bar() }
+        a.only_bar()
+        a.level = 1
+        if a.studio { studio(mut a) }
+        a.level = 2
+        if a.doc.photo.how == 1 && a.photo_ok { photo_window(mut a) }
+        a.level = 3
+        if a.nav { navigator(mut a) }
+        taskbar(mut a)
+        toolbar(mut a)
+        a.level = 5
+        match a.pop {
+            .Brushes => a.library()
+            .Color => a.colours()
+            .Layers | .Blend | .Grain => layers(mut a)
+            .File => file_menu(mut a)
+            .Canvas => canvas_menu(mut a)
+            .Size => a.size_window()
+            .Photo => photo_menu(mut a)
+            .Shapes => if a.shape_tab == 1 { texture_menu(mut a) } else { shape_menu(mut a) }
+            .Erase => a.erase_menu()
+            .Fill => a.fill_menu()
+            .Scan => a.scan_window()
+            .Export => a.export_sheet()
+            .Simplify => a.simplify_window()
+            .None => {}
+        }
+        a.tall_end()
+    } else { if !a.home.on { a.back_button() } }
+    a.level = 0
+    if (a.pop != .Brushes && a.pop != .Size && !a.pal.naming || a.zen) && !a.home.on && a.naming.what == 0 { a.typing = false }
+    if a.pop != .Simplify || a.zen { a.end_tune(true) }
+    if a.pop != .Scan && a.scan.w > 0 { a.scan = Take {} }
+    a.sync_circle()
+    let stay = fmax(1900.0, a.toast.len().to_f32() * 75.0)
+    if a.now - a.toast_t < stay {
+        let s = a.toast.clone()
+        let t = a.theme()
+        let ls = a.two_lines(1, s, a.w - 150.0 * d)
+        let w: f32 = 0.0
+        for q in ls { w = fmax(w, a.text_w(1, q) + 36.0 * d) }
+        let more = 20.0 * d * (ls.len() - 1).to_f32()
+        let k = clampf((stay - (a.now - a.toast_t)) / 250.0, 0.0, 1.0)
+        let y = a.top() + 14.0 * d
+        a.box((a.w - w) * 0.5, y, w, 36.0 * d + more, 18.0 * d, t.panel.mix(t.ink, 0.1).fade(k))
+        for i in 0..ls.len() { a.text_mid(1, a.w * 0.5, y + 18.0 * d + 20.0 * d * i.to_f32(), ls[i], t.ink.fade(k)) }
+    }
+    a.pour_bar()
+    a.loader_draw()
+    if a.merge.on {
+        let t = a.theme()
+        let w = 300.0 * d
+        let x = (a.w - w) * 0.5
+        let y = a.h * 0.5 - 60.0 * d
+        a.panel(x, y, w, 120.0 * d)
+        a.text(1, x + 20.0 * d, y + 28.0 * d, "Uniting ${a.merge.ids.len()} shapes: ${(a.merge_part() * 100.0).to_i64()}%", t.ink)
+        a.box(x + 20.0 * d, y + 48.0 * d, w - 40.0 * d, 6.0 * d, 3.0 * d, t.field)
+        a.box(x + 20.0 * d, y + 48.0 * d, fmax((w - 40.0 * d) * a.merge_part(), 6.0 * d), 6.0 * d, 3.0 * d, t.on)
+        let s = Zone { x: x + w - 120.0 * d, y: y + 70.0 * d, w: 100.0 * d, h: 36.0 * d }
+        a.merge.stop = s
+        a.box(s.x, s.y, s.w, s.h, 9.0 * d, t.field)
+        a.text_mid(1, s.x + s.w * 0.5, s.y + s.h * 0.5, "Cancel", t.ink)
+    }
+    a.export_panel()
+    a.draw_bars()
+    if renaming {
+        a.hover = hover
+        a.down = down
+        a.press = press
+        a.rel = rel
+        a.wheel = wheel
+        a.naming_window()
+    }
+    a.tell_end()
+    if a.help { a.pad_z = Zone {} }
+    if a.home.on { Host.cursor(0) } else { a.pointer() }
+    a.end_ui()
+    if !a.down {
+        a.styling = false
+        a.hand.fades = false
+    }
+}
+/// The line of a path on the canvas.
+pub fn App.width_line(mut a: App, id: u64, j: u64, c: Col) {
+    let q = a.pool[id].sh.paths[j].clone()
+    outline_of(mut a, q, 1.4 * a.dpi, c)
+}

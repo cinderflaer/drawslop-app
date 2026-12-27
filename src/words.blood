@@ -1,0 +1,499 @@
+/// What everything in the app is called and does, in plain words: the names next to buttons without words, and the cards of
+/// the help mode (the ? button). An empty name means the control says its own.
+namespace drawslop
+
+fn said(name: str, text: str) -> (str, str) { (name.clone(), text.clone()) }
+
+/// The name and the explanation of a control. `label` is what it says on the screen, `tool` the tool in hand.
+pub fn explain(id: u64, label: str, tool: Tool) -> (str, str) {
+    if id < 100 { return bar_words(id, tool) }
+    if id >= 300 && id < 344 { return colour_words(id) }
+    if id >= 398 && id < 590 || id >= 1650 && id < 1663 || id >= 3700 && id < 3711 || id >= 7200 && id < 7300 { return layer_words(id, label) }
+    if id >= 590 && id < 613 || id >= 3600 && id < 3700 { return file_words(id) }
+    if id >= 620 && id < 700 || id >= 4700 && id < 5000 || id >= 4250 && id < 4600 { return panel_words(id, label) }
+    if id >= 700 && id < 900 || id >= 1000 && id < 1650 || id >= T_PAGES && id < T_PAGES + 13 { return studio_words(id, label) }
+    if id >= 900 && id < 940 || id >= 960 && id < 990 { return edit_words(id) }
+    if id >= 3810 && id < 3830 { return said("Ready gradient", "Tap to use these colours.") }
+    more_words(id, label)
+}
+fn bar_words(id: u64, tool: Tool) -> (str, str) {
+    match id {
+        1 => said("Your drawings", "Shows all your drawings. Open one, start a new one, rename or delete.")
+        2 => said("Undo", "Takes back the last thing you did. A tap with two fingers does the same.")
+        3 => said("Redo", "Puts back what you undid. A tap with three fingers does the same.")
+        4 => said("Full screen", "On iPad this hides the buttons, so only your drawing is left. A small button in the corner brings them back. On Windows it fills the whole screen.")
+        5 => said("Save and export", "Saves your drawing, makes a PNG, PDF, SVG or Illustrator file, or shares it.")
+        T_HELP => said("Help", "Tap anything on the screen to read what it does. Nothing happens to your drawing. Tap the ? again when you are done.")
+        10 => said("Brush  B", "Draws and paints. Tap it again to open the brush list.")
+        11 => said("Eraser  E", "Takes away paint on the layer you are on. With lines or a group selected, it takes away only those. Tap it again to choose how it erases.")
+        12 => said("Pen  P", "Builds a line point by point. Tap for a corner, drag for a curve, tap the first point to close it.")
+        13 => said("Select  V", "Tap a line to move, turn or resize it. Drag around things on an empty spot to pick more. Double tap a group to go into it.")
+        14 => said("Edit nodes  A", "Bends a line. Tap a line, then drag its points. Tap between two points to add one.")
+        15 => said("Stroke width  W", "Makes a part of a line thicker or thinner. Put the pen on the line and drag away from its middle, or towards it.")
+        16 => said("Fill  G", "Fills a closed space with your colour in one tap. Tap the tool again to choose where the fill goes.")
+        17 => said("Shapes  U", "Draws clean shapes with one drag. Tap it again to choose a shape, or to place a texture.")
+        18 => said("Cut  C", "Tap a line to cut it in two. Swipe across a piece to take that piece away.")
+        19 => said("Pick colour  I", "Tap your drawing to take a colour from it.")
+        30 => said("Second colour", "Used for gradients, and by brushes that vary their colour. Tap it to change it.")
+        31 => said("Colour", "The colour you paint with. Tap it to choose another one.")
+        40 => said("Layers", "Opens the list of layers. Layers are like clear sheets on top of each other.")
+        41 => said("Brush Studio", "Changes how your brush works. With lines selected, it changes those lines.")
+        42 => said("Canvas and symmetry", "Mirror drawing, grid, paper, and the size and colour of the canvas.")
+        43 => said("New layer", "Adds an empty layer above the one you are on.")
+        44 => said("Show or hide layer", "Hides the layer you are on. Tap again to show it. Hidden layers are not in an export.")
+        45 => said("Clip to layer below", "Shows this layer only where the layer below it has paint. Handy for shadows and patterns.")
+        46 => said("Zoom", "How large you see the drawing. Tap to open the navigator.")
+        47 => said("Navigator", "Opens a small view of the whole drawing, to move around and zoom.")
+        48 => said("Reference photo", "Shows a photo to draw from, beside or behind your drawing. It is never in the export.")
+        49 => said("Lock canvas", "Keeps the canvas where it is, so your hand can't move, zoom or turn it while you draw. Tap it again to let go. The navigator still works.")
+        50 => said("Size", "Drag up for a bigger brush or eraser, down for a smaller one.")
+        51 => said("Opacity", "Drag down for paint you can see through. With Rub out, lower leaves some of the paint. Cut is always complete.")
+        53 => said("Pick colour", "Tap this, then tap your drawing to take a colour from it.")
+        T_PAD => said("Try the brush", "Draw here to feel what you change. It is not part of your drawing. The bin clears it.")
+        T_CIRCLE => match tool {
+            .Brush => said("Erase", "Hold it with your other hand and your brush erases. Or tap it to lock that on, and tap again to stop.")
+            .Select | .Node => said("Add", "Hold it with your other hand to pick more than one thing. Or tap it to lock that on, and tap again to stop.")
+            .Shape => said("Even", "Hold it with your other hand for a true square or circle. Or tap it to lock that on, and tap again to stop.")
+            _ => said("Whole", "Hold it with your other hand and the whole line changes its width. Or tap it to lock that on, and tap again to stop.")
+        }
+        T_CANVAS => match tool {
+            .Brush => said("Your drawing", "Draw here with the brush. Hold still at the end of a line to make it a clean shape. Two fingers move, zoom and turn the page.")
+            .Eraser => said("Your drawing", "Draw over what you want to remove. Only the layer you are on changes, or only what you selected.")
+            .Pen => said("Your drawing", "Tap to place points, drag for curves. Tap the first point to close the shape.")
+            .Select => said("Your drawing", "Tap a line to select it, then drag it. Pull the frame to resize it, and the dot above it to turn.")
+            .Node => said("Your drawing", "Tap a line to see its points, then drag them. Tap a point twice to switch between smooth and corner.")
+            .Width => said("Your drawing", "Drag from a line, away from its middle, to make it thicker there.")
+            .Fill => said("Your drawing", "Tap in a space that lines close off, and it is filled with your colour.")
+            .Shape => said("Your drawing", "Drag from corner to corner to draw the shape.")
+            .Cut => said("Your drawing", "Tap a line to cut it, or swipe across a piece to remove it.")
+            .Pick => said("Your drawing", "Tap a colour in your drawing to paint with it.")
+        }
+        _ => said("", "")
+    }
+}
+fn colour_words(id: u64) -> (str, str) {
+    match id {
+        300 => said("", "Shows the colour you paint with.")
+        301 => said("", "Shows your second colour, for gradients and brushes that vary their colour.")
+        310 => said("Light and strength", "Drag to make the colour lighter, darker, brighter or greyer.")
+        311 => said("Kind of colour", "Drag to choose red, yellow, green, blue and all between them.")
+        312 => said("Opacity", "Drag to the left to see through the colour. All the way to the right is solid.")
+        _ => said("Ready colours", "Tap one to paint with it. With a line selected, the line gets this colour.")
+    }
+}
+fn layer_words(id: u64, label: str) -> (str, str) {
+    match id {
+        398 => return said("", "Turns the whole drawing into a print: a few inks, each with its own grain. Do this when you are done. Undo brings the drawing back.")
+        400 => return said("New layer", "Adds an empty layer above the one you are on.")
+        401 => return said("", "Fades the whole layer. Your lines do not change, so you can always drag it back.")
+        402 => return said("Blend mode", "How the colours of this layer mix with what is below. Multiply is good for shadows, Screen for light.")
+        403 => return said("Move up", "Puts what you picked, or else the whole layer, one step higher.")
+        404 => return said("Move down", "Puts what you picked, or else the whole layer, one step lower.")
+        405 => return said("Duplicate", "Copies what you picked inside the layer. With nothing picked it copies the whole layer, right above it.")
+        406 => return said("Lock", "Keeps this layer safe: you can't draw on it or select from it. Tap again to open it. With something picked inside the layer, only that is locked.")
+        407 => return said("Merge down", "Puts everything on this layer on the one below, and makes them one.")
+        408 => return said("Delete", "Throws away what you picked inside the layer. With nothing picked it throws the whole layer away. Undo brings it back.")
+        409 => return said("Grain", "Breaks up the colour of this layer into specks of ink, as in a print. Your paint itself does not change.")
+        1650 => return said("", "Takes the grain away.")
+        1660 => return said("", "How much ink there is. Lower shows more gaps.")
+        1661 => return said("", "How small the specks are. Higher is finer.")
+        1662 => return said("", "Makes the grain part of the paint, so blending brushes work on it. After that the sliders no longer change it.")
+        3700 => return said("Move, resize", "Takes everything on this layer in hand: drag it, pull a corner to resize it, or the dot to turn it.")
+        3701 => return said("Shift left", "Moves what you picked, or else the whole layer, a tiny step to the left. Hold it to keep moving.")
+        3702 => return said("Shift up", "Moves what you picked, or else the whole layer, a tiny step up. Hold it to keep moving.")
+        3703 => return said("Shift down", "Moves what you picked, or else the whole layer, a tiny step down. Hold it to keep moving.")
+        3704 => return said("Shift right", "Moves what you picked, or else the whole layer, a tiny step to the right. Hold it to keep moving.")
+        3705 => return said("Opacity", "Fades only what you picked inside the layer. Lines that differ keep their differences.")
+        3706 => return said("Hide", "Hides what you picked. Tap its eye in the list to show it again.")
+        3710 => return said("", "Hides the paint of this layer, while the layers clipped to it keep its shape.")
+        7200 => return said("Rename layer", "Gives this layer another name. A double tap on the layer does the same.")
+        _ => {}
+    }
+    if id >= 410 && id < 480 { return said("Show or hide", "Hides this layer, or shows it again. Hold it to see only this layer.") }
+    if id >= 480 && id < 560 { return said("Layer", "Tap a layer to work on it: it turns blue. Tap it twice to give it another name. The top one lies on top in the drawing.") }
+    if id >= 560 && id < 572 { return (BLENDS[id - 560].clone(), BLEND_WORDS[id - 560].clone()) }
+    if id > 1650 && id < 1660 { return said("Grain", "One of eight looks of printed ink. Tap one to give it to the whole layer.") }
+    let _ = label
+    said("", "")
+}
+const BLEND_WORDS: [str; 12] = [
+    "Covers what is below."
+    "Darkens, like a see-through marker. White disappears. Good for shadows."
+    "Lightens. Black disappears. Good for light and mist."
+    "Makes lights lighter and darks darker."
+    "Keeps the darker colour."
+    "Keeps the lighter colour."
+    "Brightens strongly. Good for glow."
+    "Darkens strongly, with rich colour."
+    "Like Overlay, but gentler."
+    "Shows how far two colours are apart. Gives odd, negative colours."
+    "Adds its colour, and keeps the light and dark from below."
+    "Adds its light and dark, and keeps the colour from below."
+]
+fn file_words(id: u64) -> (str, str) {
+    match id {
+        590 => said("Earlier drawings", "Drawings you worked on before. The one you have now is kept too.")
+        600 => said("New", "Starts an empty drawing. The one you have now goes to Earlier drawings.")
+        601 => said("Open", "Opens a Drawslop file.")
+        602 => said("Save", "Saves the drawing as a file. Your work is also kept by itself, all the time.")
+        603 => said("Save as", "Saves the drawing under another name.")
+        604 => said("Place SVG artwork", "Puts the shapes of an SVG file in your drawing.")
+        605 => said("Export SVG", "Makes a vector file for the web and other drawing programs. Choose below how exact it is.")
+        606 => said("Export PNG", "Makes a normal picture, at the size of your canvas.")
+        607 => said("", "Makes the bars and panels light.")
+        608 => said("", "On: one finger draws. Off: one finger moves the page, and only the pen draws.")
+        609 => said("Export PDF", "Makes a vector file in the best quality, for print and Illustrator. It is large and takes a while.")
+        610 => said("", "For SVG: fewer tones and colours, a smaller file.")
+        611 => said("", "For SVG: follows your paint closely. Start with this one.")
+        612 => said("", "For SVG: leaves out the texture of the paint. You get plain shapes and lines.")
+        _ => said("Earlier drawing", "Tap it to open it. The drawing you have now is kept.")
+    }
+}
+fn panel_words(id: u64, label: str) -> (str, str) {
+    match id {
+        620 => return said("Symmetry off", "You draw as normal, without copies.")
+        621 => return said("Left", "Mirrors left and right while you draw. Good for faces.")
+        622 => return said("Top", "Mirrors top and bottom while you draw. Good for reflections.")
+        623 => return said("Quad", "Mirrors both ways, so you draw four at a time.")
+        624 => return said("Spin", "Repeats your line in a circle around the middle of the canvas.")
+        626 => return said("", "How many times Spin repeats your line.")
+        627 => return said("", "Shows lines to help you put things straight. They are never in the export.")
+        628 => return said("", "Shapes, pen points and nodes jump to the grid. Brush strokes stay free.")
+        629 => return said("", "Gives the canvas a light paper feel. At 0% it is smooth.")
+        640 => return said("3:2", "Makes the canvas 2400 x 1600, wide. Your drawing itself is not stretched.")
+        641 => return said("Square", "Makes the canvas 2000 x 2000. Your drawing itself is not stretched.")
+        642 => return said("A4", "Makes the canvas 2480 x 3508, tall. Your drawing itself is not stretched.")
+        645 => return said("Paper on top", "Lays a sheet of paper over the whole drawing. It is in the PNG, not in the PDF or SVG.")
+        646 => return said("Back", "Goes back to the Canvas panel.")
+        647 => return said("Off", "The page turns freely.")
+        648 => return said("45", "When you turn the page with two fingers, it holds still at every 45 degrees. Turn on to leave it.")
+        649 => return said("90", "When you turn the page with two fingers, it holds still at every quarter turn. Turn on to leave it.")
+        650 => return said("Rectangle", "Draws a rectangle. Hold Even for a square.")
+        651 => return said("Circle", "Draws an oval. Hold Even for a true circle.")
+        652 => return said("Polygon", "Draws a shape with straight sides. Points sets how many corners.")
+        653 => return said("Star", "Draws a star. Points sets how many it has.")
+        654 => return said("Line", "Draws a straight line with your brush.")
+        656 => return said("", "How many corners a polygon has, or how many points a star has.")
+        657 => return said("", "Fills the shape with your colour.")
+        658 => return said("", "Draws the edge of the shape with the brush you used last.")
+        660 => return said("Cut", "Takes lines away for real. What stays are lines of their own, with their own points. Best for line art.")
+        661 => return said("Rub out", "Hides paint, also softly. The lines stay whole underneath, and layers below show through.")
+        662 => return said("", "How wide the eraser is.")
+        663 => return said("Part of a line", "Removes just what you touch. One line becomes two.")
+        664 => return said("", "How much the eraser takes away. At 100% the paint is gone.")
+        665 => return said("Whole line", "Removes every line you touch, completely.")
+        666 => return said("Hard edge", "Rubs out with a round, clean edge.")
+        667 => return said("My brush", "Rubs out with the brush in your hand: same tip, grain and pressure.")
+        4250 => return said("", "Drag until the shape looks right: more ink, or less.")
+        4251 => return said("", "Leaves out dots that are smaller than this.")
+        4252 => return said("", "Turn this on when light and dark are the wrong way round.")
+        4253 => return said("Done", "Keeps the shape under Mine, and puts it on your drawing.")
+        4254 => return said("Cancel", "Closes this without a shape.")
+        4298 => return said("", "Makes a shape from a photo or scan. Clear light and dark works best, such as ink on white paper.")
+        4299 => return said("", "Keeps what you selected, to use again. Find it under Shapes, Textures, Mine.")
+        4720 => return said("", "How clearly you see the paper.")
+        4721 => return said("", "How large the texture of the paper is.")
+        4722 => return said("", "Leaves out the colour of the paper, so your own colours stay as they are.")
+        4890 => return said("Shapes", "Squares, circles, polygons, stars and lines.")
+        4891 => return said("Textures", "Dust, scratches, splatter and more, to lay on your drawing. Shapes you saved are here too.")
+        4900 => return said("Fill", "Keeps the texture as paint, in your colour.")
+        4901 => return said("Erase", "Uses the texture to take paint away from the layer.")
+        4902 => return said("Surprise me", "Makes a new version of the same texture.")
+        4903 => return said("Cancel", "Takes the texture away again.")
+        _ => {}
+    }
+    if id == 637 { return said("No background", "Makes the canvas see-through. The squares only show that; they are never in your exports.") }
+    if id >= 630 && id < 637 { return said("Canvas colour", "Tap one to give the canvas this colour. Your layers stay as they are.") }
+    if id >= 4300 && id < 4600 {
+        return if id % 2 == 0 { said("Your own shape", "Tap it to put it on your drawing, in the colour you have now.") } else { said("Throw away", "Tap it twice to throw this shape away. What you drew with it stays.") }
+    }
+    if id >= 4700 && id < 4720 { return said("Paper", "Tap a paper to lay it over the whole drawing. None takes it away.") }
+    if id >= 4780 && id < 4790 { return said("Group of textures", "Goes to this group in the list.") }
+    if id >= 4800 && id < 4890 { return said("Texture", "Tap it to put it on your drawing. Then drag it, pull its frame, and tap Fill to keep it.") }
+    let _ = label
+    said("", "")
+}
+fn studio_words(id: u64, label: str) -> (str, str) {
+    if id >= T_PAGES && id < T_PAGES + 13 { return said("", page_words(label)) }
+    match id {
+        700 => return said("Close", "Closes Brush Studio.")
+        701 => return said("Clear", "Wipes this test area clean.")
+        709 => return said("", "A natural brush with a grainy tip. It gets pages of its own.")
+        720 | 662 => return said("", "How thick the line is.")
+        721 => return said("", "How much you can see through the paint. For live water: how strong the colour is.")
+        722 => return said("", "Takes small shakes out of your line.")
+        723 => return said("", "The line follows your pen as if on a rope. Good for long, calm curves.")
+        724 => return said("", "Makes a line less perfect, as if drawn by hand.")
+        725 => return said("", "How wet the brush is. With more water, paint runs further into wet paint.")
+        726 => return said("", if label.starts_with("Mixing") { "How much of the other colours the brush picks up. At 0% your colour stays almost clean." } else { "What happens where a stroke crosses itself: the new paint lies on top, or it stays one flat shape." })
+        727 => return said("", "How long the paint lasts. At 100% it never runs out.")
+        728 => return said("", "How clearly you see the ridges in the paint.")
+        730 => return said("", "How thin the line is when you hardly press. At 100% it has one width.")
+        731 => return said("", "How hard you must press for a thick line. The graph below shows it.")
+        732 => return said("", "Press lightly for paler paint.")
+        733 => return said("", "Fast strokes get thinner.")
+        734 => return said("", "Lean the pen for a wider line.")
+        740 => return said("", "How long the point at the start of a line is.")
+        741 => return said("", "How long the point at the end of a line is.")
+        750 | 1040 => return said("", "Lower makes the tip flatter, like a broad-nib pen.")
+        751 | 1041 => return said("", "Turns the tip.")
+        760 => return said("Ribbon", "One smooth line.")
+        761 => return said("Stamps", "A small shape, repeated along the line.")
+        762 => return said("Art", "One drawing, stretched along the whole stroke.")
+        763 => return said("Pattern", "A drawing laid end to end along the stroke.")
+        770 | 1050 | 1311 => return said("", "The distance between one mark and the next.")
+        771 | 1312 => return said("", "How far the marks fly off the line.")
+        772 | 1053 | 1313 => return said("", "How many marks there are at each step.")
+        773 | 1042 | 1315 => return said("", "Turns each mark a little differently.")
+        774 | 1043 | 1314 => return said("", "Makes each mark a little bigger or smaller.")
+        775 => return said("", "Mixes in your second colour, for each mark a bit differently.")
+        776 | 1055 => return said("", "Makes each mark a little lighter or stronger.")
+        777 | 1045 => return said("", "The marks follow the direction of the line.")
+        778 => return said("", "Keeps the colours the artwork had, in place of your own colour.")
+        779 => return said("", "How much of the drawing is kept for the two ends of the line.")
+        797 => return said("", "Uses a picture of your own as the texture.")
+        798 => return said("", "For programmers: write the look of the brush yourself. You can skip this.")
+        800 => return said("", "Makes the texture bigger or smaller.")
+        801 => return said("", "How clearly you see the texture.")
+        802 => return said("", "Turns the texture.")
+        803 => return said("", "Makes the edge of the line soft or sharp.")
+        804 => return said("", "Makes the edge of the line smooth or ragged.")
+        805 => return said("", "The texture bends along with the line.")
+        810 => return said("", "Keeps this brush in the list, under Made by me.")
+        811 => return said("", "Makes a file of this brush, to keep or share.")
+        812 => return said("", "Adds a brush from a file.")
+        813 => return said("", "Puts all settings back to how the brush was.")
+        814 => return said("", "Keeps your changes in this brush.")
+        815 => return said("", "Takes this brush out of the list. What you drew with it stays.")
+        816 => return said("", "Makes this a natural brush with a grainy tip, with pages of its own.")
+        817 => return said("", "Makes this a plain brush that draws one smooth line.")
+        818 => return said("", "Gives this brush another name. Your drawings and its star stay as they are.")
+        1010 => return said("", "Makes a tip from a photo of a mark. Dark on light works best.")
+        1011 => return said("", "Makes a tip from what you drew and selected.")
+        1012 => return said("Invert", "Swaps light and dark in the tip.")
+        1013 => return said("Harden", "Gives the tip a sharper edge.")
+        1014 => return said("Grainy", "Adds grain to the tip.")
+        1015 => return said("Torn", "Makes the edge of the tip ragged.")
+        1020 => return said("", "Makes a paper grain from a photo.")
+        1021 => return said("Surprise me", "Makes a new brush by chance. Tap again for another one.")
+        1030 => return said("", "How much paint each touch gives.")
+        1031 => return said("", "Paint gets darker where one stroke goes over itself.")
+        1044 => return said("", "Makes each mark a little flatter or rounder.")
+        1046 => return said("", "Flips some of the marks, so they look less alike.")
+        1051 => return said("", "Throws the marks to the sides of the line.")
+        1052 => return said("", "Throws the marks forward and back along the line.")
+        1054 => return said("", "Changes how many marks there are at each step.")
+        1060 => return said("", "Makes the paper grain bigger or smaller.")
+        1061 => return said("", "How deep the grain cuts into the paint.")
+        1062 => return said("", "How hard the difference is between paint and paper.")
+        1063 => return said("", "Lets more or less paint through the grain.")
+        1064 => return said("", "At 100% the grain lies still, as real paper does. At 0% it moves along with the tip.")
+        1065 => return said("", "Turns the grain.")
+        1070 => return said("", "Press harder for a wider line.")
+        1071 => return said("", "Press harder for more paint.")
+        1072 => return said("", "Press harder and the paint fills the paper grain.")
+        1073 => return said("", "Press harder for a darker colour.")
+        1074 => return said("", "Press harder and the tip fills up.")
+        1075 => return said("", "Lean the pen for a wider line.")
+        1076 => return said("", "Lean the pen for less paint.")
+        1077 => return said("", "To the left fast strokes get thinner, to the right they get wider. The middle does nothing.")
+        1078 => return said("", "Fast strokes leave more room between the marks.")
+        1079 => return said("", "The tip turns the way the pen leans.")
+        1080 => return said("", "Gives each mark a slightly different colour.")
+        1081 => return said("", "Makes some marks brighter and some greyer.")
+        1082 => return said("", "Makes some marks lighter and some darker.")
+        1083 => return said("", "Mixes in your second colour.")
+        1084 => return said("", "Gives each new stroke a slightly different colour.")
+        1085 => return said("", "Makes some strokes lighter and some darker.")
+        1090 => return said("", "Paint gathers along the edge, as with watercolour.")
+        1091 => return said("", "Draws a darker line around the stroke.")
+        1092 => return said("", "Pigment gathers in the low spots of the paper.")
+        1093 => return said("", "Gives the paint ridges that catch the light.")
+        1300 => return said("Off", "The brush has only one tip.")
+        1310 => return said("", "How big the second tip is next to the first.")
+        1500 => return said("Paint", "The brush lays down your colour.")
+        1501 => return said("Smudge", "The brush drags the paint that is there, like a finger.")
+        1502 => return said("Mix", "The brush mixes your colour with the paint that is there.")
+        1503 => return said("Erase", "The brush takes paint away.")
+        1510 => return said("", "How far the paint is dragged along.")
+        1511 => return said("", "The stroke starts in your own colour, and then smudges.")
+        1512 => return said("", "How much paint the brush picks up from the drawing.")
+        1513 => return said("", "How much of your own colour is on the brush. At 0% it only blends.")
+        1514 => return said("", "How strongly the picked up paint shows in the stroke.")
+        1515 => return said("", "Blue and yellow make green, as with real paint.")
+        1610 => return said("", "How much ink there is. Lower shows more gaps.")
+        1611 => return said("", "Higher makes the grain or the dots smaller.")
+        1612 => return said("", "Makes the ink uneven, with lighter and darker spots.")
+        1613 => return said("", "Press lightly for less ink.")
+        1614 => return said("", "Turns the grain or the dots.")
+        1620 => return said("Dots", "A print made of round dots.")
+        1621 => return said("Lines", "A print made of lines.")
+        1622 => return said("Squares", "A print made of small squares.")
+        1630 => return said("No fade", "The ink is the same everywhere.")
+        1631 => return said("Fade", "The ink gets less along the line.")
+        1632 => return said("Fade across", "The ink gets less from one side of the line to the other.")
+        1634 => return said("", "How much ink is left at the end of the fade.")
+        1635 => return said("", "Which way the ink fades in a filled shape.")
+        _ => {}
+    }
+    if id >= 764 && id < 770 { return said("Shape of the stamp", "The brush repeats this shape along the line.") }
+    if id >= 780 && id < 796 { return said("Material", "What the line seems to be made of. Tap a sample to use it.") }
+    if id >= 1000 && id < 1010 { return said("Start from", "Takes over all settings of this brush, for you to change.") }
+    if id >= 1100 && id < 1200 { return said("Tip", "The shape that touches the paper. Tap one to use it.") }
+    if id >= 1200 && id < 1300 { return said("Paper grain", "The paper you feel through the paint. Tap one to use it.") }
+    if id > 1300 && id < 1310 { return said("", "A way for the second tip to break up the first. Try them, the test area shows the difference.") }
+    if id >= 1400 && id < 1500 { return said("Second tip", "The shape that breaks up the first one. Tap one to use it.") }
+    if id >= 1600 && id < 1610 { return said("Print", "Makes the paint look like ink on paper. Tap a sample to use it.") }
+    if id >= 1624 && id < 1630 { return said("Angle", "The usual angle for one of the four print colours.") }
+    said("", "")
+}
+fn page_words(s: str) -> str {
+    let v: [str; 15] = [
+        "Make|Start from a ready brush, or make a tip or a grain of your own."
+        "Stroke|Size, opacity, and how steady the line is."
+        "Tip|The shape of the tip, and how it turns."
+        "Placement|How close together and how scattered the marks are."
+        "Grain|The paper you feel through the paint."
+        "Pen|What pressing, leaning and speed do."
+        "Colour|Small colour changes for each mark or stroke."
+        "Finish|Wet edges, a dark rim, settled pigment and thick paint."
+        "Second tip|A second shape that breaks up the first."
+        "Pressure|What pressing harder does to the line."
+        "Taper|How long the points at both ends of a line are."
+        "More|Save, rename, share, import or reset the brush."
+        "Mixing|Whether the brush paints, smudges, mixes or erases."
+        "Type|One smooth line, stamps, or a drawing along the stroke."
+        "Material|What the line seems to be made of."
+    ]
+    for e in v {
+        let q = e.split_once("|") ?? continue
+        if q.before == s { return q.after.clone() }
+    }
+    "The size, strength and edge of the material."
+}
+fn edit_words(id: u64) -> (str, str) {
+    match id {
+        900 => said("Duplicate", "Makes a copy of what you selected.")
+        901 => said("Unite", "Makes one shape out of two or more, in one flat colour.")
+        902 => said("Subtract front", "Cuts the front shapes out of the one at the back.")
+        903 => said("Intersect", "Keeps only the part where the shapes overlap.")
+        904 => said("Exclude", "Removes the part where the shapes overlap.")
+        905 => said("Outline stroke", "Turns a line into a filled shape with the same outline.")
+        906 => said("Simplify", "Makes a line smoother, with fewer points.")
+        907 => said("Join / close", "Joins open lines into one, or closes a single line.")
+        908 => said("Flip horizontal", "Mirrors it from left to right.")
+        909 => said("Flip vertical", "Mirrors it from top to bottom.")
+        910 => said("Bring to front", "Puts it on top of everything on its layer.")
+        911 => said("Send to back", "Puts it under everything on its layer.")
+        912 => said("Style", "Opens Brush Studio, to change the brush of the lines you selected.")
+        913 => said("Select same colour", "Finds everything in this colour, on this layer or on all of them, so you can change it in one go.")
+        914 => said("Distort", "Drag a corner for perspective, or a side to slant it.")
+        915 => said("Delete", "Removes what you selected. Undo brings it back.")
+        920 => said("Make brush", "Turns what you selected into a new brush. A long drawing is stretched along the stroke, any other is repeated.")
+        930 => said("Smooth", "Lets the line run through this point without a kink.")
+        931 => said("Corner", "Makes a sharp corner at this point.")
+        932 => said("Break handle", "Makes a kink, but keeps the curve on both sides.")
+        933 => said("Delete", "Takes this point out of the line. The line stays as close to its old shape as it can.")
+        960 => said("Add or remove a width point", "The plus sets a width at this place. The bin takes the point away.")
+        970 => said("", "Makes the whole line thicker or thinner.")
+        971 => said("Add point", "Sets a width at the place you tapped on the line.")
+        972 => said("Delete point", "Takes away the width point you tapped.")
+        973 => said("Simplify", "Makes lines smoother, with fewer points.")
+        980 => said("Path points", "Drag to the right for a smoother line with fewer points. All the way to the left is the line as you drew it.")
+        981 => said("Width points", "Drag to the right to smooth the thickness of the line.")
+        982 => said("", "Smooths every new line you draw by these amounts.")
+        983 => said("Cancel", "Closes this and leaves the line as it was.")
+        984 => said("Done", "Keeps the smoother line.")
+        985 => said("", "Puts the colour just below the lines around the space, so your lines stay clean.")
+        986 => said("", "Puts the colour on the layer you are on. The lines may be on another layer.")
+        987 => said("", "How far the colour goes under the line. Turn it up if you see a thin light edge.")
+        _ => said("", "")
+    }
+}
+fn more_words(id: u64, label: str) -> (str, str) {
+    match id {
+        100 => return said("Brush Studio", "Opens the settings of this brush.")
+        101 => return said("", "Adds Photoshop .abr files, Illustrator .ai files, or brush files from Drawslop.")
+        102 => return said("", "Makes a brush that repeats an SVG drawing along the stroke.")
+        103 => return said("", "Makes a brush that lays an SVG drawing end to end along the stroke.")
+        104 => return said("", "Opens Brush Studio with a brush to start from.")
+        105 => return said("Search", "Type a part of a name, such as ink. Return takes the first one found.")
+        106 => return said("Clear", "Empties the search field.")
+        107 => return said("Your own brushes", "Make a new brush here, or add brushes from a file.")
+        940 => return said("Cut", "Takes what you selected away, ready to paste.")
+        941 => return said("Copy", "Copies what you selected, ready to paste.")
+        942 => return said("Paste", "Puts what you cut or copied on the layer you are on.")
+        946 => return said("", "Opens the brush list. Tap a brush and your lines get it. Tap on to try others. Size, colour and place stay.")
+        943 => return said("To layer", "Moves what you selected to another layer. It stays in the same place.")
+        949 => return said("New layer", "Moves it to a new layer.")
+        9101 => return said("Group", "Makes one group of what you selected. After that one tap takes all of it, and a double tap goes in, to change one line. Ctrl G.")
+        9102 => return said("Ungroup", "Takes the group apart. Everything stays where it is. Ctrl Shift G.")
+        9103 => return said("Hide", "Hides this group. It is not in an export either. With nothing selected there is a button to show it again.")
+        9104 => return said("Lock", "Keeps this group as it is: it can't be selected or erased. With nothing selected there is a button to unlock it.")
+        9105 => return said("", "Brings back the groups you hid.")
+        9106 => return said("", "Lets you select and change the locked groups again.")
+        9107 => return said("Name of the group", "Tap it to give the group another name.")
+        3830 => return said("Gradient", "Gives the filled shapes you selected a gradient. Drag the ends on your drawing, and tap the strip below for more colours.")
+        3800 => return said("Linear", "The colours go in a straight line.")
+        3801 => return said("Round", "The colours go from the middle outwards. Drag the small dot to make an oval.")
+        3802 => return said("Sweep", "The colours turn around a point.")
+        3803 => return said("Remove", "Takes the gradient away and leaves the first colour.")
+        3804 => return said("Done", "Puts the handles away. The gradient stays.")
+        3805 => return said("Colours", "Tap the strip to add a colour. Drag a dot to move it, or drag it off the strip to delete it.")
+        3806 => return said("Colour", "Opens the colours, to change the one you picked on the strip.")
+        3807 => return said("", "How solid this colour is. At nothing the gradient fades out there.")
+        3808 => return said("Reverse", "Turns the order of the colours around.")
+        3809 => return said("Delete", "Takes the picked colour out of the gradient.")
+        3831 => return said("Solid", "New fills get one colour.")
+        3832 => return said("Linear", "New fills go from your colour to the second colour, in a straight line.")
+        3833 => return said("Round", "New fills go from your colour in the middle to the second colour.")
+        9109 => return said("Mask inside", "Shows what you selected only inside another shape or group. Tap this, then tap that shape. Nothing is cut away, and the mask follows when you move or change either one.")
+        9110 => return said("Remove mask", "Shows what you selected whole again.")
+        9108 => return said("Whole layer", "Lets go of what you selected, so the eraser works on the whole layer again.")
+        950 => return said("Navigator", "Drag the frame to move around, or tap where you want to go.")
+        951 => return said("Zoom out", "Makes the view a step smaller.")
+        952 => return said("Zoom in", "Makes the view a step larger.")
+        953 => return said("", "Slide to zoom in or out. Two fingers on the page do the same.")
+        954 => return said("Fit", "Shows the whole canvas.")
+        955 => return said("100%", "Shows the drawing at its normal size.")
+        956 => return said("Straighten", "Turns the page upright again.")
+        7100 => return said("Inside: off", "You paint everywhere. This is the normal setting.")
+        7101 => return said("Inside: layer", "You paint only where this layer already has paint. Good for shading a shape.")
+        7102 => return said("Inside: area", "You paint only in the closed space, or on the shape, where your stroke begins.")
+        7110 => return said("Add a photo", "Picks a photo to draw from. It is only for you and never in the export.")
+        7111 => return said("Beside", "Shows the photo in a small window of its own.")
+        7112 => return said("Behind", "Puts the photo behind your drawing, so you can trace it.")
+        7113 => return said("Hidden", "Puts the photo away, but keeps it for later.")
+        7115 => return said("", "Makes the photo stronger or fainter.")
+        7116 => return said("", "Makes the photo larger or smaller.")
+        7117 => return said("", "Lets you drag the photo to another place. Tap Done moving before you draw again.")
+        7118 => return said("", "Makes the photo as large as the canvas.")
+        7119 => return said("", "Picks another photo.")
+        7120 => return said("", "Takes the photo out of the drawing.")
+        7130 => return said("Reference photo", "Drag it to another place. Pull its corner to resize it.")
+        _ => {}
+    }
+    if id >= 5000 && id < 6000 {
+        return match label {
+            "Favourites" => said("", "The brushes you gave a star.")
+            "Recent" => said("", "The brushes you used last, newest first.")
+            "Live" => said("", "Brushes with paint that flows or mixes on the canvas.")
+            "Made by me" => said("", "Your own brushes, and the place to add more.")
+            _ => said("", "Shows the brushes of this kind. The number is how many there are.")
+        }
+    }
+    if id >= 7000 && id < 7100 { return said("", "Moves what you selected to this layer.") }
+    if id >= 10000 && id < 20000 { return said("", "Tap a brush to draw with it. Hold it, or tap its pencil, to give it another name.") }
+    if id >= ROW_ID && id < 70000 {
+        return match (id - ROW_ID) % 8 {
+            0 => said("", "Tap it to select this in your drawing. Hold the round Add button, or a second finger here, to pick more. Double tap a group to give it another name.")
+            1 => said("Open or close", "Shows what is in here, the topmost first. Lines one after another with the same brush and colour are one row.")
+            2 => said("Show or hide group", "Hides this group. Hidden groups are not in an export.")
+            3 => said("Lock group", "Keeps this group as it is: it can't be selected or erased. Tap again to unlock it.")
+            _ => said("Move", "Drag this up or down to put it over or under other things, in a group, or on another layer.")
+        }
+    }
+    if id >= 20000 && id < 30000 { return said("Favourite", "Keeps this brush under Favourites. Tap the star again to take it out.") }
+    if id >= 30000 && id < 40000 { return said("Rename brush", "Gives this brush another name.") }
+    said("", "")
+}

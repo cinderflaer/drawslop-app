@@ -1,0 +1,39 @@
+namespace drawslop
+
+test "the bar of a drawing that opens only goes on, and leaves when all of it is painted" {
+    let a = App {}
+    a.now = 1000.0
+    a.loader_step(true, 1.0)
+    assert !a.loader.on
+    a.opening = true
+    a.loader_step(false, 0.0)
+    assert a.loader.on && a.loader.since == 1000.0
+    a.opening = false
+    a.loader_step(true, 0.4)
+    let p = a.loader.part
+    assert p > 0.5 && p < 0.6
+    // A picture painted anew after a fault of the chip does not send it back.
+    a.loader_step(true, 0.1)
+    assert a.loader.part == p
+    // However long it takes: it stays until the paint is there.
+    a.now = 200000.0
+    a.loader_step(true, 0.9)
+    assert a.loader.on
+    for _ in 0..5 { a.loader_step(false, 1.0) }
+    assert !a.loader.on
+}
+test "somebody who draws gets the bar out of the way" {
+    let a = App {}
+    a.opening = true
+    a.loader_step(false, 0.0)
+    a.opening = false
+    a.drag = .Ink
+    a.loader_step(true, 0.5)
+    assert !a.loader.on
+}
+test "the picture of a drawing stays up as long as its paint is not there" {
+    let a = App {}
+    a.look = LastLook { on: true, x: a.doc.x, y: a.doc.y, w: a.doc.w, h: a.doc.h, since: 0.0 }
+    a.now = 120000.0
+    assert a.look_stays()
+}

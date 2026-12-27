@@ -1,0 +1,156 @@
+namespace drawslop
+
+/// A wash from dark to light brown with waves in it, on a page or cut round.
+fn brown_waves(w: u64, h: u64, jump: bool) -> Shot {
+    let s = Shot { px: Vec.filled(w * h * 4, 255), w: w, h: h, k: 2.5 }
+    for y in 0..h { for x in 0..w {
+        let t = x.to_f32() / w.to_f32() + std.f32.sin(y.to_f32() * 0.12 + x.to_f32() * 0.05) * 0.12
+        let i = (y * w + x) * 4
+        let c = clampf(40.0 + 80.0 * t, 30.0, 130.0)
+        // A white stripe in the dark: a border anyone sees.
+        let far = jump && x > 20 && x < 40
+        s.px[i] = if far { 250 } else { c.to_u8() }
+        s.px[i + 1] = if far { 250 } else { (c * 0.7).to_u8() }
+        s.px[i + 2] = if far { 250 } else { (c * 0.4).to_u8() }
+    } }
+    s
+}
+test "close shades are written as steps on each other, in far less" {
+    let s = brown_waves(400, 300, false)
+    let o = std.bytes.Bytes.new()
+    let _ = put_seen(mut o, s, [], detail_of(1), "Stroke-1-1", "", false)
+    let t = o.to_str() ?? ""
+    assert t.contains("Stroke-1-1-cut") && t.contains("-colours")
+    // From dark to light.
+    let was: u64 = 0
+    let n: u64 = 0
+    for q in t.split("-colours\">")[1].split("<path fill=\"#") {
+        n += 1
+        if n < 2 { continue }
+        let c = (hexed(q.byte(0)) * 16 + hexed(q.byte(1))) * 1
+        assert c + 1 >= was
+        was = c
+    }
+    assert n > 5
+}
+fn hexed(c: u8) -> u64 { if c > 57 { c.to_u64() - 87 } else { c.to_u64() - 48 } }
+test "every shade in the stack lies within the one below it, and all colours are still there" {
+    let s = brown_waves(200, 120, false)
+    let pal: Vec<Col> = []
+    // Out of order, and one that nobody has.
+    for v in [80.0f32, 40.0, 120.0, 60.0, 100.0] { pal.push(Col { r: v, g: v * 0.7, b: v * 0.4 }) }
+    pal.push(Col { r: 0.0, g: 0.0, b: 255.0 })
+    let q = by_shade(nearest(s, move pal, 32, 1.0), 200, 120, false) ?? Shaded {}
+    let t = q.under.clone()
+    assert t.pal.len() == 5 && q.all.pal.len() == 5 && q.all.lab == t.lab
+    for k in 1..5u64 { assert t.pal[k].r > t.pal[k - 1].r }
+    let last = 200u64 * 120 + 1
+    for k in 0..5u64 {
+        let .Some(f) = shade_field(t, 200, 120, k.to_u8()) else { assert false }
+        let n = 0u64
+        for v in f.on { n += v.to_u64() }
+        assert n > 0 && n < last
+        if k == 0 { assert n == 200 * 120 }
+        last = n
+    }
+    // The colour each pixel got is the nearest there is, but for specks.
+    let off = 0u64
+    for i in 0..200u64 * 120 { if std.f32.abs(t.pal[t.lab[i].to_u64()].r - s.px[i * 4].to_f32()) > 12.0 { off += 1 } }
+    assert off < 100
+}
+test "a border that anyone sees is followed closely, one between close shades loosely" {
+    let s = brown_waves(300, 200, true)
+    let pal: Vec<Col> = []
+    for v in [40.0f32, 50.0, 60.0, 70.0, 80.0, 90.0, 100.0, 110.0, 120.0] { pal.push(Col { r: v, g: v * 0.7, b: v * 0.4 }) }
+    pal.push(Col { r: 250.0, g: 250.0, b: 250.0 })
+    let q = by_shade(nearest(s, move pal, 32, 1.0), 300, 200, false) ?? Shaded {}
+    let t = q.all.clone()
+    // White goes on top of the browns, and they go on under it.
+    let white = q.under.pal.len().to_u8()
+    assert t.pal.len() == white.to_u64() + 1 && t.pal[white.to_u64()].r == 250.0
+    assert t.lab[100 * 300 + 30] == white && q.under.lab[100 * 300 + 30] < white
+    let a: Vec<u8> = Vec.filled(300 * 200, 255)
+    let r = borders(colour_field(t, 300, 200, white, 127.5, true) ?? Fieldmap {}, a, s, t, 0.0)
+    assert loosened(mut r, t, 300, 200)
+    let (near, n) = (0u64, 0u64)
+    for i in 0..r.p.len() { if r.p[i].y > 3.0 && r.p[i].y < 197.0 {
+        n += 1
+        if r.loose[i] < 1.05 { near += 1 }
+        assert std.f32.abs(r.p[i].x - 21.0) < 1.6 || std.f32.abs(r.p[i].x - 40.0) < 1.6
+    } }
+    assert n > 300 && near == n
+}
+test "hairs are rough, a wash with waves is not, and a wash gets shades too close to see" {
+    let s = brown_waves(600, 400, false)
+    assert roughness(s) < ROUGH * 0.5
+    let o = std.bytes.Bytes.new()
+    let _ = put_seen(mut o, s, [], detail_of(1), "Stroke-1-1", "", false)
+    let was: u64 = 0
+    let n: u64 = 0
+    for q in (o.to_str() ?? "").split("-colours\">")[1].split("<path fill=\"#") {
+        n += 1
+        if n < 2 { continue }
+        let c = hexed(q.byte(0)) * 16 + hexed(q.byte(1))
+        // In red, the strongest of the three.
+        if n > 2 { assert c <= was + 5 }
+        was = c
+    }
+    assert n > 20
+    for i in 0..600u64 * 400 { if (i % 600 + i / 600) / 2 % 3 == 0 { for j in 0..3u64 { s.px[i * 4 + j] = s.px[i * 4 + j] / 4 * 5 } } }
+    assert roughness(s) > ROUGH
+}
+test "shades that lie side by side stay steps, a colour that jumps out goes on top" {
+    // Four shades in a row, and a fifth that only borders on the darkest.
+    let m: Vec<u64> = Vec.filled(25, 0)
+    for e in [(0u64, 1u64, 100u64), (1, 2, 100), (2, 3, 100), (0, 4, 30)] {
+        m[e.0 * 5 + e.1] = e.2
+        m[e.1 * 5 + e.0] = e.2
+    }
+    let q = steps_of(m, 5)
+    assert q.0 == [true, true, true, true, false] && q.1 == 330
+}
+test "a wash that changes hue one way and lightness the other keeps each colour by itself, and gaps in solid paint stay" {
+    let s = brown_waves(300, 200, false)
+    let q = s.clone()
+    for y in 0..200u64 { for x in 0..300u64 {
+        let i = (y * 300 + x) * 4
+        q.px[i] = (200 - x / 3).to_u8()
+        q.px[i + 1] = (90 + x / 5).to_u8()
+        q.px[i + 2] = (60 + y / 2).to_u8()
+        // Gaps of two by two pixels.
+        if x % 20 < 2 && y % 20 < 2 { for j in 0..4u64 { s.px[i + j] = 0 } }
+    } }
+    let a = std.bytes.Bytes.new()
+    let _ = put_seen(mut a, q, [], detail_of(1), "Stroke-1-1", "", false)
+    assert !(a.to_str() ?? "").contains("-cut")
+    let b = std.bytes.Bytes.new()
+    let _ = put_seen(mut b, s, [], detail_of(1), "Stroke-1-1", "", false)
+    let t = b.to_str() ?? ""
+    assert t.contains("-cut")
+    let n: u64 = 0
+    for _ in t.split("</mask>")[0].split("q") { n += 1 }
+    // 15 by 10 of them, less the 24 at the rim.
+    assert n > 126
+}
+test "a soft stroke in several colours has its colours once, and all its strengths in one mask" {
+    let s = Shot { px: Vec.filled(300 * 200 * 4, 0), w: 300, h: 200, k: 2.5 }
+    for y in 0..200u64 { for x in 0..300u64 {
+        let i = (y * 300 + x) * 4
+        let a = clampf(300.0 - pt(x.to_f32() - 150.0, (y.to_f32() - 100.0) * 1.5).len() * 2.2, 0.0, 255.0)
+        // Three colours in broad stripes.
+        let c = [[200.0f32, 60.0, 40.0], [60.0, 70.0, 80.0], [230.0, 150.0, 120.0]][x / 25 % 3]
+        for j in 0..3u64 { s.px[i + j] = (c[j] * a / 255.0).to_u8() }
+        s.px[i + 3] = a.to_u8()
+    } }
+    let o = std.bytes.Bytes.new()
+    let _ = put_seen(mut o, s, [], detail_of(1), "Stroke-1-1", "", false)
+    let t = o.to_str() ?? ""
+    assert t.split("<mask").len() == 2 && t.split("-colours\">").len() == 2 && !t.contains("<use") && !t.contains("clipPath")
+    // Every strength lies in it, each on the one before.
+    assert t.split("</mask>")[0].split("<path").len() > 4
+    // A PDF has no masks: there it is cut, once for each.
+    let p = std.bytes.Bytes.new()
+    let _ = put_seen(mut p, s, [], Detail { steps: false, ..detail_of(1) }, "Stroke-1-1", "", false)
+    let q = p.to_str() ?? ""
+    assert !q.contains("<mask") && q.contains("<clipPath") && q.contains("<use")
+}

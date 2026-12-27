@@ -1,0 +1,77 @@
+/// Eight pixels at a time give to the bit what one at a time gave.
+namespace drawslop
+
+/// The dark and the light tone of the three by three pixels around every pixel.
+fn near_plain(px: Vec<u8>, w: u64, h: u64, wrap: bool) -> (Vec<u8>, Vec<u8>) {
+    let dark: Vec<u8> = Vec.filled(w * h, 0)
+    let pale: Vec<u8> = Vec.filled(w * h, 0)
+    if px.len() != w * h { return (dark, pale) }
+    // Shares of the nine pixels: 1 2 1, 2 4 2, 1 2 1.
+    let share: [i32; 9] = [1, 2, 1, 2, 4, 2, 1, 2, 1]
+    let v: [i32; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    for y in 0..h {
+        let up = (if y > 0 { y - 1 } else { if wrap { h - 1 } else { 0 } }) * w
+        let mid = y * w
+        let down = (if y + 1 < h { y + 1 } else { if wrap { 0 } else { y } }) * w
+        for x in 0..w {
+            let i = mid + x
+            let l = if x > 0 { x - 1 } else { if wrap { w - 1 } else { 0 } }
+            let r = if x + 1 < w { x + 1 } else { if wrap { 0 } else { x } }
+            v[0] = px[up + l].to_i32()
+            v[1] = px[up + x].to_i32()
+            v[2] = px[up + r].to_i32()
+            v[3] = px[mid + l].to_i32()
+            v[4] = px[i].to_i32()
+            v[5] = px[mid + r].to_i32()
+            v[6] = px[down + l].to_i32()
+            v[7] = px[down + x].to_i32()
+            v[8] = px[down + r].to_i32()
+            let mean = v[0] + v[2] + v[6] + v[8] + (v[1] + v[3] + v[5] + v[7]) * 2 + v[4] * 4
+            let above: i32 = 0
+            let light: i32 = 0
+            let all: i32 = 0
+            for k in 0..9u64 {
+                let z = v[k] * 16 - mean
+                let q = z * z / 16 * share[k]
+                all += q
+                if z > 0 {
+                    above += z * share[k]
+                    light += q
+                }
+            }
+            if above < 256 {
+                dark[i] = ((mean + 8) / 16).to_u8()
+                pale[i] = dark[i]
+                continue
+            }
+            let m = mean.to_f32() / 16.0
+            let hi = light.to_f32() / above.to_f32()
+            let lo = (light - all).to_f32() / above.to_f32()
+            let gx = (v[2] + v[8] - v[0] - v[6] + (v[5] - v[3]) * 2).to_f32()
+            let gy = (v[6] + v[8] - v[0] - v[2] + (v[7] - v[1]) * 2).to_f32()
+            // The share of the variation that an even slope explains.
+            let run = (gx * gx + gy * gy) * 2.0 / all.to_f32()
+            let e = 1.0 - sm(0.9, 0.98, run) * (1.0 - sm(51.0, 102.0, hi - lo))
+            dark[i] = clampf(m + lo * e + 0.5, 0.0, 255.0).to_u8()
+            pale[i] = clampf(m + hi * e + 0.5, 0.0, 255.0).to_u8()
+        }
+    }
+    (dark, pale)
+}
+pub test "tones around pixels are the same eight at a time" {
+    let seed: u64 = 12345
+    for t in 0..4u64 { for size in [(1u64, 1u64), (3u64, 7u64), (8u64, 8u64), (61u64, 40u64), (130u64, 90u64)] {
+        let w = size.0
+        let h = size.1
+        let px: Vec<u8> = []
+        for i in 0..w * h {
+            seed = (seed * 48271) % 2147483647
+            px.push(if t == 0 { (seed % 256).to_u8() } else { if t == 1 { ((i % w) * 3 % 256).to_u8() } else { if t == 2 { (100 + seed % 13).to_u8() } else { if seed % 5 == 0 { 255 } else { ((i / w) * 9 % 200).to_u8() } } } })
+        }
+        for wrap in [true, false] {
+            let a = near_plain(px, w, h, wrap)
+            let b = near_all(px, w, h, wrap)
+            for i in 0..w * h { assert a.0[i] == b[i * 2] && a.1[i] == b[i * 2 + 1] }
+        }
+    } }
+}

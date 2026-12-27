@@ -1,0 +1,544 @@
+namespace drawslop
+
+priv fn sheet() -> App needs { Host } {
+    let a = App {}
+    a.presets = presets()
+    a.brush = a.presets[0].b
+    a.w = 1200.0
+    a.h = 800.0
+    a.font = Vec.filled(380, Glyph {})
+    Host.glyphs(mut a.font)
+    a.sync_dirty()
+    a.reset()
+    a.fit_view()
+    a
+}
+priv fn square(x: f32, y: f32, s: f32) -> Shape {
+    Shape { paths: [poly_path([pt(x, y), pt(x + s, y), pt(x + s, y + s), pt(x, y + s)])], fill: true, stroke: false }
+}
+test "drawing a stroke, undoing and redoing it" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = sheet()
+        let at = a.screen(pt(400.0, 400.0))
+        let _ = a.event(Ev { kind: 1, x: at.x, y: at.y, p: 0.5, dev: 1, id: 7 })
+        for i in 1..40u64 { let _ = a.event(Ev { kind: 2, x: at.x + i.to_f32() * 5.0, y: at.y, p: 0.5, dev: 1, id: 7, t: i.to_u32() * 8 }) }
+        let _ = a.event(Ev { kind: 3, x: at.x + 195.0, y: at.y, p: 0.0, dev: 1, id: 7, t: 330 })
+        assert a.doc.layers[0].items.len() == 1
+        let id = a.doc.layers[0].items[0]
+        assert a.pool[id].sh.paths[0].a.len() <= 5
+        a.do_undo()
+        assert a.doc.layers[0].items.len() == 0
+        a.do_redo()
+        assert a.doc.layers[0].items.len() == 1
+    }
+}
+test "subtract on the canvas keeps one editable shape and undoes" {
+    provide { Host, std.sys.Host } {
+        let a = sheet()
+        let p = a.add(square(0.0, 0.0, 100.0))
+        let q = a.add(square(50.0, 50.0, 100.0))
+        a.sel = [p, q]
+        a.bool_sel(.Subtract)
+        assert a.doc.layers[0].items.len() == 1
+        let r = rings(a.pool[a.sel[0]].sh, 0.05)
+        assert std.f32.abs(std.f32.abs(area(r[0])) - 7500.0) < 60.0
+        a.do_undo()
+        assert a.doc.layers[0].items.len() == 2
+    }
+}
+test "a document survives saving and loading" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = sheet()
+        let _ = a.add(square(10.0, 20.0, 30.0))
+        a.mark()
+        a.new_layer("Ink")
+        a.doc.layers[1].blend = 3
+        let t = a.encode(true)
+        let b = sheet()
+        assert b.load_text(t)
+        assert b.doc.layers.len() == 2 && b.doc.layers[1].blend == 3 && b.doc.layers[1].name == "Ink"
+        assert std.f32.abs(b.pool[b.doc.layers[0].items[0]].sh.paths[0].a[0].p.y - 20.0) < 0.01
+        assert !b.load_text("not a drawing")
+    }
+}
+test "the vector eraser splits a path in two" {
+    let q = Path { a: [Anchor { p: pt(0.0, 0.0), i: pt(0.0, 0.0), o: pt(33.0, 0.0) }, Anchor { p: pt(100.0, 0.0), i: pt(66.0, 0.0), o: pt(100.0, 0.0) }] }
+    let r = cut_path(q, pt(50.0, -20.0), pt(50.0, 20.0), 5.0, 0.0)
+    if r is .Some(v) {
+        assert v.len() == 2
+        let e = v[0].a[v[0].a.len() - 1].p.x
+        assert e > 43.0 && e < 46.5
+    } else { assert false }
+    assert cut_path(q, pt(50.0, 20.0), pt(60.0, 20.0), 5.0, 0.0).is_none()
+}
+test "a straight drag selects like a box, a loop like a lasso" {
+    let a = App {}
+    a.trail = [pt(0.0, 0.0), pt(5.0, 5.0), pt(10.0, 10.0)]
+    assert std.f32.abs(area(a.lasso())) > 99.0
+    a.trail = [pt(0.0, 0.0), pt(10.0, 0.0), pt(10.0, 10.0), pt(0.0, 9.0)]
+    assert a.lasso().len() == 4 && a.lasso()[3].y == 9.0
+}
+test "pressure reaches opacity on every width setting, and old files still open" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = sheet()
+        a.brush = Brush { size: 40.0, min_size: 1.0, press_op: 1.0, look: Look { mat: 5 } }
+        let at = a.screen(pt(400.0, 400.0))
+        let _ = a.event(Ev { kind: 1, x: at.x, y: at.y, p: 0.1, dev: 1, id: 7 })
+        for i in 1..80u64 { let _ = a.event(Ev { kind: 2, x: at.x + i.to_f32() * 5.0, y: at.y, p: 0.1 + i.to_f32() * 0.01, dev: 1, id: 7, t: i.to_u32() * 8 }) }
+        let _ = a.event(Ev { kind: 3, x: at.x + 395.0, y: at.y, p: 0.0, dev: 1, id: 7, t: 640 })
+        let sh = a.pool[a.doc.layers[0].items[0]].sh.clone()
+        let r = spine(flatten(sh.paths[0], 0.03, 8), sh.brush, false)
+        assert r[2].a < 0.25 && r[r.len() - 1].a > 0.7
+        assert std.f32.abs(r[2].h - r[r.len() - 1].h) < 0.1
+        let old = Shape { paths: [Path { a: [Anchor { w: 0.5 }, Anchor { p: pt(50.0, 0.0), i: pt(50.0, 0.0), o: pt(50.0, 0.0), w: 0.5 }] }] }
+        let _ = a.add(old)
+        let text = a.encode(true)
+        assert text.contains(",\"f\":-1")
+        let b = sheet()
+        assert b.load_text(text.replace(",\"f\":-1.0", "").replace(",\"f\":-1", ""))
+        assert b.pool[1].sh.paths[0].a[0].f < 0.0
+    }
+}
+test "the studio pad takes strokes without touching the canvas" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = sheet()
+        a.studio = true
+        a.build_ui()
+        let x = a.pad_z.x + 30.0
+        let y = a.pad_z.y + 80.0
+        let _ = a.event(Ev { kind: 1, x: x, y: y, p: 0.5, dev: 1, id: 7 })
+        for i in 1..30u64 { let _ = a.event(Ev { kind: 2, x: x + i.to_f32() * 4.0, y: y, p: 0.5, dev: 1, id: 7, t: i.to_u32() * 8 }) }
+        a.build_ui()
+        let _ = a.event(Ev { kind: 3, x: x + 116.0, y: y, p: 0.0, dev: 1, id: 7, t: 240 })
+        assert a.pad.len() == 1 && a.pad[0].len() > 10 && a.drag == .None
+        assert a.doc.layers[0].items.len() == 0
+    }
+}
+test "the navigator slider zooms and its map moves the view" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = sheet()
+        a.nav = true
+        a.build_ui()
+        let found = false
+        let zs = a.zones.clone()
+        let was = a.zoom
+        for z in zs { if z.w > 299.0 && z.w < 301.0 {
+            found = true
+            let _ = a.event(Ev { kind: 1, x: z.x + 220.0, y: z.y + z.h - 76.0, p: 0.5, id: 1 })
+            a.build_ui()
+            a.press = false
+            let _ = a.event(Ev { kind: 3, x: z.x + 220.0, y: z.y + z.h - 76.0, id: 1 })
+            a.build_ui()
+            a.rel = false
+            a.hot = 0
+            assert a.zoom > was * 2.0
+            let _ = a.event(Ev { kind: 1, x: z.x + 24.0, y: z.y + 24.0, p: 0.5, id: 1 })
+            a.build_ui()
+            let c = a.world(pt(a.w * 0.5, a.h * 0.5))
+            assert c.x < 200.0 && c.y < 200.0
+        } }
+        assert found
+    }
+}
+test "the corner circle holds, locks, and never sticks" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = sheet()
+        a.build_ui()
+        let c = a.circle_at()
+        let at = a.screen(pt(400.0, 400.0))
+        let finger = Ev { dev: 2, id: 3, x: c.x, y: c.y }
+        let pen = Ev { dev: 1, id: 7, x: at.x, y: at.y, p: 0.5 }
+        // Whichever of the two lifts first, the stroke erases and nothing stays down.
+        for pen_first in [true, false] {
+            a.now += 1000.0
+            let _ = a.event(Ev { kind: 1, ..finger })
+            a.build_ui()
+            assert a.circle
+            a.now += 100.0
+            let _ = a.event(Ev { kind: 1, ..pen })
+            assert a.rubbing() && a.tmp_erase
+            let _ = a.event(Ev { kind: 2, ..finger })
+            let _ = a.event(Ev { kind: 2, x: at.x + 40.0, ..pen })
+            assert a.trail.len() == 2 || a.ink.pts.len() > 0
+            let _ = a.event(if pen_first { Ev { kind: 3, ..pen } } else { Ev { kind: 3, ..finger } })
+            assert a.circle == pen_first && (a.drag == .None) == pen_first
+            let _ = a.event(if pen_first { Ev { kind: 3, ..finger } } else { Ev { kind: 3, ..pen } })
+            a.build_ui()
+            assert !a.circle && !a.circ_lock && !a.down && a.drag == .None && a.touches.len() == 0 && !a.tmp_erase
+            assert !a.lent && a.brush.dab.tool != 3
+        }
+        // One pointer only, as over Moonlight: tap locks, tap again unlocks, a tool change unlocks.
+        let mouse = Ev { id: 1, x: c.x, y: c.y }
+        for locked in [true, false, true] {
+            a.now += 1000.0
+            let _ = a.event(Ev { kind: 1, ..mouse })
+            a.now += 80.0
+            let _ = a.event(Ev { kind: 3, ..mouse })
+            a.build_ui()
+            assert a.circ_lock == locked && a.circle == locked
+        }
+        let _ = a.event(Ev { kind: 1, id: 1, x: at.x, y: at.y })
+        assert a.rubbing()
+        let _ = a.event(Ev { kind: 3, id: 1, x: at.x, y: at.y })
+        assert a.circle
+        a.tool = .Select
+        a.build_ui()
+        assert !a.circle && !a.circ_lock
+        // A long press is only a hold, and a cancelled one lets go.
+        let _ = a.event(Ev { kind: 1, ..mouse })
+        a.now += 600.0
+        assert a.circle
+        let _ = a.event(Ev { kind: 11, id: 1 })
+        assert !a.circle && !a.circ_lock
+        a.tool = .Fill
+        a.build_ui()
+        let _ = a.event(Ev { kind: 1, ..mouse })
+        assert !a.circle && !a.circ_on
+        let _ = a.event(Ev { kind: 3, ..mouse })
+    }
+}
+test "a finger on a slider gives way to the pen without sticking" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = sheet()
+        a.build_ui()
+        let at = a.screen(pt(400.0, 400.0))
+        let _ = a.event(Ev { kind: 1, dev: 2, id: 3, x: 30.0, y: 300.0 })
+        a.build_ui()
+        assert a.down
+        let _ = a.event(Ev { kind: 1, dev: 1, id: 7, x: at.x, y: at.y, p: 0.5 })
+        assert !a.down && a.drag == .Ink
+        let _ = a.event(Ev { kind: 3, dev: 2, id: 3, x: 30.0, y: 300.0 })
+        assert a.drag == .Ink
+        let _ = a.event(Ev { kind: 3, dev: 1, id: 7, x: at.x, y: at.y })
+        assert a.drag == .None && a.touches.len() == 0 && a.doc.layers[0].items.len() == 1
+    }
+}
+test "a touch the system takes away lets go" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = sheet()
+        a.build_ui()
+        let at = a.screen(pt(400.0, 400.0))
+        // A finger on a slider.
+        let _ = a.event(Ev { kind: 1, dev: 2, id: 3, x: 30.0, y: 300.0 })
+        a.build_ui()
+        assert a.down && a.drag == .Ui
+        let _ = a.event(Ev { kind: 11, dev: 2, id: 3, x: 30.0, y: 300.0 })
+        assert !a.down && a.drag == .None && a.touches.len() == 0
+        // The pen halfway a stroke: what was drawn stays, the next one works.
+        let _ = a.event(Ev { kind: 1, dev: 1, id: 7, x: at.x, y: at.y, p: 0.5 })
+        assert a.drag == .Ink
+        let _ = a.event(Ev { kind: 11, dev: 1, id: 7, x: at.x, y: at.y })
+        assert a.drag == .None && a.touches.len() == 0 && !a.lent
+        let _ = a.event(Ev { kind: 1, dev: 1, id: 8, x: at.x, y: at.y, p: 0.5 })
+        let _ = a.event(Ev { kind: 3, dev: 1, id: 8, x: at.x, y: at.y })
+        assert a.drag == .None && a.doc.layers[0].items.len() > 0
+    }
+}
+test "a palm that lands before the pen moves nothing and undoes nothing" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = sheet()
+        a.build_ui()
+        a.now = 5000.0
+        let at = a.screen(pt(400.0, 400.0))
+        let pen = Ev { dev: 1, id: 7, x: at.x, y: at.y, p: 0.5 }
+        // One line first, so the app knows there is a pen.
+        let _ = a.event(Ev { kind: 1, ..pen })
+        let _ = a.event(Ev { kind: 2, x: at.x + 40.0, t: 8, ..pen })
+        let _ = a.event(Ev { kind: 3, x: at.x + 60.0, t: 16, ..pen })
+        assert a.doc.layers[0].items.len() == 1
+        a.now += 2000.0
+        let pan = a.pan
+        let zoom = a.zoom
+        let palm = Ev { dev: 2, id: 20, x: at.x + 200.0, y: at.y + 200.0 }
+        let edge = Ev { dev: 2, id: 21, x: at.x + 300.0, y: at.y + 260.0 }
+        let _ = a.event(Ev { kind: 1, ..palm })
+        let _ = a.event(Ev { kind: 2, x: at.x + 215.0, ..palm })
+        let _ = a.event(Ev { kind: 1, ..edge })
+        let _ = a.event(Ev { kind: 2, x: at.x + 360.0, ..edge })
+        a.now += 90.0
+        let _ = a.event(Ev { kind: 1, t: 100, ..pen })
+        assert a.pan.dist(pan) < 0.001 && a.zoom == zoom && a.drag == .Ink
+        let _ = a.event(Ev { kind: 2, x: at.x + 420.0, ..edge })
+        let _ = a.event(Ev { kind: 2, x: at.x + 40.0, t: 108, ..pen })
+        assert a.pan.dist(pan) < 0.001 && a.zoom == zoom
+        let _ = a.event(Ev { kind: 3, x: at.x + 60.0, t: 116, ..pen })
+        let _ = a.event(Ev { kind: 3, ..edge })
+        let _ = a.event(Ev { kind: 3, ..palm })
+        assert a.doc.layers[0].items.len() == 2 && a.touches.len() == 0
+    }
+}
+test "a line the system cuts off is kept, a touch it takes back is not" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = sheet()
+        a.build_ui()
+        a.finger = true
+        let at = a.screen(pt(400.0, 400.0))
+        for dev in [2u32, 1u32] {
+            a.now += 2000.0
+            let e = Ev { dev: dev, id: 30 + dev, x: at.x, y: at.y, p: 0.5 }
+            let _ = a.event(Ev { kind: 1, ..e })
+            for i in 1..10u64 { let _ = a.event(Ev { kind: 2, x: at.x + i.to_f32() * 9.0, t: i.to_u32() * 8, ..e }) }
+            assert a.drag == .Ink
+            let _ = a.event(Ev { kind: 11, x: at.x + 90.0, t: 80, ..e })
+            assert a.drag == .None && a.touches.len() == 0 && a.doc.layers[0].items.len() == (if dev == 1 { 1 } else { 0 })
+        }
+    }
+}
+test "a list glides to rest, and one closed on the way counts as still" {
+    provide { Host, std.sys.Host } {
+        let a = sheet()
+        a.now = 1000.0
+        a.clip_to(0.0, 0.0, 300.0, 600.0)
+        a.fling = 0
+        a.fling_v = 6.0 * a.dpi
+        a.fling_t = a.now
+        let raced = 0.0
+        while a.fling == 0 && a.now < 5000.0 {
+            a.now += 16.0
+            let _ = a.scroller(0, 1.0e6)
+            if a.races() { raced = a.now - 1000.0 }
+        }
+        // Previews may come well before the list has come to rest, and that does not take long.
+        assert raced > 500.0 && raced < 1400.0
+        assert a.now < 3000.0 && a.scroll[0] > 2000.0 * a.dpi
+        // Closed while it ran: nothing waits for it, and opened again it stands where it was.
+        a.fling = 0
+        a.fling_v = 6.0 * a.dpi
+        a.fling_t = a.now
+        assert a.races()
+        a.now += 300.0
+        assert !a.races()
+        let was = a.scroll[0]
+        let _ = a.scroller(0, 1.0e6)
+        assert a.fling == 99 && a.scroll[0] == was
+    }
+}
+
+// ---- Width tool
+priv fn drawn_strokes(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    // Pen strokes of several brushes and thicknesses, some with sharp turns, in document places.
+    for k in 0..5u64 {
+        a.brush = a.presets[[0u64, 1, 2, 4, 5][k]].b
+        let t: u32 = 10000 * (k.to_u32() + 1)
+        for i in 0..=90u64 {
+            let x = 300.0 + i.to_f32() * 20.0
+            let y = 260.0 + k.to_f32() * 260.0 + 60.0 * std.f32.sin(i.to_f32() * 0.12 + k.to_f32())
+            let q = a.screen(pt(x, y))
+            let _ = a.event(Ev { kind: if i == 0 { 1 } else { 2 }, x: q.x, y: q.y, p: 0.25 + 0.5 * std.f32.abs(std.f32.sin(i.to_f32() * 0.2)), dev: 1, id: 7, t: t + i.to_u32() * 8 })
+        }
+        let q = a.screen(pt(2100.0, 260.0 + k.to_f32() * 260.0 + 60.0 * std.f32.sin(10.8 + k.to_f32())))
+        let _ = a.event(Ev { kind: 3, x: q.x, y: q.y, dev: 1, id: 7, t: t + 800 })
+    }
+}
+priv fn width_count(mut a: App, id: u64) -> u64 {
+    let n: u64 = 0
+    for v in a.width_view(id) { n += v.len() }
+    n
+}
+test "fifty presses anywhere on strokes, at any zoom, change the width there and add no point" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = sheet()
+        a.zones.clear()
+        drawn_strokes(mut a)
+        assert a.doc.layers[0].items.len() == 5
+        a.tool = .Width
+        let zooms = [0.12f32, 0.33, 0.8, 2.0, 7.0]
+        for i in 0..50u64 {
+            let pick = (rand01(i * 7 + 1) * 4.99).to_u64()
+            let id = a.doc.layers[0].items[pick]
+            let u = 0.02 + 0.96 * rand01(i * 7 + 2)
+            let q = a.pool[id].sh.paths[0].clone()
+            let b = a.pool[id].sh.brush
+            let s = path_at_share(q, u)
+            a.zoom = zooms[i % 5]
+            a.pan = pt(600.0 - s.p.x * a.zoom, 420.0 - s.p.y * a.zoom)
+            let before = width_count(mut a, id)
+            // Not neatly on the line: anywhere within the stroke or a few pixels beside it.
+            let d = path_at_share(q, fmin(u + 0.002, 1.0)).p.sub(path_at_share(q, u - 0.002).p).unit().perp()
+            let side: f32 = if rand01(i * 7 + 3) > 0.5 { 1.0 } else { -1.0 }
+            let off = side * (rand01(i * 7 + 4) * s.w * b.size * 0.5 * a.zoom + rand01(i * 7 + 5) * 7.0)
+            let from = pt(600.0, 420.0).add(d.mul(off))
+            // Strokes next to it may be closer at the smallest zoom; the tool says which one it takes.
+            let .Some(sp) = a.width_spot(a.world(from), a.width_reach(1)) else { assert false; return }
+            let was = path_at_share(a.pool[sp.id].sh.paths[0], sp.u).w
+            let mine = width_count(mut a, sp.id)
+            assert a.zoom < 0.2 || (sp.id == id && mine == before)
+            let to = from.add(d.mul(side * (12.0 + rand01(i * 7 + 6) * 20.0)))
+            let t: u32 = 100000 + i.to_u32() * 1000
+            a.now = t.to_f32()
+            let steps = a.undo.len()
+            let _ = a.event(Ev { kind: 1, x: from.x, y: from.y, p: 0.5, dev: 1, id: 7, t: t })
+            for j in 1..=6u64 {
+                let m = from.mix(to, j.to_f32() / 6.0)
+                let _ = a.event(Ev { kind: 2, x: m.x, y: m.y, p: 0.5, dev: 1, id: 7, t: t + j.to_u32() * 8 })
+            }
+            let _ = a.event(Ev { kind: 3, x: to.x, y: to.y, dev: 1, id: 7, t: t + 60 })
+            assert a.sel.len() == 1 && a.undo.len() == steps + 1
+            let now = path_at_share(a.pool[a.sel[0]].sh.paths[0], sp.u).w
+            assert now > was + 0.001
+            assert width_count(mut a, a.sel[0]) == mine
+            // The painted edge moved as far as the pen did.
+            let moved = (now - was) * sp.k * a.zoom
+            assert std.f32.abs(moved - from.dist(to)) < 1.5
+            // Half of them are taken back, so strokes don't grow out of the picture.
+            a.do_undo()
+        }
+        assert a.doc.layers[0].items.len() == 5
+    }
+}
+priv fn stroke_of(w: Vec<f32>, x: f32, y: f32) -> Shape {
+    let q = Path {}
+    for k in 0..w.len() {
+        let p = pt(x + k.to_f32() * 100.0, y)
+        q.a.push(Anchor { p: p, i: p.sub(pt(33.0, 0.0)), o: p.add(pt(33.0, 0.0)), w: w[k], f: 0.5 })
+    }
+    Shape { paths: [move q], brush: Brush { size: 40.0, min_size: 0.1 } }
+}
+priv fn tap_at(mut a: App, p: P, t: u32) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    a.now = t.to_f32()
+    let _ = a.event(Ev { kind: 1, x: p.x, y: p.y, p: 0.5, dev: 1, id: 7, t: t })
+    let _ = a.event(Ev { kind: 3, x: p.x, y: p.y, dev: 1, id: 7, t: t + 30 })
+}
+priv fn pull_at(mut a: App, p: P, q: P, t: u32, flags: u32) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    a.now = t.to_f32()
+    let _ = a.event(Ev { kind: 1, x: p.x, y: p.y, p: 0.5, dev: 1, id: 7, t: t, flags: flags })
+    for i in 1..=5u64 {
+        let m = p.mix(q, i.to_f32() / 5.0)
+        let _ = a.event(Ev { kind: 2, x: m.x, y: m.y, p: 0.5, dev: 1, id: 7, t: t + i.to_u32() * 8, flags: flags })
+    }
+    let _ = a.event(Ev { kind: 3, x: q.x, y: q.y, dev: 1, id: 7, t: t + 50, flags: flags })
+}
+test "a double tap adds a width point, delete takes it away, a whole stroke scales, and all of it undoes" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = sheet()
+        let _ = a.add(stroke_of([0.3, 1.0, 0.3, 1.0, 0.3], 300.0, 400.0))
+        let _ = a.add(stroke_of([1.0, 1.0, 1.0], 300.0, 900.0))
+        a.tool = .Width
+        let n = width_count(mut a, a.doc.layers[0].items[0])
+        let p = a.screen(pt(352.0, 400.0))
+        tap_at(mut a, p, 5000)
+        assert a.sel.len() == 1 && width_count(mut a, a.sel[0]) == n && a.undo.len() == 0
+        tap_at(mut a, p, 5200)
+        assert width_count(mut a, a.sel[0]) == n + 1 && a.undo.len() == 1
+        a.drop_width_point()
+        assert width_count(mut a, a.sel[0]) == n
+        // Shift, or the corner circle: every selected stroke, evenly.
+        a.sel = a.doc.layers[0].items.clone()
+        let edge = a.screen(pt(500.0, 920.0))
+        pull_at(mut a, edge, edge.add(pt(0.0, 20.0 * a.zoom)), 9000, 16)
+        let v = a.doc.layers[0].items.clone()
+        assert std.f32.abs(a.pool[v[0]].sh.brush.size - 80.0) < 1.0 && std.f32.abs(a.pool[v[1]].sh.brush.size - 80.0) < 1.0
+        for _ in 0..3u64 { a.do_undo() }
+        assert a.undo.len() == 0 && a.pool[a.doc.layers[0].items[0]].sh.brush.size == 40.0
+        assert a.pool[a.doc.layers[0].items[0]].sh.paths[0].ws.len() == 0
+    }
+}
+test "strokes that belong together by symmetry change together" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = sheet()
+        let s = stroke_of([0.3, 1.0, 0.4], 300.0, 400.0)
+        for i in [0u64, 1] {
+            a.sym = 1
+            let c = s.clone()
+            c.paths[0].map(a.mirrors()[i])
+            let _ = a.add(move c)
+        }
+        a.tool = .Width
+        let e = a.screen(pt(400.0, 420.0))
+        pull_at(mut a, e, e.add(pt(0.0, 15.0)), 5000, 0)
+        let v = a.doc.layers[0].items.clone()
+        assert v.len() == 2 && a.undo.len() == 1
+        let w = path_at_share(a.pool[v[0]].sh.paths[0], 0.5).w
+        assert w > 1.2 && std.f32.abs(path_at_share(a.pool[v[1]].sh.paths[0], 0.5).w - w) < 0.001
+    }
+}
+test "simplify follows its sliders, is one step to undo, and cancel leaves nothing behind" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = sheet()
+        drawn_strokes(mut a)
+        let ids = a.doc.layers[0].items.clone()
+        let undo = a.undo.len()
+        for keep in [false, true] {
+            a.sel = ids.clone()
+            a.open_tune()
+            for s in [0.2f32, 0.9, 0.5] {
+                a.simp = Simp { nodes: s, widths: s }
+                a.run_tune()
+                assert a.tune.n1 <= a.tune.n0 && a.tune.w1 <= a.tune.w0
+            }
+            assert a.tune.n1 < a.tune.n0 && a.tune.w1 < a.tune.w0 && a.undo.len() == undo + 1
+            a.end_tune(keep)
+            assert a.sel.len() == 5 && a.undo.len() == undo + (if keep { 1 } else { 0 })
+            assert (a.doc.layers[0].items[0] == ids[0]) == !keep
+        }
+        a.do_undo()
+        assert a.doc.layers[0].items[0] == ids[0]
+        // Saved and opened again, width points and all.
+        a.do_redo()
+        let t = a.encode(true)
+        let b = sheet()
+        assert b.load_text(t)
+        let q = b.pool[b.doc.layers[0].items[0]].sh.paths[0].clone()
+        assert q.ws.len() > 1 && q.ws.len() == a.pool[a.doc.layers[0].items[0]].sh.paths[0].ws.len()
+    }
+}
+test "taking hold of the width changes nothing yet, whatever the brush makes of the pen" {
+    provide { Host, std.sys.Host } {
+        let a = sheet()
+        let v: Vec<Brush> = []
+        for p in a.presets { v.push(p.b) }
+        v.push(Brush { size: 40.0, mode: MODE_DAB, min_size: 0.2, dab: Dab { p_size: 0.0 } })
+        v.push(Brush { size: 40.0, mode: MODE_DAB, min_size: 1.0, dab: Dab { ps: .Some(Ps { size: Ctl { c: 2, min: 0.1 }, a: PsTip { hard: 0.8 } }) } })
+        for b in v {
+            if b.mode == 1 { continue }
+            let s = stroke_of([0.3, 1.0, 0.4, 0.8], 300.0, 400.0)
+            for k in 0..4u64 { s.paths[0].a[k].f = 0.2 + 0.2 * k.to_f32() }
+            s.brush = b
+            let q = s.clone()
+            q.paths[0].ws = width_points(s.paths[0], b)
+            let m = shape_mesh(s, 0, [])
+            let n = shape_mesh(q, 0, [])
+            let x = box_of(m)
+            let y = box_of(n)
+            assert x.0.dist(y.0) < fmax(b.size * 0.06, 1.5) && x.1.dist(y.1) < fmax(b.size * 0.06, 1.5)
+        }
+    }
+}
+priv fn box_of(m: Mesh) -> (P, P) {
+    let lo = pt(1.0e9, 1.0e9)
+    let hi = pt(-1.0e9, -1.0e9)
+    for g in m.segs {
+        let e = seg_box(m.v, g)
+        lo = pt(fmin(lo.x, e.0.x), fmin(lo.y, e.0.y))
+        hi = pt(fmax(hi.x, e.1.x), fmax(hi.y, e.1.y))
+    }
+    (lo, hi)
+}
+test "the node buttons work on every chosen node, and so does a double tap, without losing the pen" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = sheet()
+        let _ = a.add(stroke_of([0.3, 1.0, 0.4, 0.8], 300.0, 400.0))
+        a.sel = a.doc.layers[0].items.clone()
+        a.tool = .Node
+        a.nodes = [NodeId { at: 1 }, NodeId { at: 2 }]
+        for to in [NodeKind.Corner, NodeKind.Smooth, NodeKind.Broken] {
+            a.set_nodes(to)
+            assert a.nodes_kind() == .Some(to)
+        }
+        a.nodes.clear()
+        let p = a.screen(pt(400.0, 400.0))
+        tap_at(mut a, p, 5000)
+        tap_at(mut a, p, 5150)
+        let e = a.pool[a.sel[0]].sh.paths[0].a[1]
+        assert node_kind(e) == .Corner && e.f == 0.5 && e.w == 1.0
+    }
+}
+
+test "the outline of a giant brush never turns into another shape" {
+    for kind in [2.0f32, 3.0, 4.0] { for r in [0.0f32, 7.0, 998.0, 999.9, 1000.0, 1999.0, 2500.0, 8000.0] {
+        let k = corner_code(kind, r)
+        assert (k / 1000.0).to_i32() == kind.to_i32()
+        // Up to there the radius itself comes through; the few that don't fit are told to be full circles.
+        assert if r < 999.0 { k - kind * 1000.0 - 0.25 == r } else { k - kind * 1000.0 > 999.4 }
+    } }
+}

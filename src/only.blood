@@ -1,0 +1,281 @@
+/// Erasing in a part of a layer: with lines, shapes or groups selected, every eraser stays off all the rest, also what lies over or under it.
+/// Cut cuts only those. Rub out with a hard edge makes a hole in those (`Shape.area`, see fence.blood), and the lines stay whole underneath.
+/// Rubbing out softly takes along all that lies under it, so that only happens where nothing else lies there.
+namespace drawslop
+
+const BOX_ROOM: f32 = 2000.0
+
+/// Whether the eraser is only about what is selected. That stays so when all of it is gone: the next swipe must not hit the rest by surprise.
+pub fn App.picky(a: App) -> bool { a.sel.len() > 0 || a.only.len() > 0 }
+/// Everything on the layer can be erased again.
+pub fn App.let_go(mut a: App) {
+    a.sel.clear()
+    a.only.clear()
+    a.nodes.clear()
+}
+/// What the eraser may touch.
+pub fn App.in_reach(a: App) -> Vec<u64> {
+    if !a.picky() { return a.free_items(a.cur) }
+    let v: Vec<u64> = []
+    let picked: Vec<bool> = Vec.filled(a.pool.len(), false)
+    for i in a.sel { picked[i] = true }
+    for l in 0..a.doc.layers.len() {
+        if !a.doc.layers[l].visible || a.doc.layers[l].ghost || a.doc.layers[l].locked { continue }
+        for i in a.free_items(l) { if picked[i] { v.push(i) } }
+    }
+    v
+}
+/// Says why nothing can be erased, if so.
+pub fn App.can_erase(mut a: App) -> bool {
+    if !a.picky() { return a.can_draw() }
+    if a.sel.len() == 0 {
+        a.say("What you selected is all erased. Tap the x below to erase on the whole layer")
+        return false
+    }
+    if a.in_reach().len() == 0 {
+        a.say("What you selected is locked or hidden")
+        return false
+    }
+    true
+}
+/// Puts pieces in the place of a shape; the pieces of what was selected are selected.
+pub fn App.swap_cut(mut a: App, id: u64, by: Vec<u64>) {
+    a.swap_in(id, by)
+    if !a.sel.contains(id) { return }
+    let v: Vec<u64> = []
+    for i in a.sel { if i == id { v.append_copy(by) } else { v.push(i) } }
+    a.kin.push((id, by.clone()))
+    if v.len() == 0 { a.only = [id] }
+    a.sel = move v
+}
+/// The same for many that each become one other, in one go.
+fn App.swap_cut_ones(mut a: App, ids: [u64], by: [u64]) {
+    a.swap_ones(ids, by)
+    let to: Vec<u64> = Vec.filled(a.pool.len(), 0)
+    for k in 0..ids.len() { to[ids[k]] = by[k] + 1 }
+    let on = a.ticked(a.sel)
+    for k in 0..ids.len() { if on[ids[k]] { a.kin.push((ids[k], [by[k]])) } }
+    for k in 0..a.sel.len() { if to[a.sel[k]] > 0 { a.sel[k] = to[a.sel[k]] - 1 } }
+}
+/// Undo and redo bring other shapes back in the place of the selected ones; those are selected then.
+pub fn App.sel_again(mut a: App, was: Vec<u64>) {
+    let there: Vec<bool> = Vec.filled(a.pool.len(), false)
+    for l in a.doc.layers { for i in l.items { there[i] = true } }
+    let out: Vec<u64> = []
+    let put: Vec<bool> = Vec.filled(a.pool.len(), false)
+    // For every shape the first cut of it, and the last one it came from, as places in the list plus one.
+    let first: Vec<u32> = []
+    let from: Vec<u32> = []
+    for w in was {
+        if there[w] {
+            if !put[w] { out.push(w) }
+            put[w] = true
+            continue
+        }
+        if first.len() == 0 {
+            first = Vec.filled(a.pool.len(), 0u32)
+            from = Vec.filled(a.pool.len(), 0u32)
+            for k in 0..a.kin.len() {
+                if first[a.kin[k].0] == 0 { first[a.kin[k].0] = (k + 1).to_u32() }
+                for i in a.kin[k].1 { from[i] = (k + 1).to_u32() }
+            }
+        }
+        // Back to what it was cut from, or on to what was cut from it. Pieces are always newer than what they come from.
+        let at = w
+        while !there[at] && from[at] > 0 { at = a.kin[from[at].to_u64() - 1].0 }
+        let v: Vec<u64> = [at]
+        while true {
+            // The oldest cut of what isn't there.
+            let k: u32 = 0
+            for i in v { if !there[i] && first[i] > 0 && (k == 0 || first[i] < k) { k = first[i] } }
+            if k == 0 { break }
+            let q: view (u64, Vec<u64>) = a.kin[k.to_u64() - 1]
+            v.retain { i => i != q.0 }
+            v.append_copy(q.1)
+        }
+        for i in v { if there[i] && !put[i] {
+            put[i] = true
+            out.push(i)
+        } }
+    }
+    a.only = if out.len() == 0 { was.clone() } else { [] }
+    a.sel = move out
+}
+
+// ---- Rubbing out
+/// Whether a round eraser with this trail reaches paint of a shape.
+fn App.reached(a: App, id: u64, trail: [P], r: f32) -> bool { a.touched(id, along_way(trail, r), r) }
+/// Takes what lies in `cut` out of what shows of a shape.
+pub fn bite(mut s: Shape, cut: Vec<Vec<P>>, room: (P, P)) {
+    if s.tied > 0 {
+        // What a mask holds loses it for good, also when the mask goes.
+        let q = Shape { area: s.own.clone(), bit: s.own_bit }
+        bite(mut q, cut, room)
+        s.own = q.area.clone()
+        s.own_bit = q.bit
+    }
+    if s.area.len() == 0 {
+        s.bit = true
+        s.area = [[room.0, pt(room.1.x, room.0.y), room.1, pt(room.0.x, room.1.y)]]
+    }
+    // Its own outline is not wider than itself from now on.
+    if s.grow > 0.0 {
+        s.area = wider(s.area, s.grow)
+        s.grow = 0.0
+    }
+    s.area = weld_rings(s.area, cut).0
+    // Nothing left of it is still something: no outline at all would show everything.
+    if s.area.len() == 0 {
+        let p = room.0
+        s.area = [[p, p.add(pt(0.01, 0.0)), p.add(pt(0.0, 0.01))]]
+    }
+}
+/// The hard round eraser over what is selected, once the pen lifts.
+pub fn App.rub_only(mut a: App) needs { Host, std.tasks.Tasks } {
+    if a.trail.len() == 0 { return }
+    let r = a.eraser * 0.5
+    let trails: Vec<Vec<P>> = []
+    for m in a.mirrors() {
+        let v: Vec<P> = []
+        for p in a.trail { v.push(m.apply(p)) }
+        trails.push(move v)
+    }
+    // One frame for all, so lines that lost the same share one outline.
+    let room = (a.doc.corner().sub(pt(BOX_ROOM, BOX_ROOM)), a.doc.far().add(pt(BOX_ROOM, BOX_ROOM)))
+    let ids: Vec<(u64, Vec<u64>)> = []
+    for id in a.in_reach() {
+        let by: Vec<u64> = []
+        for k in 0..trails.len() { if a.reached(id, trails[k], r) { by.push(k) } }
+        if by.len() > 0 { ids.push((id, move by)) }
+    }
+    if ids.len() == 0 { return a.say("Nothing you selected is there") }
+    let cuts: Vec<Vec<Vec<P>>> = []
+    for t in trails {
+        let v: Vec<Vec<P>> = []
+        for q in rings(Shape { fill: true, stroke: false, paths: trail_solid(t, a.eraser) }, 0.02) { v.push(fewer(q, 0.02)) }
+        let w = weld_rings(v, []).0
+        cuts.push(move w)
+    }
+    a.mark()
+    // Lines that had the same outline and lose the same get the same one again, without working it out twice.
+    let done: Vec<(u64, Vec<u64>, Vec<Vec<P>>)> = []
+    let stuck = false
+    let old: Vec<u64> = []
+    let new: Vec<Shape> = []
+    for q in ids {
+        let s = a.pool[q.0].sh.clone()
+        if s.stroke && !can_area(s.brush) {
+            stuck = true
+            continue
+        }
+        let own = room
+        let lo = a.pool[q.0].lo
+        let hi = a.pool[q.0].hi
+        own = (pt(fmin(own.0.x, lo.x - BOX_ROOM), fmin(own.0.y, lo.y - BOX_ROOM)), pt(fmax(own.1.x, hi.x + BOX_ROOM), fmax(own.1.y, hi.y + BOX_ROOM)))
+        let was = if s.area.len() == 0 && own.0.dist(room.0) + own.1.dist(room.1) < 0.01 { 1u64 } else { if s.area.len() == 0 { 0 } else { mask_key(s.area, s.grow) } }
+        let known = false
+        for d in done { if !known && was > 0 && d.0 == was && d.1 == q.1 {
+            known = true
+            if s.area.len() == 0 { s.bit = true }
+            s.area = d.2.clone()
+            s.grow = 0.0
+        } }
+        if !known {
+            let cut: Vec<Vec<P>> = []
+            for k in q.1 { for c in cuts[k] { cut.push(c.clone()) } }
+            bite(mut s, cut, own)
+            done.push((was, q.1.clone(), s.area.clone()))
+        }
+        old.push(q.0)
+        new.push(move s)
+    }
+    let made = a.alloc_all(move new)
+    a.swap_cut_ones(old, made)
+    if stuck { a.say("Live water can't be rubbed out by itself. Use Cut for that") }
+}
+/// The place for a soft eraser over what is selected: its layer, the shape it comes right after, and the group that is in.
+/// .None when something else would lose paint too; then it says so.
+pub fn App.rub_place(mut a: App, made: Shape) -> Option<(u64, u64)> {
+    let l = if a.sel.len() > 0 { a.layer_of(a.sel[0]) ?? a.cur } else { a.cur }
+    let v = a.doc.layers[l].items.clone()
+    let top = v.len()
+    let n: u64 = 0
+    for k in 0..v.len() { if a.sel.contains(v[k]) {
+        top = k
+        n += 1
+    } }
+    if n != a.sel.len() || top == v.len() {
+        a.say("Rubbing out softly works in one layer at a time")
+        return .None
+    }
+    // Never in the middle of a group: after all of it.
+    if a.doc.layers[l].group_with(v[top]) is .Some(g) { for k in top..v.len() { if a.doc.layers[l].groups[g].items.contains(v[k]) { top = k } } }
+    let r = made.brush.size * 0.5
+    for m in a.mirrors() {
+        let c = made.clone()
+        for q in mut c.paths { q.map(m) }
+        for q in c.paths {
+            let t: Vec<P> = []
+            for s in flatten(q, 0.5, 2) { t.push(s.p) }
+            for k in 0..=top { if !a.sel.contains(v[k]) && !erases(a.pool[v[k]].sh) && a.reached(v[k], t, r) {
+                a.say("Other paint lies there too, so nothing was erased. Use Cut, or Rub out with Hard edge and full opacity")
+                return .None
+            } }
+        }
+    }
+    .Some((l, v[top]))
+}
+/// Brings the newest `n` shapes of a layer right over another one.
+pub fn App.put_after(mut a: App, l: u64, n: u64, by: u64) {
+    let v = a.doc.layers[l].items.clone()
+    if v.len() <= n { return }
+    let new = v.slice(v.len() - n, v.len())
+    let out: Vec<u64> = []
+    for i in v.slice(0, v.len() - n) {
+        out.push(i)
+        if i == by { out.append_copy(new) }
+    }
+    a.doc.layers[l].items = move out
+    a.soil(l)
+}
+
+// ---- On the screen
+/// What the eraser is about, in a few words.
+pub fn App.only_words(a: App) -> str {
+    if a.sel.len() == 0 { return "All of it is erased" }
+    if a.sel_group() is .Some(q) { return "Erases only: ${a.doc.layers[q.0].groups[q.1].name}" }
+    if a.sel.len() == 1 { "Erases only the selected line" } else { "Erases only the ${a.sel.len()} selected" }
+}
+/// The selected lines in blue, and where the eraser went: what it takes is seen when the pen lifts.
+pub fn App.only_marks(mut a: App) {
+    if !a.picky() { return }
+    let c = a.theme().on
+    a.trace_picked(1.2 * a.dpi, c.fade(0.55))
+    if a.drag != .Erase || !(a.rub_hard || a.trail_on) { return }
+    let v = trail_solid(a.trail, a.eraser)
+    let ms: Vec<Mat> = [Mat {}]
+    if a.rub_hard { ms = a.mirrors() }
+    for m in ms { for q in v {
+        let z = q.clone()
+        z.map(m)
+        outline_of(mut a, z, 1.6 * a.dpi, c)
+    } }
+}
+/// The words at the bottom, with a cross to erase on the whole layer again.
+pub fn App.only_bar(mut a: App) {
+    if a.tool != .Eraser || !a.picky() || a.drag != .None && a.drag != .Ui { return }
+    let d = a.dpi
+    let t = a.theme()
+    let s = a.fitted(1, a.only_words(), 320.0 * d)
+    let w = a.text_w(1, s) + 66.0 * d
+    let h = 46.0 * d
+    let x = a.bar_x(w)
+    let y = a.h - h - 18.0 * d
+    a.panel(x, y, w, h)
+    a.bar_top(y)
+    a.text(1, x + 18.0 * d, y + h * 0.5, s, t.ink)
+    if a.icon_btn(9108, I_CLOSE, x + w - 26.0 * d, y + h * 0.5, 40.0 * d, false, true) {
+        a.let_go()
+        a.say("Erases on the whole layer again")
+    }
+}

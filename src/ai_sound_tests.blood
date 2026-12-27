@@ -1,0 +1,45 @@
+/// Whatever comes in, the words of an Illustrator file stay sound.
+namespace drawslop
+
+priv fn mended(s: str) -> (str, u64) {
+    let w = AiFile {}
+    let v = w.mend(std.bytes.of_str(s))
+    ((std.text.from_utf8(v) ?? "").clone(), w.mended)
+}
+test "groups close, whatever happened" {
+    assert mended("u\nq\n*u\nf\n*U\nQ\nU\nLB\n") == ("u\nq\n*u\nf\n*U\nQ\nU\nLB\n", 0)
+    // One that was never closed, one that was never opened, two crossed, and one in a mask.
+    assert mended("u\nf\nLB\n") == ("u\nf\nU\nLB\n", 1)
+    assert mended("f\nU\nQ\nLB\n") == ("f\nLB\n", 2)
+    assert mended("u\nq\nf\nU\nQ\nLB\n") == ("u\nq\nf\nQ\nU\nLB\n", 2)
+    assert mended("u\n%_u\n%_f\nU\nLB\n") == ("u\n%_u\n%_f\n%_U\nU\nLB\n", 1)
+    // Over the seam between two pieces.
+    let w = AiFile {}
+    let _ = w.mend(std.bytes.of_str("u\nf\n"))
+    let _ = w.mend(std.bytes.of_str("U\nLB\n"))
+    assert w.mended == 0 && w.open.len() == 0
+}
+test "numbers and widths that are none do not reach the file" {
+    let no = 0.0f64 / told_num(0.0)
+    let o = std.bytes.Bytes.new()
+    put_n(mut o, no)
+    put_fine(mut o, no)
+    put_n(mut o, 1.0e300)
+    put_fine(mut o, -1.0e300)
+    assert (o.to_str() ?? "") == "0 0 0 0 "
+    assert sound_stops([(0.0, 1.0), (0.0, 0.5), (0.5, -0.2), (0.4, 1.0), (0.9, 0.3)]).len() == 3
+    assert sound_stops([(0.0, 1.0), (0.0, 1.0)]).len() == 0
+    let v = sound_stops([(0.1, 1.0), (no.to_f32(), 1.0), (0.9, 0.3)])
+    assert v.len() == 2 && v[0].0 == 0.0 && v[1].0 == 1.0
+}
+test "names with letters that XML does not know" {
+    assert ai_name("Tom\u{2019}s dog \u{2014} 2") == "Tom_x2019_s_dog__x2014__2"
+    assert ai_name("\u{17b}\u{f3}\u{142}w") == "\u{17b}\u{f3}\u{142}w" && ai_name("\u{1f600}") == "_xD83D__xDE00_"
+    assert ai_name("") == "" && ai_name("_") == "_x5F_"
+}
+test "a line with a gradient keeps it, and gets no artwork of its own" {
+    let two = Shape { paths: [Path { a: [corner_at(pt(0.0, 0.0)), corner_at(pt(90.0, 0.0))] }], brush: Brush { size: 30.0, look: Look { mat: 7 } } }
+    let j = StrokeJob { kinds: [AiKind { b: two.brush }] }
+    j.of.insert(5, 0)
+    assert !own_wants(j, two, 5) && own_wants(j, Shape { brush: Brush { size: 30.0, look: Look { mat: 2 } }, ..two.clone() }, 5)
+}

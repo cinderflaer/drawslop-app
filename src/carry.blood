@@ -1,0 +1,213 @@
+/// Cut, copy and paste, and moving what is selected to another layer.
+namespace drawslop
+
+/// The selected shapes, back to front.
+fn App.sel_in_order(a: App) -> Vec<u64> {
+    let v: Vec<u64> = []
+    let on = a.ticked(a.sel)
+    for l in a.doc.layers { for i in l.items { if on[i] { v.push(i) } } }
+    v
+}
+pub fn App.copy_sel(mut a: App) {
+    let v: Vec<Shape> = []
+    let ids = a.sel_in_order()
+    for i in ids { v.push(a.pool[i].sh.clone()) }
+    if v.len() == 0 { return }
+    a.clips = move v
+    a.clip_groups = a.groups_among(ids)
+    a.pasted = 0
+    a.say(if a.clips.len() == 1 { "Copied" } else { "${a.clips.len()} shapes copied" })
+}
+pub fn App.cut_sel(mut a: App) {
+    if a.sel.len() == 0 { return }
+    a.copy_sel()
+    a.mark()
+    a.swap_all(a.sel.clone(), Vec.filled(a.sel.len(), []))
+    a.sel.clear()
+    a.nodes.clear()
+    // Back in the same place, so cutting here and pasting on another layer moves things exactly.
+    a.pasted = 0
+    a.was_cut = true
+    a.say("Cut: pick a layer, then Paste")
+}
+/// Puts the copied shapes on the layer in use. A first paste after cutting, or on another layer, lands exactly where they were.
+pub fn App.paste_sel(mut a: App) needs { Host, std.tasks.Tasks } {
+    if a.clips.len() == 0 { return }
+    if a.doc.layers[a.cur].locked { return a.say("This layer is locked") }
+    a.mark()
+    let here = !a.was_cut && a.clip_layer == a.cur
+    if here { a.pasted += 1 }
+    let far = 24.0 * a.px() * a.dpi * a.pasted.to_f32()
+    let v = a.clips.clone()
+    a.tie_copies(mut v)
+    if far > 0.0 { for s in mut v { s.map(Mat.shift(far, far)) } }
+    let out = a.alloc_all(move v)
+    a.doc.layers[a.cur].items.append_copy(out)
+    a.soil(a.cur)
+    let in_it = false
+    if a.inside_of() is .Some(q) { in_it = q.0 == a.cur }
+    if in_it { a.keep_in_group(out) } else { a.regroup(a.cur, a.clip_groups.clone(), out, false) }
+    if !in_it { a.within = .None }
+    a.was_cut = false
+    a.clip_layer = a.cur
+    a.nodes.clear()
+    a.sel = move out
+    a.tool = .Select
+}
+/// Moves the selection on top of another layer, everything exactly where it is.
+pub fn App.sel_to(mut a: App, l: u64) {
+    if l >= a.doc.layers.len() || a.sel.len() == 0 { return }
+    if a.doc.layers[l].locked { return a.say("${a.doc.layers[l].name} is locked") }
+    a.mark()
+    let ids = a.sel_in_order()
+    let gs = a.groups_among(ids)
+    a.swap_all(ids, Vec.filled(ids.len(), []))
+    for i in ids { a.doc.layers[l].items.push(i) }
+    a.regroup(l, gs, ids, true)
+    a.within = .None
+    a.soil(l)
+    a.cur = l
+    a.sel = move ids
+    a.say("Moved to ${a.doc.layers[l].name}")
+}
+pub fn App.sel_to_new(mut a: App) needs { Host } {
+    if a.sel.len() == 0 { return }
+    let keep = a.sel.clone()
+    a.mark()
+    let undo = a.undo.len()
+    a.new_layer("Layer ${a.doc.layers.len() + 1}")
+    a.sel = move keep
+    a.sel_to(a.cur)
+    // One step back undoes both.
+    while a.undo.len() > undo { let _ = a.undo.remove(a.undo.len() - 1) ?? Doc {} }
+}
+fn w3(v: Vec<f32>, from: u64, to: u64) -> f32 {
+    let s: f32 = 0.0
+    for i in from..to { s += v[i] }
+    s
+}
+/// With nothing selected: groups that are hidden or locked come back with one tap.
+fn App.put_by_bar(mut a: App) needs { Host, std.tasks.Tasks } {
+    if a.tool != .Select || a.sel.len() > 0 || a.placing.is_some() || a.drag != .None && a.drag != .Ui { return }
+    let n = a.put_by()
+    let words: Vec<(u64, str)> = []
+    if n.0 > 0 { words.push((9105, "Show ${n.0} hidden group${if n.0 == 1 { "" } else { "s" }}")) }
+    if n.1 > 0 { words.push((9106, "Unlock ${n.1} group${if n.1 == 1 { "" } else { "s" }}")) }
+    if words.len() == 0 { return }
+    let d = a.dpi
+    let w = 12.0 * d
+    for q in words { w += a.text_w(1, q.1) + 30.0 * d }
+    let x = a.bar_x(w)
+    let y = a.h - (if a.clips.len() > 0 { 118.0 } else { 64.0 }) * d
+    a.panel(x, y, w, 46.0 * d)
+    a.bar_top(y)
+    let bx = x + 6.0 * d
+    for q in words {
+        let bw = a.text_w(1, q.1) + 30.0 * d
+        if a.btn(q.0, bx + 3.0 * d, y + 6.0 * d, bw - 6.0 * d, 34.0 * d, q.1, false) { a.group_do(q.0) }
+        bx += bw
+    }
+}
+/// The row of words above the selection bar; with nothing selected only Paste.
+pub fn App.carry_bar(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    a.put_by_bar()
+    let any = a.sel.len() > 0 && a.drag != .Move && a.drag != .Scale
+    if !any { a.to_layer = false }
+    if a.placing.is_some() { return }
+    let paste = a.clips.len() > 0
+    if a.tool != .Select || !any && !paste { return }
+    let d = a.dpi
+    let t = a.theme()
+    let words: Vec<(u64, str)> = [(942, "Paste")]
+    if any {
+        words = [(940, "Cut"), (941, "Copy"), (942, "Paste"), (943, "To layer")]
+        for q in a.group_words() { words.push((q.0, q.1.clone())) }
+        words.push((4299, "Save as shape"))
+        words.push((946, "Change brush"))
+    }
+    // As wide as the words are, and no narrower than a finger; with room left they all get some of it.
+    let need: Vec<f32> = []
+    let all: f32 = 0.0
+    for q in words {
+        let n = fmax(a.text_w(1, q.1) + 20.0 * d, 58.0 * d)
+        need.push(n)
+        all += n
+    }
+    let most = a.bar_most() - 12.0 * d
+    let rows: u64 = if all > most { 2 } else { 1 }
+    // Two rows are cut where they come out most alike.
+    let cut = words.len()
+    let wide = all
+    if rows == 2 {
+        let at: f32 = 0.0
+        for i in 0..words.len() {
+            at += need[i]
+            if fmax(at, all - at) < wide {
+                wide = fmax(at, all - at)
+                cut = i + 1
+            }
+        }
+    }
+    let more = clampf((most - wide) / (if cut > words.len() - cut { cut } else { words.len() - cut }).to_f32(), 0.0, 22.0 * d)
+    let w = 12.0 * d
+    for i in 0..cut { w += need[i] + more }
+    let w2 = 12.0 * d
+    for i in cut..words.len() { w2 += need[i] + more }
+    w = fmin(fmax(w, w2), a.bar_most())
+    let rh = 40.0 * d
+    let h = 46.0 * d + rh * (rows - 1).to_f32()
+    let x = a.bar_x(w)
+    // Above the selection bar, however many rows that has.
+    let y = if any { a.h - fmax(a.bar_new, 70.0 * d) - 10.0 * d - h } else { a.h - 64.0 * d }
+    a.panel(x, y, w, h)
+    a.bar_top(y)
+    let bx = x + 6.0 * d
+    for i in 0..words.len() {
+        let row: u64 = if i < cut { 0 } else { 1 }
+        if i == cut { bx = x + 6.0 * d }
+        // Every row fills the panel.
+        let mine = (w - 12.0 * d) / ((if row == 0 { w3(need, 0, cut) } else { w3(need, cut, need.len()) }) + more * (if row == 0 { cut } else { need.len() - cut }).to_f32())
+        let bw = (need[i] + more) * mine
+        let id = words[i].0
+        let hit = a.btn(id, bx + 3.0 * d, y + 6.0 * d + rh * row.to_f32(), bw - 6.0 * d, 34.0 * d, words[i].1, id == 943 && a.to_layer)
+        bx += bw
+        if !hit { continue }
+        match id {
+            940 => a.cut_sel()
+            941 => {
+                a.copy_sel()
+                a.was_cut = false
+                a.clip_layer = if a.sel.len() > 0 { a.layer_of(a.sel[0]) ?? a.cur } else { a.cur }
+            }
+            942 => a.paste_sel()
+            943 => a.to_layer = !a.to_layer
+            946 => a.swap_open()
+            4299 => a.save_shape()
+            _ => a.group_do(id)
+        }
+    }
+    if !a.to_layer { return }
+    // Highest layer first, as in the layer list.
+    let n = a.doc.layers.len()
+    let show = if n > 9 { 9 } else { n }
+    let rh = 38.0 * d
+    let lw = 210.0 * d
+    let lh = rh * (show + 1).to_f32() + 12.0 * d
+    let lx = x + w - lw
+    let ly = y - lh - 8.0 * d
+    a.panel(lx, ly, lw, lh)
+    let go: u64 = 9999
+    if a.btn(949, lx + 6.0 * d, ly + 6.0 * d, lw - 12.0 * d, rh - 4.0 * d, "New layer", true) { go = n }
+    // Layers around the one in use, when there are more than fit.
+    let top = if a.cur + 5 < n { a.cur + 5 } else { n }
+    if top < show { top = show }
+    for k in 0..show {
+        let l = top - 1 - k
+        let ry = ly + 6.0 * d + rh * (k + 1).to_f32()
+        if a.btn(7000 + k, lx + 6.0 * d, ry, lw - 12.0 * d, rh - 4.0 * d, a.fitted(1, plain(a.doc.layers[l].name), lw - 28.0 * d), false) { go = l }
+    }
+    let _ = t
+    if go == 9999 { return }
+    a.to_layer = false
+    if go == n { a.sel_to_new() } else { a.sel_to(go) }
+}

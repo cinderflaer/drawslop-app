@@ -1,0 +1,68 @@
+/// What cuts a group: a clipping path, or an opacity mask of the same shape. To the eye and in print they are the same. But on the screen, with
+/// "View using GPU", which is how Illustrator starts, a clipping group breaks as soon as something in it is seen through a mask that is filled with a
+/// swatch, as strokes with the grain of paper are: the cut is lost, strokes are missing and there are white holes. (Seen in Illustrator 2026 on
+/// 27 Dec; the same drawing without swatches, or without clipping groups, or with masks for them is whole.) A clipping path is easier to change, so
+/// that is what it stays wherever there is no grain in it.
+namespace drawslop
+
+/// Begins a group that will be cut. What by is only known at its end, by what turned out to be in it.
+fn AiFile.cut_open(mut w: AiFile) {
+    w.marks.push(w.o.len())
+    w.o.push_str("q\n")
+}
+/// Whether words that were written fill something with a swatch.
+fn has_swatch(v: [u8]) -> bool {
+    let n = v.len()
+    if n < 4 { return false }
+    for i in 0..n - 3 { if v[i] == ']' && v[i + 1] == ' ' && v[i + 2] == 'p' && v[i + 3] == 10 { return true } }
+    false
+}
+/// Whether something in them mixes with what lies below it, masks left out.
+fn has_blend(v: [u8]) -> bool {
+    let n = v.len()
+    let i: u64 = 0
+    while i < n {
+        let e = i
+        while e < n && v[e] != 10 { e += 1 }
+        // "7 0.5 0 0 0 Xy": the first number is how it mixes.
+        if e > i + 8 && v[e - 1] == 'y' && v[e - 2] == 'X' && v[i] != '%' && v[i] != '0' { return true }
+        i = e + 1
+    }
+    false
+}
+/// The end of it: `v` is what cuts, `even` when rings in rings are holes.
+fn AiFile.cut_shut(mut w: AiFile, v: Vec<Path>, even: bool, name: str) {
+    let at = (try w.marks.pop()).ok() ?? 0
+    let all = w.o.view_of()
+    let grain = has_swatch(all[at..all.len()])
+    if !grain {
+        w.put_cut(v, even, "", name)
+        return w.turn(AI_CHUNK)
+    }
+    let mixes = has_blend(all[at..all.len()])
+    // It began as a clip; now it is a plain group with a mask: white shows, all outside of it is hidden.
+    let was = std.bytes.Bytes.into_vec(std.mem.replace(mut w.o, std.bytes.Bytes.new()))
+    was[at] = 'u'
+    w.o.push_bytes(was)
+    w.mask_open()
+    let s = AiWay { pre: "%_" }
+    for q in v { w.path_on(mut s, q) }
+    w.put_way(mut s, (1.0, 1.0, 1.0), 1.0, even)
+    w.o.push_str("%_U\n%_9 () XW\n%_X+\n%_ (Art) ,\n%_1 /Bool (Linked) ,\n%_; (AI9_Mask) ,\n%_/XMLUID : (${ai_name(name)}) ; (AI10_ArtUID) ,\n%_;\n%_\n")
+    // A group of its own is closed off from what lies below it. Where strokes in it mix with that it may not be, as a clip is not either.
+    w.o.push_str(if mixes { "0 1 0 0 0 Xy\n0 0 Xd\n6 () XW\n" } else { "0 1 1 0 0 Xy\n0 0 Xd\n6 () XW\n" })
+    w.turn(AI_CHUNK)
+}
+/// How many clipping groups of a finished file hold something, at any depth, that is seen through a mask with a swatch. Never more than none.
+pub fn cuts_with_swatches(words: str) -> u64 {
+    // What is open: 1 a clip, 2 a group; whether a clip has met a swatch yet.
+    let open: Vec<(u64, bool)> = []
+    let bad: u64 = 0
+    for l in words.split("\n") {
+        if l == "q" { open.push((1, false)) }
+        if l == "u" || l == "*u" { open.push((2, false)) }
+        if l == "U" || l == "*U" || l == "Q" { if (try open.pop()).ok() is .Some(e) { if e.0 == 1 && e.1 { bad += 1 } } }
+        if l.ends_with("] p") { for e in mut open { e.1 = true } }
+    }
+    bad
+}

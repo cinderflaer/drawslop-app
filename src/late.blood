@@ -1,0 +1,187 @@
+/// The end of a long stroke. Turning a minute of ink into a path, and that into dabs, takes a tenth of a second on a tablet. So it is done a few
+/// milliseconds a frame, while what the pen left stays on the screen. Whatever is asked of the app meanwhile has it finished first.
+/// What comes out is to the bit what fit_lean() and shape_mesh() make in one go.
+namespace drawslop
+
+/// A stretch of ink that still needs its curves.
+@derive(Copy)
+priv struct Stretch { from: u64 = 0, to: u64 = 0, t0: P = P {}, t1: P = P {}, depth: u64 = 0, corner: bool = false }
+pub struct Late {
+    // When the pen was lifted: what is random in the next stroke follows from that, however long this one takes
+    when: f32 = 0.0
+    on: bool = false, tol: f32 = 0.0, wtol: f32 = 0.0, ltol: f32 = 0.0, reach: f32 = 0.0
+    // The path so far, the sample looked at next, where the open stretch begins, and what is still to be fitted before that
+    a: Vec<Anchor> = [], at: u64 = 1, from: u64 = 0, todo: Vec<Stretch> = []
+    // How many pieces of the path have their dabs, which mirror image is next for the following ones, and those dabs for each image
+    laid: u64 = 0, turn: u64 = 0, one: Vec<LiveRun> = [], v: Vec<[Vec<Vtx>; 2]> = [], ready: Vec<Mesh> = []
+    // Not dabs: the path is there already, and what takes the time is each mirror image as a whole: its shape and its corners
+    whole: bool = false, path: Path = Path {}, twins: Vec<Shape> = []
+}
+/// Shorter ones are done at once.
+const LONG: u64 = 600
+/// And those with fewer dabs than this in all their mirror images together.
+const MANY: u64 = 10000
+
+pub fn late_fit(s: [S], tol: f32, wtol: f32, ltol: f32) -> Late {
+    let lo = s[0].p
+    let hi = s[0].p
+    for q in s {
+        lo = pt(fmin(lo.x, q.p.x), fmin(lo.y, q.p.y))
+        hi = pt(fmax(hi.x, q.p.x), fmax(hi.y, q.p.y))
+    }
+    Late { on: true, tol: tol, wtol: wtol, ltol: ltol, reach: fmax(tol * 5.0, clampf(fmax(hi.x - lo.x, hi.y - lo.y) * 0.02, 0.01, 1.0)), a: [Anchor { p: s[0].p, i: s[0].p, o: s[0].p, w: s[0].w, f: s[0].f, t: s[0].t, v: s[0].v }] }
+}
+/// Goes on with the path for a bit; false when it is all there.
+pub fn Late.fit(mut e: Late, s: [S]) -> bool {
+    let n = s.len()
+    if (try e.todo.pop()).ok() is .Some(q) {
+        let v = fit_try(s, q.from, q.to, q.t0, q.t1, e.tol, e.wtol, e.ltol, q.depth, mut e.a)
+        if v.0 > 0 {
+            e.todo.push(Stretch { from: v.0, t0: v.1.mul(-1.0), depth: q.depth + 1, ..q })
+            e.todo.push(Stretch { to: v.0, t1: v.1, depth: q.depth + 1, corner: false, ..q })
+        } else { if q.corner {
+            let last = e.a.len() - 1
+            e.a[last].smooth = false
+        } }
+        return true
+    }
+    let stop = e.at + 200
+    while e.at < n && e.at < stop {
+        let k = e.at
+        e.at += 1
+        let end = k == n - 1
+        if !end && (k <= e.from || !corner_at_k(s, e.from, k, e.reach)) { continue }
+        e.todo.push(Stretch { from: e.from, to: k, t0: tangent(s, e.from, e.from, k, e.tol * 22.0), t1: tangent(s, k, e.from, k, e.tol * 22.0).mul(-1.0), corner: !end })
+        e.from = k
+        return true
+    }
+    e.at < n || e.todo.len() > 0
+}
+/// Lays the dabs of a few more pieces of the finished path, for a few mirror images at a time; false when all are there.
+pub fn Late.lay(mut e: Late, ms: [Mat], b: Brush, seed: u64) -> bool {
+    let n = e.a.len()
+    if e.one.len() == 0 { for _ in ms {
+        e.one.push(LiveRun {})
+        e.v.push([[], []])
+    } }
+    let to = if e.laid + 6 < n - 1 { e.laid + 6 } else { n - 1 }
+    let end = to == n - 1
+    // How the width changes at a node depends on those next to it.
+    let lo = if e.laid > 2 { e.laid - 2 } else { 0 }
+    let hi = if to + 3 < n { to + 3 } else { n }
+    let c = Path {}
+    for i in lo..hi { c.a.push(e.a[i]) }
+    let g0 = (e.laid - lo).to_f32()
+    let g1 = (to - lo).to_f32()
+    let art: Vec<Art> = []
+    let till = if e.turn + 4 < ms.len() { e.turn + 4 } else { ms.len() }
+    for i in e.turn..till {
+        let q = c.clone()
+        q.map(ms[i])
+        let s: Vec<S> = []
+        for p in flatten(q, 0.03 * clampf(b.unit(), 0.1, 1.0), 8) { if (p.g > g0 || e.laid == 0) && p.g <= g1 { s.push(p) } }
+        let m = e.one[i].go(s, [], b, 0, seed, art)
+        for j in 0..2u64 { if m[j].segs.len() > 0 {
+            // What came after the dabs that stay was only laid because nothing had followed yet.
+            let keep = if end { m[j].v.len() } else { m[j].segs[0].count }
+            for x in m[j].v[..keep] { e.v[i][j].push(x) }
+            e.one[i].sure[j] += keep
+        } }
+    }
+    e.turn = till
+    if till < ms.len() { return true }
+    e.turn = 0
+    e.laid = to
+    !end
+}
+/// The dabs of image i as shape_mesh() gives them, but for the number of the shape.
+pub fn Late.mesh(mut e: Late, i: u64, b: Brush) -> Mesh {
+    let row: u32 = 0
+    if b.dab.wet + b.dab.burnt > 0.0 { row = row | 0x80000000 }
+    if b.dab.ps is .Some(p) { if p.wetedge { row = row | 0x80000000 } }
+    if b.dab.stroke_blend() > 0 { row = row | 0x40000000 }
+    let mix = b.dab.tool == 1 || b.dab.tool == 2
+    let v = std.mem.replace(mut e.v[i], [[], []])
+    let n = v[0].len()
+    let m = Mesh {}
+    if n > 0 { m.segs.push(Seg { kind: if mix { K_MIX } else { K_DAB }, start: 0, count: n, cost: (e.one[i].area[0] / 256.0).to_u32(), row: if mix { 0 } else { row } }) }
+    if v[1].len() > 0 { m.segs.push(Seg { kind: K_DUAL, start: n, count: v[1].len(), cost: (e.one[i].area[1] / 256.0).to_u32(), row: row }) }
+    m.v = std.mem.replace(mut v[0], [])
+    for x in v[1] { m.v.push(x) }
+    m
+}
+/// Gives the dabs the number of their shape: its first stroke row.
+pub fn Mesh.owned(mut m: Mesh, id: u32) {
+    for g in mut m.segs {
+        g.row = g.row | id
+        for i in g.start..g.start + g.count { m.v[i].s = m.v[i].s + id }
+    }
+}
+/// The pen was lifted. True when the stroke is long enough to be finished later; `App.late_step` then does it.
+pub fn App.late_start(mut a: App) -> bool {
+    let b = a.brush
+    a.late = Late {}
+    if b.mode != MODE_DAB || a.ink.snapped || a.simp.fresh || a.lent || b.taper_in + b.taper_out > 0.0 || b.cut is .Some(_) { return false }
+    let dabs: u64 = 0
+    for g in a.live_runs { dabs += g.count.to_u64() }
+    if a.ink.pts.len() < LONG && dabs < MANY { return false }
+    a.late = late_fit(a.ink.pts, fmax(0.6 * a.px(), 0.006), dab_fit(b), if b.leans() { 0.04 } else { 9.0 })
+    a.late.when = a.now
+    true
+}
+/// Lines, stamps and oil with many mirror images: the path of the stroke is `q`, and the images are made one by one. False when they are few.
+pub fn App.late_twins(mut a: App, q: Path) -> bool {
+    let b = a.brush
+    if b.mode != MODE_RIBBON && b.mode != MODE_STAMP && b.mode != MODE_OIL || a.lent || a.area_now() || a.mirrors().len() < 4 { return false }
+    a.late = Late { on: true, whole: true, path: q.clone(), when: a.now }
+    true
+}
+/// The next image; false when all are there.
+fn App.late_twin(mut a: App) -> bool {
+    let i = a.late.twins.len()
+    let ms = a.mirrors()
+    if i >= ms.len() { return false }
+    let s = a.new_shape([a.late.path.clone()])
+    s.atop = a.inside_now()
+    let c = a.twin(s, ms[i], i)
+    a.late.ready.push(shape_mesh(c, (SLOTS + (a.pool.len() + i) * ROWS).to_u32(), a.art))
+    a.late.twins.push(move c)
+    i + 1 < ms.len()
+}
+/// Goes on with it for about `ms` milliseconds; below 0 until it is done.
+pub fn App.late_step(mut a: App, ms: f32) needs { Host, std.tasks.Tasks } {
+    if !a.late.on { return }
+    let clock = GInfo {}
+    Host.info(mut clock)
+    let until = clock.ms + ms
+    if a.late.whole {
+        while a.late_twin() { if ms >= 0.0 {
+            Host.info(mut clock)
+            if clock.ms >= until { return }
+        } }
+        let q = a.late.path.clone()
+        a.drag = .None
+        a.stroke_done(q)
+        a.late = Late {}
+        a.frames = 3
+        return
+    }
+    let b = a.brush.dyed(a.col)
+    let all = a.mirrors()
+    let seed = (a.next_seed * 1000.0).to_u64()
+    let fitting = a.late.laid == 0 && a.late.turn == 0
+    while true {
+        if fitting { fitting = a.late.fit(a.ink.pts) } else { if !a.late.lay(all, b, seed) { break } }
+        if ms >= 0.0 {
+            Host.info(mut clock)
+            if clock.ms >= until { return }
+        }
+    }
+    a.late.on = false
+    for i in 0..all.len() { a.late.ready.push(a.late.mesh(i, b)) }
+    let q = Path { a: a.late.a.clone() }
+    a.drag = .None
+    a.stroke_done(q)
+    a.late = Late {}
+    a.frames = 3
+}

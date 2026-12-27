@@ -1,0 +1,272 @@
+/// Brushes on the move: what a brush needs (artwork, tips, grains) travels with it and is shared by content,
+/// so opening a document or a brush file never disturbs the brushes already there.
+namespace drawslop
+
+@overflow(wrap) fn mark_of(s: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    let b: [u8] = s
+    for c in b { h = (h ^ c.to_u64()) * 1099511628211 }
+    // Zero means "not worked out yet".
+    (h >> 2) | 1
+}
+fn stored_art(a: Art) -> Art { if a.parts.len() > 0 { Art { ink: pack_parts(a.parts), parts: [], ..a.clone() } } else { a.clone() } }
+fn stored_pic(p: Pic) -> Pic { if p.parts.len() > 0 { Pic { ink: pack_parts(p.parts), parts: [], ..p.clone() } } else { p.clone() } }
+pub fn ready_art(move a: Art) -> Art {
+    if a.key == 0 { a.key = mark_of(std.json.encode(Art { name: "", ..stored_art(a) })) }
+    if a.parts.len() == 0 && !a.ink.is_empty() {
+        a.parts = unpack_parts(a.ink)
+        a.ink = ""
+    }
+    a
+}
+pub fn ready_pic(move p: Pic) -> Pic {
+    // Saved while its file was missing, by a version that then wrote it empty: its number still is the name of that file.
+    if !p.far && p.key > 0 && p.w > 0 && p.data.is_empty() && p.ink.is_empty() && p.parts.len() == 0 { p.far = true }
+    if p.key == 0 { p.key = mark_of(std.json.encode(Pic { name: "", ..stored_pic(p) })) }
+    if p.parts.len() == 0 && !p.ink.is_empty() {
+        p.parts = unpack_parts(p.ink)
+        p.ink = ""
+    }
+    p
+}
+/// Adds artwork unless the same is there already. Returns the tip number that selects it.
+pub fn App.take_art(mut a: App, move q: Art) -> u64 {
+    let r = ready_art(move q)
+    for i in 0..a.art.len() { if a.art[i].key == r.key { return 6 + i } }
+    a.art.push(move r)
+    5 + a.art.len()
+}
+pub fn App.take_tip(mut a: App, move q: Pic) -> u64 {
+    let r = ready_pic(move q)
+    for i in 0..a.tips.len() { if a.tips[i].key == r.key { return USER_TIP + i } }
+    a.tips.push(move r)
+    USER_TIP + a.tips.len() - 1
+}
+pub fn App.take_grain(mut a: App, move q: Pic) -> u64 {
+    let r = ready_pic(move q)
+    for i in 0..a.grains.len() { if a.grains[i].key == r.key { return USER_GRAIN + i } }
+    a.grains.push(move r)
+    USER_GRAIN + a.grains.len() - 1
+}
+/// Pictures kept in files of their own come along inside a document or a shared brush. They are fetched when that is written, not when it is gathered.
+/// One that can not be read is only named: once its file is back, the brush is too.
+pub fn carried(p: Pic, data: str) -> Pic needs { std.sys.Fs } {
+    if !p.far || data.is_empty() { return stored_pic(p) }
+    let raw = (try std.sys.Fs.read(pic_path(data, p.key))).ok() ?? []
+    if raw.len() == 0 { return p.clone() }
+    Pic { far: false, data: std.enc.base64_str(raw, .Standard), ..p.clone() }
+}
+/// The same brush, with its numbers looked up in new lists.
+fn renumber(b: Brush, art: Vec<u64>, tips: Vec<u64>, grains: Vec<u64>) -> Brush {
+    let q = b
+    if b.tip >= 6 { q.tip = if b.tip - 6 < art.len() { art[b.tip - 6] } else { 0 } }
+    let m = b.dab.main
+    let s = b.dab.second
+    if m.tip >= USER_TIP { m.tip = if m.tip - USER_TIP < tips.len() { tips[m.tip - USER_TIP] } else { 1 } }
+    if s.tip >= USER_TIP { s.tip = if s.tip - USER_TIP < tips.len() { tips[s.tip - USER_TIP] } else { 1 } }
+    if m.grain >= USER_GRAIN { m.grain = if m.grain - USER_GRAIN < grains.len() { grains[m.grain - USER_GRAIN] } else { 0 } }
+    if s.grain >= USER_GRAIN { s.grain = if s.grain - USER_GRAIN < grains.len() { grains[s.grain - USER_GRAIN] } else { 0 } }
+    q.dab.main = m
+    q.dab.second = s
+    q
+}
+/// Collects what brushes use while a file is written.
+pub struct Bag { art: Vec<Art> = [], tips: Vec<Pic> = [], grains: Vec<Pic> = [], ma: Vec<u64> = [], mt: Vec<u64> = [], mg: Vec<u64> = [], whole: bool = true }
+/// `whole` puts every picture inside the file; otherwise those in files of their own are only named.
+pub fn App.bag(a: App, whole: bool) -> Bag { Bag { whole: whole, ma: Vec.filled(a.art.len(), 0), mt: Vec.filled(a.tips.len(), 0), mg: Vec.filled(a.grains.len(), 0) } }
+pub fn App.stow(a: App, mut g: Bag, b: Brush) -> Brush {
+    if b.tip >= 6 && b.tip - 6 < a.art.len() && g.ma[b.tip - 6] == 0 {
+        g.art.push(stored_art(a.art[b.tip - 6]))
+        g.ma[b.tip - 6] = 5 + g.art.len()
+    }
+    for t in [b.dab.main, b.dab.second] {
+        if t.tip >= USER_TIP && t.tip - USER_TIP < a.tips.len() && g.mt[t.tip - USER_TIP] == 0 {
+            g.tips.push(stored_pic(a.tips[t.tip - USER_TIP]))
+            g.mt[t.tip - USER_TIP] = USER_TIP + g.tips.len() - 1
+        }
+        if t.grain >= USER_GRAIN && t.grain - USER_GRAIN < a.grains.len() && g.mg[t.grain - USER_GRAIN] == 0 {
+            g.grains.push(stored_pic(a.grains[t.grain - USER_GRAIN]))
+            g.mg[t.grain - USER_GRAIN] = USER_GRAIN + g.grains.len() - 1
+        }
+    }
+    renumber(b, g.ma, g.mt, g.mg)
+}
+/// Takes a file's artwork in; `Lists` then turns its brush numbers into ours.
+pub struct Lists { art: Vec<u64> = [], tips: Vec<u64> = [], grains: Vec<u64> = [] }
+pub fn App.unstow(mut a: App, art: Vec<Art>, tips: Vec<Pic>, grains: Vec<Pic>) -> Lists {
+    let l = Lists {}
+    for q in art { l.art.push(a.take_art(q.clone())) }
+    for q in tips { l.tips.push(a.take_tip(q.clone())) }
+    for q in grains { l.grains.push(a.take_grain(q.clone())) }
+    l
+}
+pub fn Lists.fix(l: Lists, b: Brush) -> Brush { renumber(b, l.art, l.tips, l.grains) }
+
+/// Notes how wide the tips of a Photoshop brush are for their height, which its spacing depends on.
+fn App.tip_sides(a: App, b: Brush) -> Brush {
+    let .Some(p) = b.dab.ps else { return b }
+    let q = b
+    p.a.wide = a.tip_wide(b.dab.main.tip)
+    p.b.wide = a.tip_wide(b.dab.second.tip)
+    q.dab.ps = .Some(p)
+    q
+}
+fn App.tip_wide(a: App, t: u64) -> f32 {
+    if t < USER_TIP || t - USER_TIP >= a.tips.len() { return 0.0 }
+    let q = a.tips[t - USER_TIP]
+    if q.nw == 0 || q.nh == 0 { 0.0 } else { q.nw.to_f32() / q.nh.to_f32() }
+}
+
+pub fn App.pack_file(a: App, ps: Vec<Preset>, whole: bool) -> str needs { std.sys.Fs } {
+    let g = a.bag(whole)
+    let f = BrushFile {}
+    for p in ps { f.presets.push(Preset { name: p.name.clone(), group: 5, b: a.stow(mut g, p.b), ink: p.ink, med: p.med, label: p.label.clone() }) }
+    f.art = g.art.clone()
+    let from = if whole { a.data.clone() } else { "" }
+    for q in g.tips { f.tips.push(carried(q, from)) }
+    for q in g.grains { f.grains.push(carried(q, from)) }
+    std.json.encode(f)
+}
+/// Adds a brush file's brushes to one group. Returns how many.
+pub fn App.add_pack(mut a: App, f: BrushFile, group: u64) -> u64 {
+    let l = a.unstow(f.art, f.tips, f.grains)
+    for q in f.presets { a.presets.push(Preset { name: q.name.clone(), group: group, b: homed(leaning(q.name, a.tip_sides(l.fix(q.b)))), ink: q.ink, med: q.med, label: q.label.clone() }) }
+    f.presets.len()
+}
+pub fn App.group_name(a: App, g: u64) -> str { if g < 6 { GROUPS[g].clone() } else { if g - 6 < a.sets.len() { a.sets[g - 6].clone() } else { "" } } }
+/// The group for a named set. A set imported again starts empty.
+pub fn App.set_group(mut a: App, name: str) -> u64 {
+    a.shelf_rev += 1
+    for i in 0..a.sets.len() {
+        if a.sets[i] != name { continue }
+        let keep: Vec<Preset> = []
+        for p in a.presets { if p.group != 6 + i { keep.push(p.clone()) } }
+        a.presets = move keep
+        a.preset = 0
+        return 6 + i
+    }
+    a.sets.push(name.clone())
+    5 + a.sets.len()
+}
+fn file_name(p: str) -> str {
+    let base = p.replace("\\", "/")
+    let parts = base.split("/")
+    let n = parts[parts.len() - 1]
+    let bits = n.split(".")
+    if bits.len() < 2 { return n.clone() }
+    let end = bits[bits.len() - 1]
+    let s = n.replace(".$end", "").replace("_", " ")
+    s.trim().clone()
+}
+/// Keeps a set as a file of its own, loaded again at every start.
+fn keep_set(a: App, group: u64) needs { std.sys.Fs } {
+    if a.data.is_empty() || group < 6 { return }
+    let v: Vec<Preset> = []
+    for p in a.presets { if p.group == group { v.push(p.clone()) } }
+    let _ = try std.sys.Fs.create_dir("${a.data}/Brushes")
+    let _ = try std.sys.Fs.write_atomic("${a.data}/Brushes/${a.group_name(group)}.slopbrush", a.pack_file(v, false))
+}
+/// Writes back the file a group of brushes came from.
+pub fn App.keep_group(mut a: App, g: u64) needs { std.sys.Fs } { if g == 5 { a.keep_brushes() } else { keep_set(a, g) } }
+/// A library that was opened: what is in it, or why nothing is. Opening one takes long and needs nothing of the app, so another thread can do it.
+pub struct Crate { path: str = "", name: str = "", why: str = "", file: Option<BrushFile> = .None, left: u64 = 0, own: bool = false, abr: Option<AbrKit> = .None }
+pub fn open_crate(path: str, data: str) -> Crate needs { std.sys.Fs, std.tasks.Tasks } {
+    let c = Crate { path: path.clone(), name: file_name(path) }
+    if path.ends_with(".slopbrush") {
+        let .Some(t) = (try std.sys.Fs.read_text(path)).ok() else { return Crate { why: "Could not read that file", ..c } }
+        let .Some(f) = read_set(t) else { return Crate { why: "That is not a brush file", ..c } }
+        return Crate { file: .Some(f), own: true, ..c }
+    }
+    if path.ends_with(".abr") || path.ends_with(".ABR") { return Crate { abr: .Some(abr_import(path, data)), ..c } }
+    let .Some(d) = (try std.sys.Fs.read(path)).ok() else { return Crate { why: "Could not read that file", ..c } }
+    let .Some(t) = ai_text(d) else { return Crate { why: "No Illustrator data in that file. Save it from Illustrator with editing kept on.", ..c } }
+    if t.len() == 0 { return Crate { why: "That library is too big to bring in", ..c } }
+    let k = ai_import(t)
+    if k.presets.len() == 0 { return Crate { why: if k.pictures > 0 { "Those brushes are photos, not vectors" } else { "No brushes found in that file" }, ..c } }
+    Crate { file: .Some(BrushFile { presets: k.presets.clone(), art: k.art.clone(), tips: k.tips.clone() }), left: k.pictures + k.skipped, ..c }
+}
+/// Brings in a whole Illustrator library or brush file as a set of its own.
+pub fn App.import_set(mut a: App, path: str) -> str needs { std.sys.Fs, std.tasks.Tasks } { a.unload(open_crate(path, a.data)) }
+/// Puts the brushes of an opened library among the others. Returns what there is to say about it.
+pub fn App.unload(mut a: App, c: Crate) -> str needs { std.sys.Fs } {
+    if !c.why.is_empty() { return c.why.clone() }
+    if c.abr is .Some(k) { return a.unload_abr(k, c.name) }
+    let .Some(f) = c.file else { return "No brushes found in that file" }
+    if c.own && f.presets.len() == 1 {
+        let _ = a.add_pack(f, 5)
+        a.group = 5
+        a.keep_brushes()
+        return "Brush added to Mine"
+    }
+    let g = a.set_group(c.name)
+    let n = a.add_pack(f, g)
+    a.group = g
+    keep_set(a, g)
+    if c.left > 0 { "$n brushes added as ${c.name}, ${c.left} could not be read" } else { "$n brushes added as ${c.name}" }
+}
+/// A Photoshop library becomes one set per folder in it.
+fn App.unload_abr(mut a: App, k: AbrKit, name: str) -> str needs { std.sys.Fs } {
+    if k.sets.len() == 0 { return if k.why.is_empty() { "No brushes found in that file" } else { k.why.clone() } }
+    let l = a.unstow([], k.tips, k.grains)
+    let n: u64 = 0
+    let first: u64 = 0
+    for s in k.sets {
+        let g = a.set_group(set_name(if k.sets.len() == 1 || s.name.is_empty() || s.name == name { name.clone() } else { "$name - ${s.name}" }))
+        if first == 0 { first = g }
+        for q in s.presets { a.presets.push(Preset { name: q.name.clone(), group: g, b: homed(leaning(q.name, a.tip_sides(l.fix(q.b)))), ink: q.ink, med: q.med }) }
+        n += s.presets.len()
+        keep_set(a, g)
+    }
+    a.group = first
+    let sets = if k.sets.len() > 1 { " in ${k.sets.len()} sets" } else { "" }
+    let out = "$n Photoshop brushes added$sets"
+    if k.partly > 0 { out = "$out, ${k.partly} not exactly as there" }
+    if k.same > 0 { out = "$out, ${k.same} copies skipped" }
+    let left = k.lost + k.other
+    if left > 0 { out = "$out, $left left out" }
+    // Which brushes, and what is different about them, goes in a file next to the sets.
+    if !a.data.is_empty() && k.partly + left > 0 {
+        let no = "Left out: ${k.other} for tools this app does not have, ${k.lost} whose tip is missing from the file\n"
+        let _ = try std.sys.write_text("${a.data}/Brushes/${set_name(name)} - import notes.txt", "$out\n\n${if left > 0 { no } else { "" }}${k.notes}")
+    }
+    out
+}
+/// A name that can also be a file.
+fn set_name(s: str) -> str {
+    let r = s.clone()
+    for c in ["/", "\\", ":", "*", "?", "\"", "<", ">", "|"] { r = r.replace(c, "-") }
+    r.trim().clone()
+}
+/// A brush file taken apart, with its artwork ready to use.
+fn read_set(t: str) -> Option<BrushFile> {
+    let f = (try std.json.decode<BrushFile>(t)).ok() ?? return .None
+    let out = BrushFile { presets: f.presets.clone() }
+    for q in f.art { out.art.push(ready_art(q.clone())) }
+    for q in f.tips { out.tips.push(ready_pic(q.clone())) }
+    for q in f.grains { out.grains.push(ready_pic(q.clone())) }
+    .Some(out)
+}
+/// Every set in the folder. Taking them apart is most of the work, and is done on every core.
+pub fn App.load_sets(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    if a.data.is_empty() { return }
+    let dir = "${a.data}/Brushes"
+    let b: Vec<u8> = Vec.filled(32768, 0)
+    let n = Host.files(dir, mut b)
+    if n <= 0 { return }
+    b.truncate(n.to_u64())
+    let list = std.text.from_utf8(b) ?? ""
+    let names: Vec<str> = []
+    let texts: Vec<str> = []
+    for l in list.lines() {
+        if !l.ends_with(".slopbrush") { continue }
+        let .Some(t) = (try std.sys.Fs.read_text("$dir/$l")).ok() else { continue }
+        names.push(l.clone())
+        texts.push(move t)
+    }
+    let all = std.tasks.par_map_dynamic(texts, 1, { t => read_set(t) })
+    for i in 0..all.len() {
+        let .Some(f) = all[i] else { continue }
+        let g = a.set_group(file_name(names[i]))
+        let _ = a.add_pack(f, g)
+    }
+}

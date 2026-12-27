@@ -1,0 +1,1145 @@
+/// Smudges, mixing brushes and wet oil for Illustrator: paint that changes colour on its way and from side to side. Illustrator can not colour a brush
+/// with a gradient, but one live line can carry several strokes on top of each other, each with a gradient along it and a width of its own to either
+/// side. What is measured on the canvas goes into those: the widest lies below, the narrower ones over it, so no gap shows between them.
+/// A smudge can also take paint away. Then it lies in a group in which what is on top replaces what is below, see `takes`.
+namespace drawslop
+
+/// One stroke of the look: how far it reaches to the left and the right, in half widths of the line, and its colours along the way.
+pub struct SmearBand { l: f32 = 1.0, r: f32 = 1.0, stops: Vec<(f32, Col)> = [] }
+/// The bands of a stroke in one fineness, and how far that is from the canvas: the difference times how much of it there is to see.
+pub struct SmearPlan { bands: Vec<Vec<SmearBand>> = [], off: f32 = 0.0 }
+/// idle: it moved nothing that can be seen; the stroke is there, and shows nothing. flat: oil stops where the brush was lifted, all else has round ends. What a stroke did, per path of it. takes: it left less paint than there was. reach: how far its paint goes to the side, in half widths of the line.
+pub struct Smear { plans: Vec<SmearPlan> = [], bands: Vec<Vec<SmearBand>> = [], takes: bool = false, ways: Vec<SmearWay> = [], flat: bool = false, idle: bool = false, apart: bool = false, soft: Vec<VeilTone> = [], gone: Vec<VeilTone> = [] }
+/// The line a stroke gets in the file, and how it runs.
+pub struct SmearWay { q: Path = Path {}, r: Vec<R> = [] }
+
+/// Bands to either side at most.
+const SMEAR_ROWS: u64 = 5
+/// The bands of one line take each other's place, they do not add up: each is painted full, and a mask says how strong it is (ai_smear_mask). So left and right may differ where a
+/// see-through line lies over itself, and a band may be weaker than the one around it. Not for wet oil, whose ridges have to lie on its bands.
+const SMEAR_APART: bool = true
+/// How long Illustrator may take over all smudges of a drawing, in ms, and what one band costs it: some by itself, and some for every node of the line.
+/// Measured with 300 to 8000 nodes; how many stops a band has makes no difference.
+const SMEAR_TIME: f32 = 2200.0
+fn band_time(nodes: u64) -> f32 { 5.0 + nodes.to_f32() * 0.22 }
+/// Nodes all smudges may have before the longest are fitted anew.
+const SMEAR_NODES: f32 = 2200.0
+/// Colour stops one path may have in all its bands together. They cost Illustrator no time, only about 25 bytes each in the file; too few of them make
+/// steps in what should be soft.
+const SMEAR_STOPS: f32 = 1600.0
+
+pub fn drags(s: Shape) -> bool {
+    if !s.stroke || rubs_out(s) { return false }
+    s.brush.mode == MODE_DAB && (s.brush.dab.tool == 1 || s.brush.dab.tool == 2) || s.brush.mode == MODE_OIL && !s.oil.is_empty()
+}
+fn clear4() -> [f32; 4] { [0.0, 0.0, 0.0, 0.0] }
+/// The paint around a point: premultiplied, parts of 1.
+fn paint_near(s: Shot, p: P, r: f32) -> [f32; 4] {
+    let o = clear4()
+    let n: f32 = 0.0
+    for q in [(0.0f32, 0.0f32), (-0.7, -0.7), (0.7, -0.7), (-0.7, 0.7), (0.7, 0.7)] {
+        let x = (p.x + q.0 * r - s.x) * s.k
+        let y = (p.y + q.1 * r - s.y) * s.k
+        if x < 0.0 || y < 0.0 || x >= s.w.to_f32() || y >= s.h.to_f32() { continue }
+        let i = (y.to_u64() * s.w + x.to_u64()) * 4
+        for c in 0..4u64 { o[c] += s.px[i + c].to_f32() / 255.0 }
+        n += 1.0
+    }
+    if n > 0.0 { for c in 0..4u64 { o[c] /= n } }
+    o
+}
+/// The same over all of a round spot.
+fn paint_around(s: Shot, p: P, r: f32) -> [f32; 4] {
+    let o = paint_near(s, p, r * 0.45)
+    for i in 0..4u64 {
+        let d = [pt(0.75, 0.0), pt(-0.75, 0.0), pt(0.0, 0.75), pt(0.0, -0.75)][i].mul(r)
+        let q = paint_near(s, p.add(d), r * 0.35)
+        for c in 0..4u64 { o[c] += q[c] }
+    }
+    for c in 0..4u64 { o[c] /= 5.0 }
+    o
+}
+/// Where to look at the canvas along a line, parts of its length. As often as its edge gets somewhere else, not its middle: in a turn on the spot a wide
+/// stroke sweeps over half the drawing, while its line hardly goes on.
+pub fn looks_along(r: Vec<R>, big: f32) -> Vec<f32> {
+    let len = r[r.len() - 1].s
+    let step = fmax(big * 0.22, 0.4)
+    let fine = clampf(std.f32.ceil(len / (step * 0.12)), 64.0, 20000.0).to_u64()
+    let far: Vec<f32> = [0.0]
+    let hint: u64 = 0
+    let was = along(r, 0.0, mut hint)
+    for i in 1..=fine {
+        let e = along(r, len * i.to_f32() / fine.to_f32(), mut hint)
+        let turn = if e.d.len() > 0.5 && was.d.len() > 0.5 { std.f32.abs(std.f32.atan2(was.d.cross(e.d), was.d.dot(e.d))) } else { 0.0 }
+        far.push(far[i - 1] + len / fine.to_f32() + turn * e.h * 0.8)
+        was = e
+    }
+    let n = clampf(far[fine] / step, 8.0, 3000.0).to_u64()
+    let out: Vec<f32> = []
+    let k: u64 = 0
+    for i in 0..=n {
+        let want = far[fine] * i.to_f32() / n.to_f32()
+        while k + 1 < fine && far[k + 1] < want { k += 1 }
+        let t = clampf((want - far[k]) / fmax(far[k + 1] - far[k], 0.000001), 0.0, 1.0)
+        out.push(if i == n { 1.0 } else { (k.to_f32() + t) / fine.to_f32() })
+    }
+    out
+}
+/// What it costs to have bands to both sides only, and what to have a left and a right: how much the sides differ, and how much stronger see-through
+/// paint gets where both lie. `over`: which share of the line lies over itself.
+fn sides_cost(s: Shot, r: Vec<R>, over: f32) -> (f32, f32) {
+    let apart: f32 = 0.0
+    let twice: f32 = 0.0
+    let hint: u64 = 0
+    let len = r[r.len() - 1].s
+    for i in 0..200u64 {
+        let e = along(r, len * (i.to_f32() + 0.5) / 200.0, mut hint)
+        for o in [0.35f32, 0.75] {
+            let u = paint_near(s, e.p.sub(e.d.perp().mul(o * e.h)), e.h * 0.1)
+            let v = paint_near(s, e.p.add(e.d.perp().mul(o * e.h)), e.h * 0.1)
+            apart += gap4(u, v) * 0.5 / 400.0
+            twice += (u[3] * (1.0 - u[3]) + v[3] * (1.0 - v[3])) * 0.5 * over / 400.0
+        }
+    }
+    (apart, twice)
+}
+/// Paint from the rim to the middle, made so that it can lie in a stack: each lies over the ones before it, so it can only get stronger. Where it should
+/// get weaker, those that do not fit share what they have: as much too weak at one place as too strong at the other. Else all would be as dark as the rim.
+fn stackable(v: Vec<[f32; 4]>) -> Vec<[f32; 4]> {
+    // Groups of neighbours that have one strength together: how many, and how strong.
+    let g: Vec<(u64, f32)> = []
+    for e in v {
+        let n: u64 = 1
+        let a = e[3]
+        while g.len() > 0 && g[g.len() - 1].1 > a {
+            let q = g.pop() ?? (0, 0.0)
+            a = (a * n.to_f32() + q.1 * q.0.to_f32()) / (n + q.0).to_f32()
+            n += q.0
+        }
+        g.push((n, a))
+    }
+    let out: Vec<[f32; 4]> = []
+    for q in g {
+        let from = out.len()
+        let all = clear4()
+        for i in from..from + q.0 { for c in 0..4u64 { all[c] += v[i][c] } }
+        for i in from..from + q.0 {
+            let e = v[i]
+            // What is too thin to have a colour takes that of the others.
+            if e[3] < 0.05 { e = all }
+            let k = if e[3] > 0.0001 { q.1 / e[3] } else { 0.0 }
+            out.push([e[0] * k, e[1] * k, e[2] * k, q.1])
+        }
+    }
+    out
+}
+/// Colours along the way without what jumps from one look to the next. wide: over how many of them.
+fn evened(v: Vec<[f32; 4]>, wide: f32) -> Vec<[f32; 4]> {
+    let far = clampf(std.f32.ceil(wide * 2.0), 0.0, 40.0).to_i64()
+    if far == 0 || v.len() < 3 { return v.clone() }
+    let out: Vec<[f32; 4]> = []
+    let n = v.len().to_i64()
+    for i in 0..n {
+        let sum = clear4()
+        let all: f32 = 0.0
+        for d in 0 - far..=far {
+            let k = i + d
+            if k < 0 || k >= n { continue }
+            let w = std.f32.exp(-0.5 * (d.to_f32() / wide) * (d.to_f32() / wide))
+            for c in 0..4u64 { sum[c] += v[k.to_u64()][c] * w }
+            all += w
+        }
+        for c in 0..4u64 { sum[c] /= all }
+        out.push(sum)
+    }
+    out
+}
+fn gap4(a: [f32; 4], b: [f32; 4]) -> f32 {
+    let d: f32 = 0.0
+    for c in 0..4u64 { d = fmax(d, std.f32.abs(a[c] - b[c])) }
+    d
+}
+/// The paint that makes `to` out of `from`, as little of it as can be, but at least `least`. Premultiplied. Where there is no such paint, the nearest.
+fn paint_between(from: [f32; 4], to: [f32; 4], least: f32) -> [f32; 4] {
+    let best = clear4()
+    let miss: f32 = 1.0e9
+    for i in 0..=8u64 {
+        let a = mixf(clampf(least, 0.0, 1.0), 1.0, i.to_f32() / 8.0)
+        let v = clear4()
+        v[3] = a
+        for c in 0..3u64 { v[c] = clampf(to[c] - from[c] * (1.0 - a), 0.0, a) }
+        let got = clear4()
+        for c in 0..4u64 { got[c] = v[c] + from[c] * (1.0 - a) }
+        let e = gap4(got, to)
+        if e < miss - 0.01 {
+            miss = e
+            best = v
+        }
+    }
+    best
+}
+/// Colours along the way, as few as follow them within `near`.
+fn smear_stops(at: Vec<f32>, v: Vec<[f32; 4]>, near: f32) -> Vec<(f32, Col)> {
+    let n = v.len()
+    if n == 0 { return [] }
+    let keep: Vec<bool> = Vec.filled(n, false)
+    keep[0] = true
+    keep[n - 1] = true
+    let todo: Vec<(u64, u64)> = [(0, n - 1)]
+    while (try todo.pop()).ok() is .Some(z) {
+        if z.1 < z.0 + 2 { continue }
+        let worst = near
+        let k: u64 = 0
+        for i in z.0 + 1..z.1 {
+            let t = (at[i] - at[z.0]) / fmax(at[z.1] - at[z.0], 0.000001)
+            let e: f32 = 0.0
+            for c in 0..4u64 { e = fmax(e, std.f32.abs(mixf(v[z.0][c], v[z.1][c], t) - v[i][c])) }
+            if e > worst {
+                worst = e
+                k = i
+            }
+        }
+        if k == 0 { continue }
+        keep[k] = true
+        todo.push((z.0, k))
+        todo.push((k, z.1))
+    }
+    let out: Vec<(f32, Col)> = []
+    for i in 0..n { if keep[i] {
+        let a = v[i][3]
+        // Paint that is not there has a colour too: that of its neighbour, or the way there would lead through black.
+        let j = i
+        if a < 0.02 {
+            let far: u64 = 1
+            while far < n && far < 60 {
+                if i + far < n && v[i + far][3] >= 0.02 {
+                    j = i + far
+                    break
+                }
+                if i >= far && v[i - far][3] >= 0.02 {
+                    j = i - far
+                    break
+                }
+                far += 1
+            }
+        }
+        let d = fmax(v[j][3], 0.001)
+        out.push((at[i], Col { r: clampf(v[j][0] / d, 0.0, 1.0), g: clampf(v[j][1] / d, 0.0, 1.0), b: clampf(v[j][2] / d, 0.0, 1.0), a: if a < 0.004 { 0.0 } else { a } }))
+    } }
+    if out.len() == 1 { out.push((1.0, out[0].1)) }
+    out
+}
+/// A tap has no way to go along: a line as long as it is wide.
+pub fn smear_line(q: Path, r: Vec<R>) -> Path {
+    if r.len() == 0 { return Path { a: q.a.clone() } }
+    let hi: f32 = 0.0
+    for e in r { hi = fmax(hi, e.h) }
+    if q.a.len() > 1 && r[r.len() - 1].s >= hi * 0.7 { return Path { a: q.a.clone(), closed: q.closed } }
+    let e = r[r.len() / 2]
+    let d = (if e.d.len() > 0.5 { e.d } else { pt(1.0, 0.0) }).mul(hi * 0.8)
+    Path { a: [Anchor { f: e.f, t: e.t, ..corner_at(e.p.sub(d)) }, Anchor { f: e.f, t: e.t, ..corner_at(e.p.add(d)) }] }
+}
+/// Smudges with more nodes than this get a new line. Every stroke keeps the nodes it was drawn with, as long as Illustrator is quick enough with all
+/// of them together; else the longest are fitted, as many as it takes.
+fn App.smear_limit(a: App, j: StrokeJob) -> u64 {
+    let v: Vec<u64> = []
+    for q in j.mixed { if drags(a.pool[q.1].sh) { for p in a.pool[q.1].sh.paths { v.push(p.a.len()) } } }
+    v.sort_by { p, q => if p < q { Ordering.Less } else { if p > q { Ordering.Greater } else { Ordering.Equal } } }
+    let all: f32 = 0.0
+    for n in v { all += n.to_f32() }
+    let i = v.len()
+    while i > 0 && all > SMEAR_NODES && v[i - 1] > 60 {
+        // A fitted line has about a seventh of them left.
+        i -= 1
+        all -= v[i].to_f32() * 0.85
+    }
+    if i == v.len() { 1000000000 } else { v[i] - 1 }
+}
+/// The line for the file: the stroke's own, or one within a few hundredths of its width.
+fn smear_way(q: Path, b: Brush, reach: f32, most: u64) -> SmearWay {
+    let z = smear_line(q, paint_run(q, b))
+    let r = reached(paint_run(z, b), reach)
+    if r.len() < 2 { return SmearWay { q: move z, r: move r } }
+    if restless(r) { return calm_way(z, r) }
+    if z.a.len() <= most { return SmearWay { q: move z, r: move r } }
+    let w = line_through(r, z.closed, 0.0)
+    if w.q.a.len() < 2 || w.q.a.len() >= z.a.len() { return SmearWay { q: move z, r: move r } }
+    w
+}
+/// Whether a line turns more sharply than so wide a stroke can follow. Its edge then sweeps round while the line does not get on, and colours along the
+/// line have no room for what is there: Illustrator paints a disc of one colour.
+/// A bend is no trouble, however tight, as long as it has some length: Illustrator goes round it.
+fn restless(r: Vec<R>) -> bool { on_the_spot(r) > 0.03 || hairpins(r).len() > 0 }
+/// Which share of a line turns by more than a fifth of a circle within a third of its half width.
+fn on_the_spot(r: Vec<R>) -> f32 {
+    if r.len() < 2 { return 0.0 }
+    let len = r[r.len() - 1].s
+    let mean: f32 = 0.0
+    for e in r { mean += e.h / r.len().to_f32() }
+    let n = clampf(len / fmax(mean * 0.08, 0.01), 4.0, 6000.0).to_u64()
+    let hit: u64 = 0
+    let a: u64 = 0
+    let b: u64 = 0
+    for i in 0..n {
+        let s = len * (i.to_f32() + 0.5) / n.to_f32()
+        let u = along(r, fmax(s - mean * 0.17, 0.0), mut a).d
+        let v = along(r, fmin(s + mean * 0.17, len), mut b).d
+        if u.len() > 0.5 && v.len() > 0.5 && u.dot(v) < 0.31 { hit += 1 }
+    }
+    hit.to_f32() / n.to_f32()
+}
+/// A line through the same places as wide as it was. calm: over how much of its length, in half widths, it is evened out.
+fn line_through(r: Vec<R>, closed: bool, calm: f32) -> SmearWay {
+    let len = r[r.len() - 1].s
+    let big: f32 = 0.0
+    for e in r { big = fmax(big, e.h) }
+    if big <= 0.0 || len <= 0.0 { return SmearWay {} }
+    let n = clampf(len / (big * 0.06), 8.0, 12000.0).to_u64()
+    let far = (calm * big * 2.2 / (len / n.to_f32())).to_i64()
+    let p: Vec<R> = []
+    let k: u64 = 0
+    for i in 0..=n { p.push(along(r, len * i.to_f32() / n.to_f32(), mut k)) }
+    let v: Vec<S> = []
+    for i in 0..=n {
+        let at = p[i].p
+        let h = p[i].h
+        // The ends stay where they are: near them less is taken together.
+        let room = if i < n - i { i.to_i64() } else { (n - i).to_i64() }
+        let m = if far < room { far } else { room }
+        if m > 0 {
+            let sum = P {}
+            let wide: f32 = 0.0
+            let all: f32 = 0.0
+            for d in 0 - m..=m {
+                let e = p[(i.to_i64() + d).to_u64()]
+                let w = std.f32.exp(-2.4 * (d.to_f32() / m.to_f32()) * (d.to_f32() / m.to_f32()))
+                sum = sum.add(e.p.mul(w))
+                wide += e.h * w
+                all += w
+            }
+            at = sum.mul(1.0 / all)
+            h = wide / all
+        }
+        v.push(S { p: at, w: h / big })
+    }
+    let w = fit(v, closed, fmax(big * 0.05, 0.05), 0.06)
+    if w.a.len() < 2 { return SmearWay {} }
+    let u = paint_run(w, Brush { size: big * 2.0, min_size: 0.0 })
+    SmearWay { q: move w, r: move u }
+}
+/// Which share of a line lies further from another one than a third of its half width.
+fn strays(r: Vec<R>, by: Vec<R>) -> f32 {
+    if r.len() < 2 || by.len() < 2 { return 1.0 }
+    let u = r[r.len() - 1].s
+    let v = by[by.len() - 1].s
+    let far: u64 = 0
+    let a: u64 = 0
+    let b: u64 = 0
+    let on: Vec<P> = []
+    for i in 0..=400u64 { on.push(along(by, v * i.to_f32() / 400.0, mut b).p) }
+    for i in 0..300u64 {
+        let e = along(r, u * (i.to_f32() + 0.5) / 300.0, mut a)
+        let near: f32 = 1.0e9
+        for k in 1..on.len() { near = fmin(near, seg_dist(e.p, on[k - 1], on[k])) }
+        if near > e.h * 0.33 { far += 1 }
+    }
+    far.to_f32() / 300.0
+}
+/// The same stroke without what is smaller than the brush: a pen that trembles on the spot paints no other place than one that is still. Where it goes
+/// back on itself it gets a little bend, see ai_turns.blood.
+fn calm_way(q: Path, r: Vec<R>) -> SmearWay {
+    let out = SmearWay { q: q.clone(), r: r.clone() }
+    // No calmer than it has to be, and never so calm that it leaves out a place where the brush was.
+    for much in [0.45f32, 0.6, 0.8, 1.0, 1.3] {
+        let w = line_through(r, q.closed, much)
+        if w.r.len() < 2 || much > 0.5 && strays(r, w.r) > 0.04 { return out }
+        let big: f32 = 0.0
+        for e in w.r { big = fmax(big, e.h) }
+        let t = wide_turns(w.q, w.r, [])
+        if t.a.len() > 1 { w = SmearWay { q: t.clone(), r: paint_run(t, Brush { size: big * 2.0, min_size: 0.0 }) } }
+        out = move w
+        if on_the_spot(out.r) <= 0.03 { break }
+    }
+    out
+}
+/// Whether the paint stops where the line does: compared to just before its ends, little changed past them.
+fn ends_flat(was: Shot, now: Shot, v: Vec<SmearWay>) -> bool {
+    let within: f32 = 0.0
+    let past: f32 = 0.0
+    for e in v {
+        if e.r.len() < 2 || e.q.closed { continue }
+        for k in [0u64, e.r.len() - 1] {
+            let z = e.r[k]
+            let d = z.d.mul(if k == 0 { -1.0 } else { 1.0 })
+            for o in [-0.4f32, 0.0, 0.4] { for far in [-0.45f32, 0.45] {
+                let p = z.p.add(d.mul(far * z.h)).add(d.perp().mul(o * z.h))
+                let g = gap4(paint_near(was, p, z.h * 0.12), paint_near(now, p, z.h * 0.12))
+                if far > 0.0 { past += g } else { within += g }
+            } }
+        }
+    }
+    past < within * 0.35
+}
+/// The smudges that go over the same place one after another are one piece of work: the items they are, from which place in the layer to which, and the
+/// box around them. Each of them shows what is there when all are done. If each showed its own moment, every pass would lie on the one before as a
+/// flake with a hard edge.
+pub struct SmearRun { ids: Vec<u64> = [], from: u64 = 0, to: u64 = 0, lo: P = P {}, hi: P = P {} }
+fn SmearRun.over(q: SmearRun, lo: P, hi: P) -> bool { q.lo.x < hi.x && q.hi.x > lo.x && q.lo.y < hi.y && q.hi.y > lo.y }
+fn SmearRun.wider(mut q: SmearRun, lo: P, hi: P) {
+    q.lo = pt(fmin(q.lo.x, lo.x), fmin(q.lo.y, lo.y))
+    q.hi = pt(fmax(q.hi.x, hi.x), fmax(q.hi.y, hi.y))
+}
+/// Other paint over them ends a run, and so do erasers and wet oil, which shows its own streaks.
+pub fn App.smear_runs(a: App, l: u64) -> Vec<SmearRun> {
+    let v = a.doc.layers[l].items
+    let open: Vec<SmearRun> = []
+    let out: Vec<SmearRun> = []
+    for i in 0..v.len() {
+        let lo = a.pool[v[i]].lo
+        let hi = a.pool[v[i]].hi
+        let s = a.pool[v[i]].sh
+        let one = drags(s) && s.brush.mode == MODE_DAB
+        let new = SmearRun { ids: [], from: i, to: i, lo: lo, hi: hi }
+        let rest: Vec<SmearRun> = []
+        for q in open {
+            if !q.over(lo, hi) {
+                rest.push(q.clone())
+                continue
+            }
+            if !one {
+                out.push(q.clone())
+                continue
+            }
+            // It joins them, and makes one of several.
+            for id in q.ids { new.ids.push(id) }
+            if q.from < new.from { new.from = q.from }
+            new.wider(q.lo, q.hi)
+        }
+        if one {
+            new.ids.push(v[i])
+            rest.push(move new)
+        }
+        open = move rest
+    }
+    for q in open { out.push(q.clone()) }
+    out
+}
+/// The canvas before and after a run, and when the layer is finished. A smudge that begins outside the picture has nothing on it when it comes in, so
+/// the picture is as large as everything that smudged here. v: all that lies in it, in the order it was painted: every picture that is needed here is
+/// the first so many of those, `from` of them before the run and `to` when it is done. at: which of the run comes next. lead: the last picture the
+/// chip painted, to go on with. stops, shots: the moments of each smudge, when there was room to keep them all. wants: all moments of a large stage, that
+/// is painted a few at a time; of each only what lies around the smudges it is for is kept.
+pub struct SmearStage { wants: Vec<u64> = [], near: Vec<Vec<(P, P)>> = [], stops: Vec<u64> = [], shots: Vec<Option<Shot>> = [], l: u64 = 0, ids: Vec<u64> = [], lo: P = P {}, hi: P = P {}, k: f32 = 1.0, v: Vec<u64> = [], from: u64 = 0, to: u64 = 0, at: u64 = 0, lead: Going = Going {}, base: Shot = Shot {}, done: Shot = Shot {}, last: Shot = Shot {} }
+fn App.stage_of(a: App, l: u64, id: u64) -> SmearStage {
+    let items = a.doc.layers[l].items
+    let at: u64 = 0
+    for i in 0..items.len() { if items[i] == id { at = i } }
+    let q = SmearRun { ids: [id], from: at, to: at, lo: a.pool[id].lo, hi: a.pool[id].hi }
+    for e in a.smear_runs(l) { if e.ids.contains(id) { q = e.clone() } }
+    for _ in 0..6u64 {
+        let was = (q.lo, q.hi)
+        for i in 0..=q.to { if drags(a.pool[items[i]].sh) && q.over(a.pool[items[i]].lo, a.pool[items[i]].hi) { q.wider(a.pool[items[i]].lo, a.pool[items[i]].hi) } }
+        if was.0.x == q.lo.x && was.0.y == q.lo.y && was.1.x == q.hi.x && was.1.y == q.hi.y { break }
+    }
+    // Two pixels for a unit of the canvas, also for wide smudges: with fewer, one of 75 wide in a drawing lost its only band and was gone.
+    let g = SmearStage { l: l, lo: q.lo, hi: q.hi, k: fmin(2.0, 2000.0 / fmax(fmax(q.hi.x - q.lo.x, q.hi.y - q.lo.y), 1.0)) }
+    for i in 0..items.len() {
+        if i == q.from { g.from = g.v.len() }
+        // In the order they were painted.
+        if q.ids.contains(items[i]) { g.ids.push(items[i]) }
+        if q.over(a.pool[items[i]].lo, a.pool[items[i]].hi) { g.v.push(items[i]) }
+        if i == q.to { g.to = g.v.len() }
+    }
+    g
+}
+/// What is looked at around a smudge, before and after it: along its line, and as far to its sides as the reach of its tip is looked for (reach_of).
+fn App.around(a: App, id: u64) -> Vec<(P, P)> {
+    let out: Vec<(P, P)> = []
+    for q in a.pool[id].sh.paths {
+        let lo = P {}
+        let hi = P {}
+        let from: f32 = -1.0
+        for e in paint_run(q, a.pool[id].sh.brush) {
+            let far = e.h * 4.2 + 2.0
+            // A bit of line at a time.
+            if from < 0.0 || e.s - from > fmax(e.h, 8.0) {
+                if from >= 0.0 { out.push((lo, hi)) }
+                lo = e.p.sub(pt(far, far))
+                hi = e.p.add(pt(far, far))
+                from = e.s
+                continue
+            }
+            lo = pt(fmin(lo.x, e.p.x - far), fmin(lo.y, e.p.y - far))
+            hi = pt(fmax(hi.x, e.p.x + far), fmax(hi.y, e.p.y + far))
+        }
+        if from >= 0.0 { out.push((lo, hi)) }
+    }
+    out
+}
+/// The places that are looked at in the moment when `n` were painted: around the smudge that comes next, and around the one that is just done.
+fn SmearStage.needs(g: SmearStage, n: u64) -> Vec<(P, P)> {
+    let out: Vec<(P, P)> = []
+    for i in 0..g.ids.len() {
+        let at = g.place(g.ids[i])
+        if at == n || at + 1 == n { for e in g.near[i] { out.push(e) } }
+    }
+    out
+}
+/// The stage with only the first `n` that were painted there.
+fn SmearStage.ask(g: SmearStage, n: u64, more: bool) -> Asked {
+    let ids: Vec<u64> = []
+    for i in 0..n { ids.push(g.v[i]) }
+    Asked { items: true, more: more, ids: move ids, lo: g.lo, hi: g.hi, k: g.k }
+}
+/// How many moments of a stage are painted together, and how many smudges are looked at. Not by the clock, as elsewhere: where one batch ends the chip begins anew, and
+/// the next smudge comes out a hair different, so the same drawing gave another file now and then.
+const SMEARS_TOGETHER: u64 = 4
+const SMEARS_SEEN: u64 = 12
+fn SmearStage.place(g: SmearStage, id: u64) -> u64 {
+    for i in 0..g.v.len() { if g.v[i] == id { return i } }
+    g.v.len()
+}
+/// The next bit of work on smudges: a stage is painted, or a few of its smudges are looked at. All that is needed there is painted in one go, from the
+/// first stroke to the last, with a look at every stop. False when all are done.
+fn App.smear_step(mut a: App, mut j: StrokeJob) -> bool needs { Host, std.tasks.Tasks } {
+    if !j.smudging { return false }
+    if j.drag.len() == 0 {
+        for q in j.mixed { if drags(a.pool[q.1].sh) && fmax(a.pool[q.1].hi.x - a.pool[q.1].lo.x, a.pool[q.1].hi.y - a.pool[q.1].lo.y) > 0.0 { j.drag.push(q) } }
+        j.limit = a.smear_limit(j)
+    }
+    if j.stage.at >= j.stage.ids.len() {
+        j.stage = SmearStage {}
+        let next: Option<(u64, u64)> = .None
+        for q in j.drag { if next.is_none() && !j.looked.contains(q.1) { next = .Some(q) } }
+        let .Some(q) = next else {
+            j.smudging = false
+            return false
+        }
+        let g = a.stage_of(q.0, q.1)
+        // Every moment that is wanted, from the first to the last: with room for all of them the stage is painted just once.
+        let stops: Vec<u64> = [g.from]
+        // Also where memory is short: what is kept of all moments is little next to what painting the stage again and again takes, and that took three times as long.
+        let room = EASEL_BYTES * 2
+        if g.ids.len() > 1 {
+            for id in g.ids { for k in [g.place(id), g.place(id) + 1] { if stops[stops.len() - 1] < k { stops.push(k) } } }
+            if stops.len() * g.ask(0, false).bytes() <= room { g.stops = stops.clone() } else {
+                for id in g.ids { g.near.push(a.around(id)) }
+                let all = Shot { w: std.f32.ceil((g.hi.x - g.lo.x) * g.k).to_u64(), h: std.f32.ceil((g.hi.y - g.lo.y) * g.k).to_u64(), x: g.lo.x, y: g.lo.y, k: g.k }
+                let size: u64 = 0
+                for n in stops { size += kept_bytes(all, g.needs(n)) }
+                if size <= room {
+                    g.stops = stops.clone()
+                    for k in [g.to, g.v.len()] { if stops[stops.len() - 1] < k { stops.push(k) } }
+                    g.wants = move stops
+                    j.stage = move g
+                    return true
+                }
+                stops = [g.from]
+            }
+        }
+        for k in [g.to, g.v.len()] { if stops[stops.len() - 1] < k { stops.push(k) } }
+        let asks: Vec<Asked> = []
+        for n in stops { asks.push(g.ask(n, asks.len() > 0)) }
+        let z = a.samples(asks)
+        g.done = z[at_stop(stops, g.to)].clone() ?? Shot { bad: true }
+        g.last = z[at_stop(stops, g.v.len())].clone() ?? Shot { bad: true }
+        g.base = z[0].clone() ?? Shot { bad: true }
+        if g.stops.len() > 0 { g.shots = move z }
+        j.stage = move g
+        return true
+    }
+    let g = std.mem.replace(mut j.stage, SmearStage {})
+    if g.shots.len() < g.wants.len() {
+        // The next few moments of a large stage; the chip goes on where it was.
+        let asks: Vec<Asked> = []
+        while g.shots.len() + asks.len() < g.wants.len() && asks.len() < SMEARS_TOGETHER {
+            let n = g.wants[g.shots.len() + asks.len()]
+            let q = g.ask(n, g.shots.len() + asks.len() > 0)
+            if n != g.from && n != g.to && n != g.v.len() { q.cuts = g.needs(n) }
+            // What a smudge picks up is painted by itself, as large as all that comes needs it: or it would be made anew whenever one reaches further.
+            if n > g.from { for i in n..(if n <= g.to { g.to } else { g.v.len() }) { q.ahead.push(g.v[i]) } }
+            asks.push(move q)
+        }
+        let e = a.samples_after(asks, std.mem.replace(mut g.lead, Going {}))
+        g.lead = std.mem.replace(mut e.lead, Going {})
+        let zs = a.samples_land(move e)
+        for i in 0..zs.len() { g.shots.push(std.mem.replace(mut zs[i], .None)) }
+        if g.shots.len() == g.wants.len() {
+            g.done = g.shots[at_stop(g.wants, g.to)].clone() ?? Shot { bad: true }
+            g.last = g.shots[at_stop(g.wants, g.v.len())].clone() ?? Shot { bad: true }
+            g.base = g.shots[0].clone() ?? Shot { bad: true }
+            g.lead = Going {}
+        }
+        j.stage = move g
+        return true
+    }
+    let cut = g.wants.len() > 0
+    let alone = g.ids.len() == 1
+    // The pictures that are needed, each once: what one smudge leaves is mostly what the next one finds.
+    let these: Vec<(u64, u64, u64)> = []
+    let stops: Vec<u64> = []
+    let one = fmax(g.done.px.len().to_f32(), 1.0)
+    let room = at_once(EASEL_BYTES).to_f32()
+    while g.at < g.ids.len() && these.len() < SMEARS_SEEN && (these.len() == 0 || stops.len().to_f32() * one < room) {
+        let id = g.ids[g.at]
+        g.at += 1
+        j.smudged += 1
+        j.looked.insert(id, true)
+        let there = false
+        for q in j.drag { if q.1 == id { there = true } }
+        if !there { continue }
+        let n = g.place(id)
+        for k in [n, n + 1] { if !alone && g.stops.len() == 0 && (stops.len() == 0 || stops[stops.len() - 1] < k) { stops.push(k) } }
+        these.push((id, if alone { 0 } else { at_stop(if g.stops.len() > 0 { g.stops } else { stops }, n) }, if alone { 0 } else { at_stop(if g.stops.len() > 0 { g.stops } else { stops }, n + 1) }))
+    }
+    let zs: Vec<Option<Shot>> = []
+    if g.stops.len() > 0 {
+        zs = std.mem.replace(mut g.shots, [])
+    } else { if stops.len() > 0 {
+        let asks: Vec<Asked> = []
+        for n in stops { asks.push(g.ask(n, true)) }
+        let e = a.samples_after(asks, std.mem.replace(mut g.lead, Going {}))
+        g.lead = std.mem.replace(mut e.lead, Going {})
+        zs = a.samples_land(move e)
+    } }
+    let of: Vec<Shape> = []
+    let cost: Vec<u64> = []
+    for q in these {
+        of.push(a.pool[q.0].sh.clone())
+        let n: u64 = 1000
+        for p in a.pool[q.0].sh.paths { n += p.a.len() * 20 }
+        cost.push(n)
+    }
+    let most = j.limit
+    // All masks of a drawing share their points: a few smudges may have fine ones.
+    let many: u64 = 0
+    for q in j.mixed { if drags(a.pool[q.1].sh) { many += 1 } }
+    let room = clampf(VEIL_ALL / fmax(many.to_f32(), 1.0), 400.0, VEIL_POINTS.to_f32()).to_u64()
+    if !g.base.bad && !g.done.bad && g.done.w > 0 && g.done.h > 0 {
+        let hands: Vec<Vec<(u64, Smear)>> = []
+        let share = dealt(cost, std.tasks.Tasks.width())
+        let told: std.sync.Channel<Vec<Vec<(u64, Smear)>>> = std.sync.Channel.new(1)
+        // Others think, and meanwhile the app looks up.
+        scope {
+            let t = fork {
+                let _ = told.send(std.tasks.par_map_dynamic(share, 1, { hand =>
+                    let out: Vec<(u64, Smear)> = []
+                    for i in hand {
+                        let got: Option<Smear> = .None
+                        if alone { got = smear_told(of[i], g.base, g.done, g.base, g.done, g.last, most, room) } else { if zs[these[i].1] is .Some(was) { if zs[these[i].2] is .Some(now) { got = if cut { smear_told(of[i], was.pasted(), now.pasted(), g.base, g.done, g.last, most, room) } else { smear_told(of[i], was, now, g.base, g.done, g.last, most, room) } } } }
+                        if got is .Some(m) { out.push((i, m)) }
+                    }
+                    out
+                }))
+            }
+            while hands.len() < share.len() { if told.recv_timeout(LOOK_UP_NS) is .Ok(z) { hands = move z } else { a.listens() } }
+            std.tasks.Task.join_ok(move t)
+        }
+        std.sync.Channel.release(move told)
+        for h in hands { for q in h {
+            if q.1.idle { j.empty += 1 }
+            j.smears.insert(these[q.0].0, q.1.clone())
+        } }
+    }
+    if g.stops.len() > 0 { g.shots = move zs }
+    j.stage = move g
+    true
+}
+fn at_stop(v: Vec<u64>, n: u64) -> u64 {
+    for i in 0..v.len() { if v[i] == n { return i } }
+    0
+}
+/// How far from the nearest pass of a line the paint of it lies: which share within a fifth of its half width, two fifths, and so on. A single pass has as
+/// much of each. In a scribble most lies close to some pass, and there the inner bands of that one are on top.
+fn nearest_pass(r: Vec<R>) -> [f32; 5] {
+    let out: [f32; 5] = [0.2, 0.2, 0.2, 0.2, 0.2]
+    if r.len() < 2 || over_itself(r) < 0.1 { return out }
+    let len = r[r.len() - 1].s
+    let line: Vec<P> = []
+    let k: u64 = 0
+    let m = clampf(len / fmax(r[r.len() / 2].h * 0.2, 0.01), 20.0, 1500.0).to_u64()
+    for i in 0..=m { line.push(along(r, len * i.to_f32() / m.to_f32(), mut k).p) }
+    let n: [f32; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+    k = 0
+    for i in 0..120u64 {
+        let e = along(r, len * (i.to_f32() + 0.5) / 120.0, mut k)
+        for o in [-0.9f32, -0.7, -0.5, -0.3, -0.1, 0.1, 0.3, 0.5, 0.7, 0.9] {
+            let p = e.p.add(e.d.perp().mul(o * e.h))
+            let near = std.f32.abs(o) * e.h
+            for q in line { near = fmin(near, p.dist(q)) }
+            n[clampf(near / fmax(e.h, 0.001) * 5.0, 0.0, 4.0).to_u64()] += 1.0 / 1200.0
+        }
+    }
+    n
+}
+/// How wide a scribble had better be, as a part of what it is. Its passes lie closer together than they are wide, and each shows one colour from side to
+/// side: narrower, every place gets the colour of the pass that is really there. What is lost is the rim of the whole, where the canvas then stays as it
+/// was before. Both are measured.
+fn best_width(base: Shot, done: Shot, last: Shot, r: Vec<R>, takes: bool, full: bool, round: bool) -> f32 {
+    if full || r.len() < 2 || over_itself(r) < 0.35 { return 1.0 }
+    let area = fmax(r[r.len() - 1].s, 0.001) * mean_wide(r)
+    let near = nearest_pass(r)
+    let best = smear_bands(base, done, last, r, SMEAR_ROWS, takes, full, round, near).1 / area
+    let out: f32 = 1.0
+    for u in [0.8f32, 0.6, 0.45] {
+        let s = reached(r, u)
+        // Which share is still covered, and how much the canvas changed where it is not.
+        let on: f32 = 0.0
+        for i in 0..5u64 { on += near[i] * clampf(u * 5.0 - i.to_f32(), 0.0, 1.0) }
+        let e = smear_bands(base, done, last, s, SMEAR_ROWS, takes, full, round, nearest_pass(s)).1 / (area * u)
+        let all = e * on + rim_change(base, done, r, u) * (1.0 - on)
+        if all < best * 0.97 {
+            best = all
+            out = u
+        }
+    }
+    out
+}
+fn mean_wide(r: Vec<R>) -> f32 {
+    let sum: f32 = 0.0
+    for e in r { sum += e.h / r.len().to_f32() }
+    fmax(sum, 0.001)
+}
+/// How much the canvas changed further from a line than this part of its half width, counted as smear_bands counts what is off.
+fn rim_change(base: Shot, done: Shot, r: Vec<R>, from: f32) -> f32 {
+    let sum: f32 = 0.0
+    let k: u64 = 0
+    let len = r[r.len() - 1].s
+    for i in 0..150u64 {
+        let e = along(r, len * (i.to_f32() + 0.5) / 150.0, mut k)
+        for o in [0.0f32, 0.5, 1.0] { for side in [-1.0f32, 1.0] {
+            let p = e.p.add(e.d.perp().mul(side * mixf(from, 1.0, o) * e.h))
+            sum += gap4(paint_around(base, p, e.h * 0.2), paint_around(done, p, e.h * 0.2)) / 900.0
+        } }
+    }
+    sum * 2.3
+}
+/// The bands of a stroke from the finest to one, and last of all none: for what later paint has covered.
+fn smear_plans(base: Shot, done: Shot, last: Shot, m: Smear, takes: bool, full: bool) -> Vec<SmearPlan> {
+    let out: Vec<SmearPlan> = []
+    let near: Vec<[f32; 5]> = []
+    for e in m.ways { near.push(nearest_pass(e.r)) }
+    for few in 0..=SMEAR_ROWS {
+        let plan = SmearPlan {}
+        for w in 0..m.ways.len() {
+            let e = m.ways[w].clone()
+            if e.q.a.len() == 0 {
+                plan.bands.push([])
+                continue
+            }
+            let v = smear_bands(base, done, last, e.r, SMEAR_ROWS - few, takes && few < SMEAR_ROWS, full, !m.flat, near[w])
+            plan.off += v.1
+            plan.bands.push(v.0)
+        }
+        out.push(move plan)
+    }
+    out
+}
+/// Works out the paint that makes the difference between the layer before and after a stroke. Thinking alone, so many are done at once.
+/// was, now: what this one does by itself: how far it reaches, how it ends, and whether it does anything. The others: its stage.
+fn smear_told(s: Shape, was: Shot, now: Shot, base: Shot, done: Shot, last: Shot, most: u64, room: u64) -> Option<Smear> {
+    if was.bad || now.bad { return .None }
+    let b = s.brush
+    let out = Smear { flat: b.mode == MODE_OIL, apart: SMEAR_APART && b.mode != MODE_OIL }
+    let reach = smear_reach(was, now, s)
+    for q in s.paths { out.ways.push(smear_way(q, b, reach, most)) }
+    out.flat = out.flat || ends_flat(was, now, out.ways)
+    // First whether it takes paint away: that decides what has to be painted.
+    let less: f32 = 0.0
+    let all: f32 = 0.0
+    let some: f32 = 0.0
+    for e in out.ways {
+        let r = e.r.clone()
+        for i in 0..r.len() {
+            let g = if i > 0 { r[i].s - r[i - 1].s } else { 0.0 }
+            for o in [-0.7f32, -0.25, 0.25, 0.7] {
+                let p = r[i].p.add(r[i].d.perp().mul(o * r[i].h))
+                let u = paint_near(was, p, r[i].h * 0.12)
+                let v = paint_near(now, p, r[i].h * 0.12)
+                all += g
+                let d = gap4(u, v)
+                if d > 0.04 { some += g }
+                u = paint_near(base, p, r[i].h * 0.12)
+                v = paint_near(done, p, r[i].h * 0.12)
+                d = gap4(u, v)
+                if v[3] < u[3] - (if out.apart { 0.03 } else { 0.08 }) || u[3] > 0.15 && v[3] < 0.9 && d > 0.1 && v[3] - u[3] < 0.3 { less += g }
+            }
+        }
+    }
+    if some <= all * 0.004 { return .Some(Smear { idle: true }) }
+    // Behind a mask it may take a little anywhere: only that place is touched, and nothing at all where nothing has to go. Without that, green that fades in
+    // one spot was made with a trace of dark red.
+    out.takes = b.mode == MODE_DAB && less > some * (if out.apart { 0.0005 } else { 0.05 })
+    if out.apart {
+        let z = smear_strength(base, done, out.ways, out.takes)
+        let own = veil_and_tones(z.0, z.1, room, VEIL_TONES)
+        out.soft = own.0.clone()
+        if out.takes { out.gone = veil_tones(smear_gone(base, done, z.1, own.1, z.2), z.1, room / 2, HOLE_TONES) }
+        // Nothing of it can be seen.
+        if out.soft.len() == 0 && !out.takes { return .Some(Smear { idle: true, ways: out.ways.clone() }) }
+    } else { for i in 0..out.ways.len() {
+        let u = best_width(base, done, last, out.ways[i].r, out.takes, b.mode == MODE_OIL, !out.flat)
+        if u < 1.0 { out.ways[i].r = reached(out.ways[i].r, u) }
+    } }
+    out.plans = smear_plans(base, done, last, out, out.takes, b.mode == MODE_OIL)
+    .Some(out)
+}
+fn reached(r: Vec<R>, k: f32) -> Vec<R> {
+    let o = r.clone()
+    for i in 0..o.len() { o[i].h *= k }
+    o
+}
+/// Tips with loose hairs reach further than their middle tells. As far as the canvas changed along the line, but not further than the brush is large.
+fn smear_reach(was: Shot, now: Shot, s: Shape) -> f32 {
+    if s.brush.mode != MODE_DAB { return 1.0 }
+    let sum: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let far: [f32; 6] = [0.5, 1.15, 1.5, 2.0, 2.7, 3.6]
+    let big: f32 = 0.0
+    for q in s.paths {
+        let r = paint_run(q, s.brush)
+        for i in 0..r.len() {
+            big = fmax(big, r[i].h)
+            let g = if i > 0 { r[i].s - r[i - 1].s } else { 0.01 }
+            for k in 0..6u64 { for o in [0.0 - far[k], far[k]] {
+                let p = r[i].p.add(r[i].d.perp().mul(o * r[i].h))
+                sum[k] += gap4(paint_near(was, p, r[i].h * 0.1), paint_near(now, p, r[i].h * 0.1)) * g
+            } }
+        }
+    }
+    let out: f32 = 1.0
+    for k in 1..6u64 { if sum[k] > sum[0] * 0.3 { out = far[k] * 1.12 } else { break } }
+    clampf(out, 1.0, fmax(s.brush.size * s.brush.dab.main.size * 0.5 / fmax(big, 0.001), 1.0))
+}
+/// The finest bands within the budget of the drawing: where the least gets lost, some go first.
+fn StrokeJob.share_bands(mut j: StrokeJob) {
+    let ids: Vec<u64> = []
+    for q in j.mixed { if j.smears.contains(q.1) && !ids.contains(q.1) { ids.push(q.1) } }
+    let at: Vec<u64> = Vec.filled(ids.len(), 0)
+    let plans: Vec<Vec<(f32, f32)>> = []
+    let all: f32 = 0.0
+    for id in ids {
+        let v: Vec<(f32, f32)> = []
+        if j.smears.lookup(id) is .Some(m) { for p in m.plans {
+            let n: f32 = 0.0
+            for k in 0..p.bands.len() { n += p.bands[k].len().to_f32() * band_time(if k < m.ways.len() { m.ways[k].q.a.len() } else { 0 }) }
+            v.push((n, p.off))
+        } }
+        if v.len() > 0 { all += v[0].0 }
+        plans.push(move v)
+    }
+    while all > SMEAR_TIME {
+        let best: f32 = 1.0e18
+        let who = ids.len()
+        let to: u64 = 0
+        for i in 0..ids.len() { for k in at[i] + 1..plans[i].len() {
+            let less = plans[i][at[i]].0 - plans[i][k].0
+            if less <= 0.0 { continue }
+            let cost = (plans[i][k].1 - plans[i][at[i]].1) / less
+            if cost < best {
+                best = cost
+                who = i
+                to = k
+            }
+        } }
+        if who == ids.len() { break }
+        all = all + plans[who][to].0 - plans[who][at[who]].0
+        at[who] = to
+    }
+    for i in 0..ids.len() { if j.smears.lookup(ids[i]) is .Some(m) {
+        if at[i] < m.plans.len() { j.smears.insert(ids[i], Smear { bands: m.plans[at[i]].bands.clone(), plans: [], ..m.clone() }) }
+    } }
+}
+fn smear_bands(was: Shot, now: Shot, last: Shot, r: Vec<R>, most_rows: u64, takes: bool, full: bool, round: bool, near_by: [f32; 5]) -> (Vec<SmearBand>, f32) {
+    let none: (Vec<SmearBand>, f32) = ([], 0.0)
+    if r.len() < 2 { return none }
+    let len = r[r.len() - 1].s
+    let big: f32 = 0.0
+    for e in r { big = fmax(big, e.h) }
+    if len <= 0.0 || big <= 0.0 { return none }
+    let at = looks_along(r, big)
+    let n = at.len()
+    // Within one band a later pass takes the place of an earlier one. Left and right are two bands: where the right of one pass lies on the left of
+    // another they add up. Paint that can not be seen through does not mind; see-through paint gets twice as strong. So that has bands to both sides.
+    // Which of the two is the lesser evil is worked out for every stroke.
+    let apart_too = SMEAR_APART && !full
+    let cost: (f32, f32) = if full || apart_too { (1.0, 0.0) } else { sides_cost(now, r, over_itself(r)) }
+    let both = cost.1 > cost.0
+    let rows = if most_rows == 0 { 0u64 } else { clampf(big * 2.0 / 7.0, 1.0, if both { most_rows.to_f32() * 1.6 } else { most_rows.to_f32() }).to_u64() }
+    // What has to lie there in the end: per side and row, the outermost first.
+    let want: Vec<Vec<[f32; 4]>> = []
+    for _ in 0..rows * 2 { want.push([]) }
+    // The canvas itself, always as fine, to see afterwards how far off the bands are; and how much of it stays in sight.
+    let true_rows: u64 = 5
+    let real: Vec<([f32; 4], f32)> = []
+    let under: Vec<[f32; 4]> = []
+    let through: Vec<f32> = []
+    let hint: u64 = 0
+    for i in 0..n {
+        let e = along(r, at[i] * len, mut hint)
+        for side in 0..2u64 { for f in 0..true_rows {
+            let o = 1.0 - (f.to_f32() + 0.5) / true_rows.to_f32()
+            let p = e.p.add(e.d.perp().mul((if side == 0 { 0.0 - o } else { o }) * e.h))
+            let v = if full { paint_near(now, p, e.h * 0.06) } else { paint_around(now, p, e.h * 0.2) }
+            let shown = if last.bad { 1.0 } else { 1.0 - clampf(gap4(if full { paint_near(last, p, e.h * 0.06) } else { paint_around(last, p, e.h * 0.2) }, v) * 3.0, 0.0, 0.95) }
+            // What lies below shows through paint that is laid over it, and not where it is replaced.
+            under.push(if takes { clear4() } else { if full { paint_near(was, p, e.h * 0.06) } else { paint_around(was, p, e.h * 0.2) } })
+            real.push((v, shown * e.h))
+            // How much of the bands the mask lets through here.
+            let below = under[under.len() - 1]
+            through.push(if !apart_too { 1.0 } else { if takes { v[3] } else { smear_much(below, v) } })
+        } }
+        for side in 0..2u64 { for j in 0..rows {
+            // The outermost shows what is at its rim: there it meets what lies beside the stroke, and any difference would be an outline.
+            let o = if j == 0 && rows > 1 && !full && !apart_too { 0.93 } else { 1.0 - (j.to_f32() + 0.5) / rows.to_f32() }
+            let p = e.p.add(e.d.perp().mul((if side == 0 { 0.0 - o } else { o }) * e.h))
+            // Soft paint is looked at as wide as the band is; of oil the streaks count.
+            let near = e.h * (if full { 0.3 / rows.to_f32() } else { if j == 0 && rows > 1 && !apart_too { 0.05 } else { fmin(0.6 / rows.to_f32(), 0.25) } })
+            let v = if full { paint_near(now, p, near) } else { paint_around(now, p, near) }
+            if !takes {
+                // Only where something changed: all else keeps its own detail.
+                let u = if full { paint_near(was, p, near) } else { paint_around(was, p, near) }
+                let much = clampf((gap4(u, v) - 0.012) / 0.05, 0.0, 1.0)
+                let least = fmax((v[3] - u[3]) / fmax(1.0 - u[3], 0.001), if v[3] > 0.97 { much } else { 0.0 })
+                if apart_too {
+                    let a = smear_much(u, v)
+                    v = if a > 0.004 { paint_between(u, v, a) } else { clear4() }
+                } else { v = if full && v[3] > 0.9 { v } else { if much > 0.0 { paint_between(u, v, least) } else { clear4() } } }
+            }
+            want[side * rows + j].push(v)
+        } }
+    }
+    if both { for j in 0..rows { for i in 0..n {
+        let v = clear4()
+        let less = want[rows + j][i][3] < want[j][i][3]
+        // What is only laid over takes the weaker side: paint must not get where there is none.
+        for c in 0..4u64 { v[c] = if takes { (want[j][i][c] + want[rows + j][i][c]) * 0.5 } else { if less { want[rows + j][i][c] } else { want[j][i][c] } } }
+        want[j][i] = v
+        want[rows + j][i] = v
+    } } }
+    if !full { for v in mut want { v = evened(v, 0.64) } }
+    if apart_too { full_rows(mut want, rows) }
+    for side in 0..2u64 { for i in 0..n {
+        let v: Vec<[f32; 4]> = []
+        for j in 0..rows { v.push(want[side * rows + j][i]) }
+        if !apart_too { v = stackable(v) }
+        for j in 0..rows { want[side * rows + j][i] = v[j] }
+    } }
+    // The bands, widest first. Where left and right are alike they are one.
+    let on: Vec<Vec<[f32; 4]>> = [Vec.filled(n, clear4()), Vec.filled(n, clear4())]
+    let near: f32 = 0.02
+    let raw: Vec<(f32, f32, Vec<[f32; 4]>)> = []
+    let wrong: f32 = 0.0
+    for j in 0..(if rows == 0 { 1u64 } else { rows }) {
+        let u = 1.0 - j.to_f32() / fmax(rows.to_f32(), 1.0)
+        let apart: f32 = 0.0
+        if rows > 0 { for i in 0..n { apart += gap4(want[j][i], want[rows + j][i]) / n.to_f32() } }
+        let same = apart < 0.03
+        // Half a stroke has no round end. A short stroke gets those from one more that goes to both sides, below the others; in a long one they do not
+        // count, and in the colour between left and right it would show all along as a rim.
+        // Behind a mask that band is always there: past both ends of the line the smudge goes on, and only there a colour is missing.
+        let ends = j == 0 && !same && (apart_too || !takes && round && len < big * 12.0)
+        for turn in 0..(if rows == 0 { 0u64 } else { if same { 1u64 } else { if ends { 3u64 } else { 2u64 } } }) {
+            let one = same || ends && turn == 0
+            let side = if one { 0 } else { if ends { turn - 1 } else { turn } }
+            let v: Vec<[f32; 4]> = []
+            let off: f32 = 0.0
+            for i in 0..n {
+                let w = want[side * rows + j][i]
+                let o = on[side][i]
+                let close = std.f32.abs(want[rows + j][i][3] - w[3]) < 0.04
+                let weak = want[rows + j][i][3] < w[3]
+                if one {
+                    // Different sides: the weaker one, as what lies over it can only add.
+                    let z = want[rows + j][i]
+                    for c in 0..4u64 {
+                        w[c] = if same || close { (w[c] + z[c]) * 0.5 } else { if weak { z[c] } else { w[c] } }
+                        o[c] = (o[c] + on[1][i][c]) * 0.5
+                    }
+                }
+                off += gap4(w, o) / n.to_f32()
+                v.push(if w[3] > 0.97 || apart_too { w } else { paint_between(o, w, fmax((w[3] - o[3]) / fmax(1.0 - o[3], 0.001), 0.0)) })
+            }
+            // Nearly the same as the wider one: that one shows here.
+            // Not where it takes paint away: there the widest cuts, also when it is as clear as glass.
+            if off < 0.012 && !(takes && j == 0) { continue }
+            for s in 0..2u64 { if one || s == side { for i in 0..n { for c in 0..4u64 { on[s][i][c] = v[i][c] + if apart_too { 0.0 } else { on[s][i][c] * (1.0 - v[i][3]) } } } } }
+            raw.push((if one || side == 0 { u } else { 0.0 }, if one || side == 1 { u } else { 0.0 }, move v))
+        }
+        // How far off it is where this is the narrowest band.
+        // How much of it is seen: with one band the last pass is on top as wide as it is. With more of them that is the band of the nearest pass, and
+        // what is further off lies below. f counts from the rim.
+        let shares: f32 = 0.0
+        let cells: f32 = 0.0
+        for f in 0..true_rows { if rows > 1 && f * rows / true_rows == j {
+            shares += near_by[true_rows - 1 - f]
+            cells += 0.2
+        } }
+        let seen = if rows > 1 && cells > 0.0 { shares / cells } else { 1.0 }
+        for f in 0..true_rows { if rows == 0 || f * rows / true_rows == j { for s in 0..2u64 {
+            // What is off for a while along the way is a streak that is not there: that shows. What is off this way and that does not.
+            let sum = clear4()
+            let shown: f32 = 0.0
+            let each: f32 = 0.0
+            let m: u64 = 0
+            for i in 0..n {
+                let z = real[(i * 2 + s) * true_rows + f]
+                let u = under[(i * 2 + s) * true_rows + f]
+                let got = clear4()
+                let t = through[(i * 2 + s) * true_rows + f]
+                for c in 0..4u64 {
+                    got[c] = on[s][i][c] * t + u[c] * (1.0 - on[s][i][3] * t)
+                    sum[c] += got[c] - z.0[c]
+                }
+                each += gap4(got, z.0) * z.1
+                shown += z.1
+                m += 1
+                if m == 10 || i + 1 == n {
+                    let lasting = gap4(sum, clear4()) / m.to_f32()
+                    // At the rim it counts three times: there a difference is a hard outline.
+                    wrong += (each * 0.3 + lasting * shown * 2.0) * (if f == 0 { 3.0 } else { 1.0 }) * seen * len / (n * true_rows).to_f32()
+                    sum = clear4()
+                    shown = 0.0
+                    each = 0.0
+                    m = 0
+                }
+            }
+        } } }
+    }
+    let most = clampf(n.to_f32() * 0.35 * raw.len().to_f32(), 60.0, SMEAR_STOPS)
+    let out: Vec<SmearBand> = []
+    for _ in 0..4u64 {
+        out = []
+        let all: u64 = 0
+        for q in raw {
+            let s = smear_stops(at, q.2, near)
+            all += s.len()
+            out.push(SmearBand { l: q.0, r: q.1, stops: move s })
+        }
+        if all.to_f32() <= most { break }
+        near = near * 1.5
+    }
+    (out, wrong)
+}
+
+/// Whether a brush only made smudges: those do not show its artwork, so for the Brushes panel a rough one will do.
+fn App.only_smears(a: App, j: StrokeJob, kind: u64) -> bool {
+    let some = false
+    for l in j.layers { for id in a.doc.layers[l].items { if (j.of.lookup(id) ?? 9999999) == kind {
+        if !j.smears.contains(id) { return false }
+        some = true
+    } } }
+    some
+}
+// ---- In the file
+/// A gradient for along a line. Its name.
+fn AiFile.along_grad(mut w: AiFile, v: Vec<(f32, Col)>) -> str {
+    let g: Vec<Shade> = []
+    for q in v { g.push(Shade { at: q.0, c: q.1 }) }
+    w.grad_kept(Grad { kind: G_LINE, stops: move g })
+}
+/// One live line whose look is all those strokes. stops: its widths, parts of `wide`. masked: its bands are painted full, for a mask says how strong
+/// they are.
+fn AiFile.put_smear(mut w: AiFile, q: Path, wide: f64, stops: Vec<(f32, f32)>, v: Vec<SmearBand>, flat: bool, masked: bool, name: str, ridge: Option<(AiKind, AiKind, f32)>) {
+    w.n += 1
+    let me = "Drawslop ${w.n}"
+    let names: Vec<str> = []
+    for b in v { names.push(w.along_grad(if masked { full_stops(b.stops) } else { b.stops })) }
+    let t = std.mem.replace(mut w.styles, std.bytes.Bytes.new())
+    t.push_str("/KnownStyle :\n($me) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/CompoundFilter :\n(Stack Style Filter) 0 0 /Filter ,\n1 /Visible ,\n")
+    // The first of a look lies on top.
+    if ridge is .Some(k) {
+        w.put_ridges(mut t, k.1, wide.to_f32(), stops, k.2, true)
+        w.put_ridges(mut t, k.0, wide.to_f32(), stops, k.2, false)
+    }
+    for i in 0..v.len() {
+        let k = v.len() - 1 - i
+        let b = v[k].clone()
+        t.push_str("/BasicFilter :\n(Stroke Style Filter) 0 0 /Filter ,\n1 /Visible ,\n2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n/StrokeStyle : 0 R\n")
+        ai_state(mut t, 0, 1.0, false)
+        t.push_str(if b.l == b.r && (masked || !flat) { "1 J 1 j " } else { "0 J 1 j " })
+        put_fine(mut t, fmax(wide.to_f32(), 0.0).to_f64())
+        t.push_str("w 10 M []0 d\n0 XR\n1 0 Xd\n1 Bb\n2 (${names[k]}) 0 0 0 1 1 0 0 1 0 0 1 Bg\n1 BB\n/Def ; \n (StrokeStyle) ,\n/Dictionary : /NotRecorded ,\n")
+        let at: Vec<f32> = []
+        let l: Vec<f32> = []
+        let r: Vec<f32> = []
+        let ws = sound_stops(stops)
+        if ws.len() < 2 { ws = [(0.0, 1.0), (1.0, 1.0)] }
+        for z in ws {
+            at.push(z.0)
+            l.push(z.1 * b.l * 0.5)
+            r.push(z.1 * b.r * 0.5)
+        }
+        put_reals(mut t, at, "BSVariableWidthTValuesArray")
+        put_reals(mut t, l, "BSLeftWidthsArray")
+        put_reals(mut t, r, "BSRightWidthsArray")
+        t.push_str("2 /Int (BSWidthSource) ,\n1 /Int (BSGradStrokeType) ,\n1 /Int (BSAdvStrokeDictionaryVersion) ,\n; (kAIBeautifulStrokesParamsDictKey) ,\n; /Dict ;\n /Part ,\n")
+    }
+    t.push_str("/BasicFilter :\n(Conduit Filter) 0 0 /Filter ,\n1 /Visible ,\n;\n /Part ,\n/BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n/FillStyle : 0 1 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d\n0 XR\n0 0 Xd\n/Def ; \n (FillStyle) ,\n0 /Bool (UseEvenOdd) ,\n; /Dict ;\n /Part ,\n;\n /Part ,\n/BasicFilter :\n(Blend Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n/BlendStyle : ")
+    ai_state(mut t, 0, 1.0, false)
+    t.push_str("0 J 0 j 1 w 10 M []0 d\n0 XR\n/Def ; \n (BlendStyle) ,\n; /Dict ;\n /Part ,\n;\n\n/Execution ;\n /Def ;\n")
+    w.styles = move t
+    w.o.push_str("u\nU\n")
+    ai_state(mut w.o, 0, 1.0, false)
+    w.o.push_str("0 0 Xd\n6 () XW\n")
+    let l = AiWay { pre: "%_" }
+    w.path_on(mut l, q)
+    w.o.push_bytes(l.o.view_of())
+    w.o.push_str(if q.closed { "%_n\n" } else { "%_N\n" })
+    put_name(mut w.o, name)
+    w.o.push_str("1 ($me) XW\n")
+    w.turn(AI_CHUNK)
+}
+/// A smudge or a mixed stroke, when it was measured. False: it is to be written as any other.
+fn App.put_smeared(a: App, mut w: AiFile, j: StrokeJob, id: u64) -> bool {
+    let .Some(m) = j.smears.lookup(id) else { return false }
+    let paths = a.pool[id].sh.paths
+    for k in 0..paths.len() {
+        // What shows nothing is a line all the same, or a stroke would be lost.
+        if paths[k].a.len() == 0 || !m.idle && k < m.bands.len() && m.bands[k].len() > 0 { continue }
+        let p = a.pen_of(j, id, paths[k], .None).0
+        w.put_pen(AiPen { q: p.q, wide: p.wide, c: p.c, op: 0.0, name: p.name }, j.kinds, [], "")
+    }
+    let name = if j.of.lookup(id) is .Some(i) { j.kinds[i].name.clone() } else { "Smudge" }
+    // All lines of one stroke are seen through one mask.
+    let some = false
+    for b in m.bands { if b.len() > 0 { some = true } }
+    let masked = some && m.soft.len() > 0
+    if masked {
+        w.o.push_str("u\n")
+        w.put_ground(m.soft, m.bands)
+    }
+    for k in 0..m.bands.len() {
+        if m.bands[k].len() == 0 { continue }
+        let q = m.ways[k].q.clone()
+        let r = m.ways[k].r.clone()
+        let hi: f32 = 0.0
+        for e in r { hi = fmax(hi, e.h) }
+        let v: Vec<(f32, f32)> = []
+        for z in stops_of(r, fmax(hi * 0.03, 0.03)) { v.push((z.0, z.1 / hi)) }
+        let ridge: Option<(AiKind, AiKind, f32)> = .None
+        if j.of.lookup(id) is .Some(i) { if j.ridges.lookup(i) is .Some(n) {
+            for e in [n, n + 1] { if j.kinds[e].bits.len() > 0 { w.on.insert(e, true) } }
+            ridge = .Some((j.kinds[n].clone(), j.kinds[n + 1].clone(), ridge_light(r)))
+        } }
+        w.put_smear(q, (hi * 2.0).to_f64(), v, m.bands[k], m.flat, masked, name, ridge)
+    }
+    if masked { w.put_veil(m.soft, name) }
+    true
+}
+/// Whether the boxes around two shapes overlap.
+fn App.nearby(a: App, i: u64, j: u64) -> bool { a.pool[i].lo.x < a.pool[j].hi.x && a.pool[i].hi.x > a.pool[j].lo.x && a.pool[i].lo.y < a.pool[j].hi.y && a.pool[i].hi.y > a.pool[j].lo.y }
+/// Whether a stroke has to replace what lies below it.
+fn StrokeJob.takes(j: StrokeJob, id: u64) -> bool {
+    let .Some(m) = j.smears.lookup(id) else { return false }
+    // A line that shows nothing must not cut a hole.
+    let some = false
+    for b in m.bands { if b.len() > 0 { some = true } }
+    // Painted over, full as it was before: there is nothing to take.
+    m.takes && some && !m.idle && !(m.apart && m.gone.len() == 0)
+}
+/// The end of a group in which the topmost replaces all below.
+fn AiFile.end_knock(mut w: AiFile, name: str) {
+    w.o.push_str("U\n")
+    put_name(mut w.o, name)
+    w.o.push_str("0 1 1 1 0 Xy\n0 0 Xd\n6 () XW\n")
+}

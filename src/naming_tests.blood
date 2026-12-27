@@ -1,0 +1,182 @@
+namespace drawslop
+
+priv fn desk() -> App needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    let a = App {}
+    a.presets = presets()
+    a.brush = a.presets[0].b
+    a.w = 1200.0
+    a.h = 800.0
+    a.now = 10000.0
+    a.font = Vec.filled(380, Glyph {})
+    Host.glyphs(mut a.font)
+    a.sync_dirty()
+    a.reset()
+    a.fit_view()
+    a.build_ui()
+    a
+}
+priv fn key_in(mut a: App, s: str) { for c in letters(s) { let _ = a.type_in(c) } }
+priv fn point(mut a: App, kind: u32, dev: u32, x: f32, y: f32) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    a.press = false
+    a.rel = false
+    let _ = a.event(Ev { kind: kind, dev: dev, id: 3, x: x, y: y, p: 0.5 })
+    a.build_ui()
+    if a.rel { a.hot = 0 }
+}
+priv fn poke(mut a: App, x: f32, y: f32) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    point(mut a, 1, 2, x, y)
+    a.now += 60.0
+    point(mut a, 3, 2, x, y)
+    a.now += 60.0
+}
+test "a layer gets a new name, kept in the file, and undo brings the old one back" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = desk()
+        a.name_it(1, 0)
+        assert a.typing
+        // The old name is chosen as a whole: typing replaces it.
+        key_in(mut a, "Łąka & niebx")
+        let _ = a.type_in(8)
+        let _ = a.type_in('o')
+        a.name_key(36)
+        key_in(mut a, "1 ")
+        let _ = a.event(Ev { kind: 13, key: 13 })
+        assert a.naming.what == 0 && !a.typing && a.doc.layers[0].name == "1 Łąka & niebo"
+        let b = App { w: 1200.0, h: 800.0 }
+        assert b.load_text(a.encode(true))
+        assert b.doc.layers[0].name == "1 Łąka & niebo"
+        a.do_undo()
+        assert a.doc.layers[0].name == "Layer 1"
+        // Cancelled, or left empty: nothing changes.
+        a.name_it(1, 0)
+        key_in(mut a, "No")
+        let _ = a.event(Ev { kind: 5, key: 27 })
+        a.name_it(1, 0)
+        let _ = a.type_in(8)
+        a.name_done(true)
+        assert a.doc.layers[0].name == "Layer 1" && a.undo.len() == 0
+        assert plain("Łąka świeża Ž") == "Laka swieza Z"
+    }
+}
+test "a renamed brush keeps its star, its size and its place, and is found by both names" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = desk()
+        a.sets = ["Loose set"]
+        a.presets.push(Preset { name: "Dry Charcoal", group: 6, b: Brush { size: 9.0 } })
+        let i = a.presets.len() - 1
+        a.star(i)
+        a.place_brushes()
+        let was = a.placed[i]
+        a.name_it(2, i)
+        key_in(mut a, "Grandma")
+        a.name_done(true)
+        a.place_brushes()
+        assert shown_name(a.presets[i]) == "Grandma" && a.placed[i] == was
+        a.group = G_FAV
+        a.list_brushes()
+        assert a.rows.len() == 1 && a.rows[0] == i
+        for w in ["grandma", "dry charcoal"] {
+            a.query = w.clone()
+            a.list_brushes()
+            assert a.rows.contains(i)
+        }
+        a.name_it(3, 6)
+        key_in(mut a, "My: set")
+        a.name_done(true)
+        assert a.sets[0] == "My- set" && a.brush_at(a.shelf.fav[0]) == .Some(i)
+        let f = (try std.json.decode<BrushFile>(a.pack_file([a.presets[i].clone()], false))).ok() ?? BrushFile {}
+        assert f.presets[0].name == "Dry Charcoal" && f.presets[0].label == "Grandma"
+        // A brush of the app itself is remembered with the stars.
+        a.name_it(2, 0)
+        key_in(mut a, "Pal")
+        a.name_done(true)
+        assert a.shelf.names.len() == 1 && a.shelf.names[0].label == "Pal"
+        a.presets[0].label = ""
+        a.call_brushes()
+        assert a.presets[0].label == "Pal"
+        // An empty name gives the first one back.
+        a.name_it(2, 0)
+        let _ = a.type_in(8)
+        a.name_done(true)
+        assert a.presets[0].label.is_empty() && a.shelf.names.len() == 0
+    }
+}
+test "layer names go into SVG and PDF in a way that is always valid" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = desk()
+        a.doc.layers[0].name = "Sea & \"sky\""
+        a.new_layer("Night sky")
+        a.new_layer("Night sky")
+        let s = a.svg_flat(ExportSet {})
+        assert s.contains("id=\"Sea__x26___x22_sky_x22_\" data-name=\"Sea &amp; &quot;sky&quot;\"")
+        assert s.contains("id=\"Night_sky\"") && s.contains("id=\"Night_sky-3\"")
+        assert id_of("2 trees") == "_x32__trees" && id_of("Łąka") == "Łąka"
+        assert pdf_name("Sky", 1) == "(Sky)" && pdf_name("", 2) == "(Layer 2)" && pdf_name("ł(", 1) == "<FEFF01420028>"
+    }
+}
+test "holding a button with a finger names it and does not press it" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = desk()
+        let x = a.w - 26.0 * a.dpi
+        let y = 82.0 * a.dpi
+        point(mut a, 1, 2, x, y)
+        a.press = false
+        a.now += 600.0
+        a.build_ui()
+        assert a.tell.shown == 40 && a.tell.name == "Layers"
+        point(mut a, 3, 2, x, y)
+        assert a.pop == .None
+        a.now += 3000.0
+        poke(mut a, x, y)
+        assert a.pop == .Layers && a.tell.shown == 0
+    }
+}
+test "in help mode a tap explains and does nothing, until the ? is tapped again" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = desk()
+        let h = a.tell.home
+        poke(mut a, h.x + 9.0, h.y + 9.0)
+        assert a.help
+        poke(mut a, a.w - 26.0 * a.dpi, 82.0 * a.dpi)
+        assert a.tell.ask == 40 && a.pop == .None
+        // A stroke across the canvas draws nothing.
+        a.now += 1000.0
+        point(mut a, 1, 1, 500.0, 500.0)
+        point(mut a, 2, 1, 600.0, 520.0)
+        point(mut a, 3, 1, 600.0, 520.0)
+        assert a.doc.layers[0].items.len() == 0 && a.tell.ask == T_CANVAS
+        a.now += 1000.0
+        poke(mut a, h.x + 9.0, h.y + 9.0)
+        assert !a.help
+    }
+}
+test "the list of blend modes closes after a choice and with its layer" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = desk()
+        a.new_layer("Two")
+        a.pop = .Blend
+        a.build_ui()
+        let spot = P {}
+        // Finds the row of Multiply by asking what lies where.
+        for i in 0..120u64 { for x in [120.0f32, 190.0, 260.0, 330.0, 400.0, 460.0, 540.0, 620.0, 700.0] {
+            a.mouse = pt(a.w - x, i.to_f32() * 6.0)
+            a.build_ui()
+            if a.tell.id == 561 { spot = a.mouse }
+        } }
+        assert spot.x > 0.0
+        poke(mut a, spot.x, spot.y)
+        assert a.doc.layers[1].blend == 1 && a.pop == .Layers
+    }
+}
+test "every control has an explanation" {
+    let ids: Vec<u64> = [1, 2, 3, 4, 5, 6, 30, 31, 53, 60, 61, 62, 100, 101, 102, 103, 104, 105, 106, 107, 300, 301, 310, 311, 312, 320, 398, 590, 1010, 1011, 1020, 1021, 1610, 1614, 1634, 1635, 3600, 3710, 4298, 4299, 4720, 4721, 4722, 4890, 4891, 5000, 7000, 7100, 7102, 7110, 7120, 7130, 7140, 7200, 10000, 20000, 30000, 40000, 40009, 40018, 40027, 40036, 920, 930, 932, 933, 49, 940, 943, 949, 950, 956, 960, 987, 645, 646, 662, 709]
+    let runs: [(u64, u64); 26] = [(10, 19), (40, 48), (50, 51), (400, 420), (480, 490), (560, 571), (600, 612), (620, 624), (626, 642), (650, 654), (656, 658), (660, 665), (700, 701), (720, 728), (730, 734), (760, 779), (780, 798), (800, 805), (810, 818), (900, 913), (970, 973), (980, 987), (1000, 1008), (1040, 1046), (1070, 1085), (1650, 1662)]
+    for r in runs { for i in r.0..=r.1 { if i != 796 && !(i > 636 && i < 640) { ids.push(i) } } }
+    for r in [(1030u64, 1031u64), (1050, 1055), (1060, 1065), (1090, 1093), (1300, 1306), (1310, 1315), (1500, 1503), (1510, 1515), (1600, 1613), (1620, 1622), (1624, 1627), (1630, 1632), (3700, 3704), (4250, 4254), (4300, 4303), (4700, 4714), (4780, 4788), (4800, 4850), (4900, 4903), (7110, 7113), (7115, 7120), (9101, 9110), (3800, 3818), (3830, 3833), (647, 649)] { for i in r.0..=r.1 { ids.push(i) } }
+    let miss = ""
+    for i in ids {
+        let q = explain(i, "Stroke", .Brush)
+        if q.1.is_empty() { miss = "$miss $i" }
+    }
+    assert miss == ""
+}

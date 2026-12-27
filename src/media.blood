@@ -1,0 +1,116 @@
+/// Brushes by medium: every brush has one place in the list, wherever it came from. A brush file may say it itself (`med`);
+/// for the others the words in the name decide, then those in the name of the set.
+namespace drawslop
+
+pub const MEDIA: [str; 20] = ["Pencil", "Charcoal, pastel, chalk", "Pens", "Ink brushes", "Markers", "Watercolour", "Gouache and acrylic", "Oil", "Bristle and dry brush", "Round and airbrush", "Blenders", "Spatter and spray", "Halftone", "Hatching and lines", "Texture", "Nature", "Shapes and stamps", "Lettering", "Erasers", "Simple brushes"]
+/// The order in the list: the simple ones first, and erasers right after the blenders.
+pub const MEDIA_ORDER: [u64; 20] = [20, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 19, 12, 13, 14, 15, 16, 17, 18]
+const ERASERS: u64 = 19
+pub const SIMPLE: u64 = 20
+/// Our own clean, crisp brushes, in the order they are listed: what one reaches for first.
+pub const SIMPLE_NAMES: [str; 12] = ["Round", "Monoline", "Smooth Ink", "Technical", "Studio Ink", "Brush Pen", "Calligraphy", "Square", "Flat Marker", "Soft Round", "Dots", "Square Dots"]
+/// A list of the brush panel: G_MED + 1 is Pencil.
+pub const G_MED: u64 = 91000
+/// Tried from top to bottom. `_` joins words that belong together; "set:" lines look at the name of the set.
+const RULES: [str; 46] = [
+    "13|halftone halftones screentone screentones rasterpunkte raster manga_fill newsprint",
+    "14|crosshatch crosshatching hatch hatching hatched hatcher hatchy cross_hatch xhatch schraffur schraffieren action_lines speed_lines broken_lines crazy_lines line_grit line_tilt line_varied lines_broken manga_fx action_burst scribbler scribbles scribble gekritzel kritzel crossed",
+    "7|gouache acrylic acrylics acrylique acryl acrylfarbe gesso tempera",
+    "6|watercolor watercolour watercolors aquarell aquarellfarbe watercolor_wash wc wash washes lavierung lasur stain ink_wash salt wet_sponge watercolour_paper mop moppy washy drippy pigment",
+    "17|border rahmen ornament triangle dreieck triangulate circle circles kreis star_small star_large star_14 star_26 star_33 star_42 star_55 star_70 starburst diamond_ornament braid multibraid zopf cube cubes confetti konfetti arrow pfeil stamp stempel perspective perspektive guide fingerprint square_simple cubist wheel grid gitter mosaic mosaik zigzag party bars barcode aztec aztek muster_band geometric geometrisch tumble",
+    "2|charcoal kohle coal carbon char chalk chalkboard kreide pastel pastels nupastel pastellkreide crayon wachsmalstift conte china_marker wax wachs pastell kohlestift waxy",
+    "1|pencil pencils bleistift buntstift graphite graphit hb 4b 6b 2h 4h sketch sketchy skizze",
+    "16|leaf leaves leafy leafa blatt laub foliage laubwerk flower flowers blume blumen bouquet petal daisies roses azalea grass grasses gras grassland wildgrass tree trees baum wintree twig twigs zweig zweige branch brancher ast jungle dschungel plant pflanze pine tanne vine ivy efeu weed weedy weeder shoots sprout hedgy shrubbed cloud clouds wolke wolken smoke rauch fog nebel flame feuer fire sky himmel star stars stern sterne galaxy nebula rain raindrops regen downpour snow snowfall snowflakes snowflake schnee flurries flakey fur fell hair hairy haar haare feather feder scale scales schuppen dragon butterfly bird vogel gulls bubble bubbles blasen rock fels boulder mountain berg berge hills bark rinde meer wave dune winter_bg snowhill bloom blooms grassweed grasslands rocky_mount oak blades halm halme twigs frost",
+    "11|blender eraser radierer verwischer smudge",
+    "8|oil oils oily turp turps turpentine terpentin palette_knife spachtel impasto impressionist impressionista impressions monet van_gogh cezanne pissarro seurat signac french sargent rich_oil",
+    "5|marker markers filzstift felt felty copic am",
+    "3|tech_pen fineliner liner nib ballpoint kugelschreiber fountain fountania parallel quill_pen fat_pen spat_pen layout_pen busted_pen tech_pens rapidograph dialog nibby scritchy_pen",
+    "18|letterers lettering letterer schrift kalligrafie kalligraphie calligraphy chisel ribbon oval flat_7 flat_10 flat_15 flat_20 flat_28 flat_35 flat_45 flat_60 flat_blunt_stiff flat_angle_short",
+    "12|spatter spritzer splatter stipple stipplebot stippling spray splash toothbrush drops tropfen splat spat splish spladoosh dots punkte pellets",
+    "15|texture textur texture_comb canvas leinwand noise rauschen grain korn copier copy kopierer photocopy grunge glass glas granite sponge schwamm rag lappen mesh plastic_wrap crack cracks cracked crackup crumple dirt schmutz veining tarmac frosted pebbled aquatint wood_scratch surface_scratch stone marbled currency",
+    "4|ink inks inker inkers inking inky inkbox tusche brush_pen pinselstift brayer sumi comics comic manga inkbrush inkblock inked inkbop brushpen cut cutter carver carving linolschnitt",
+    "10|airbrush drop_shadow hard_round soft_round hard_square soft_square mechanical weich hart pressure_opacity brightness mechanisch softair",
+    "9|rake rakes bristle bristles borsten borste dry_brush trockenpinsel paintbox fan flat round brush pinsel bristly",
+    "set:Erasers|11",
+    "set:Blenders|11",
+    "set:Smudge|11",
+    "set:Calligraphic|18",
+    "set:Lettering|18",
+    "set:Spatter|12",
+    "set:Faux Finish|15",
+    "set:Special Effect|17",
+    "set:Copier|15",
+    "set:Grain|15",
+    "set:Concept|15",
+    "set:Charcoal|2",
+    "set:Dry Media|2",
+    "set:Pastel|2",
+    "set:Pencil|1",
+    "set:Watercolor|6",
+    "set:Oil|8",
+    "set:Gouache|7",
+    "set:Hatching|14",
+    "set:Tech Pens|3",
+    "set:Markers|5",
+    "set:Ink|4",
+    "set:Assorted|17",
+    "set:Painting|6",
+    "set:DP|17",
+    "set:M Brushes|10",
+    "set:Default|10",
+    "set:Seasonal|9"
+]
+fn small(s: str) -> str {
+    let o: Vec<u8> = [32]
+    let last: u8 = 32
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let up = c >= 65 && c <= 90
+        let low = c >= 97 && c <= 122
+        let num = c >= 48 && c <= 57
+        // "BrushPen" is two words.
+        if up && last >= 97 && last <= 122 { o.push(32) }
+        let q: u8 = if up { c + 32 } else { if low || num { c } else { 32 } }
+        if q != 32 || o[o.len() - 1] != 32 { o.push(q) }
+        last = c
+    }
+    if o[o.len() - 1] != 32 { o.push(32) }
+    std.text.from_utf8(o) ?? " "
+}
+/// 1 to 20. `set` is the name of the set the brush came with.
+pub fn medium_of(p: Preset, set: str) -> u64 {
+    if p.group < 5 { for n in SIMPLE_NAMES { if n == p.name { return SIMPLE } } }
+    if p.b.mode == MODE_DAB && p.b.dab.tool == 3 { return ERASERS }
+    if p.b.mode == MODE_DAB && (p.b.dab.tool == 1 || p.b.dab.tool == 2) && p.b.dab.load <= 0.0 { return 11 }
+    let called = small(p.name)
+    if called.contains(" eraser ") || called.contains(" erasers ") { return ERASERS }
+    // Our own mixing brushes sit with the blending ones: that is where one looks for them.
+    if p.group < 5 && p.b.mode == MODE_DAB && (p.b.dab.tool == 1 || p.b.dab.tool == 2) { return 11 }
+    if p.med > 0 && p.med <= 18 { return p.med }
+    if p.b.mode == MODE_WATER { return 6 }
+    if p.b.mode == MODE_OIL { return 8 }
+    let n = small(short_name(p.name))
+    for r in RULES {
+        if r.starts_with("set:") { continue }
+        let q = r.split_once("|") ?? continue
+        for w in q.after.split(" ") { if n.contains(" ${w.replace("_", " ")} ") { return (std.num.parse_f64(q.before) ?? 9.0).to_u64() } }
+    }
+    for r in RULES {
+        if !r.starts_with("set:") { continue }
+        let q = r.split_once("|") ?? continue
+        if set.contains(q.before.replace("set:", "").replace("_", " ")) { return (std.num.parse_f64(q.after) ?? 9.0).to_u64() }
+    }
+    if p.group == 0 { 4 } else { if p.group == 1 { 2 } else { if p.group == 3 { 15 } else { if p.group == 4 { 17 } else { 9 } } } }
+}
+/// Works out everybody's place, once per change of the list.
+pub fn App.place_brushes(mut a: App) {
+    let now = "${a.presets.len()}|${a.shelf_rev}|${a.sets.len()}"
+    if now == a.placed_for { return }
+    a.placed_for = now
+    let v: Vec<u64> = []
+    let names: Vec<str> = []
+    for g in 0..6 + a.sets.len() { names.push(a.group_name(g)) }
+    for p in a.presets { v.push(medium_of(p, if p.group > 5 && p.group < names.len() { names[p.group].clone() } else { "" })) }
+    a.placed = move v
+    if a.group < 5 { a.group = G_MED + (if a.preset < a.placed.len() { a.placed[a.preset] } else { 4 }) }
+}

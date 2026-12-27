@@ -1,0 +1,115 @@
+namespace drawslop
+
+priv fn lead_nigh(a: f32, b: f32, by: f32) -> bool { std.f32.abs(a - b) <= by }
+/// How the host reports a pen this many degrees above the paper that leans this way.
+priv fn pen_at(up: f32, way: f32) -> P {
+    let q = 1.0 / std.f32.tan(up * 0.0174532925)
+    let g = way * 0.0174532925
+    tilt_of(Ev { tx: std.f32.atan(std.f32.cos(g) * q) * 57.29578, ty: std.f32.atan(std.f32.sin(g) * q) * 57.29578 })
+}
+test "a pen leans just as far whichever way it points" {
+    for way in [0.0f32, 30.0, 45.0, 90.0, 200.0, 315.0] {
+        let t = pen_at(40.0, way)
+        assert lead_nigh(t.len(), 50.0 / 75.0, 0.002)
+        assert lead_nigh(t.unit().x, std.f32.cos(way * 0.0174532925), 0.002) && lead_nigh(t.unit().y, std.f32.sin(way * 0.0174532925), 0.002)
+    }
+    assert pen_at(89.9, 70.0).len() == 0.0
+}
+/// Lowest and highest place on the page of a stroke from left to right, or down when `down`.
+priv fn lead_box(b: Brush, t: P, down: bool) -> (P, P) {
+    let s: Vec<S> = []
+    for i in 0..=80u64 { s.push(S { p: if down { pt(0.0, i.to_f32() * 5.0) } else { pt(i.to_f32() * 5.0, 0.0) }, f: 0.6, t: t }) }
+    let m = Mesh {}
+    stroke_mesh(mut m, s, b, false, 0, 7, [])
+    let lo = pt(1.0e9, 1.0e9)
+    let hi = pt(-1.0e9, -1.0e9)
+    for v in m.v {
+        let u = pt(0.0, 0.0)
+        if b.mode == MODE_DAB {
+            let g = v.u - std.f32.floor(v.u / 6.2831853) * 6.2831853
+            let w = std.f32.abs(v.w)
+            let q = w * std.f32.abs(v.v)
+            u = pt(std.f32.sqrt(w * w * std.f32.cos(g) * std.f32.cos(g) + q * q * std.f32.sin(g) * std.f32.sin(g)), std.f32.sqrt(w * w * std.f32.sin(g) * std.f32.sin(g) + q * q * std.f32.cos(g) * std.f32.cos(g)))
+        }
+        lo = pt(fmin(lo.x, v.x - u.x), fmin(lo.y, v.y - u.y))
+        hi = pt(fmax(hi.x, v.x + u.x), fmax(hi.y, v.y + u.y))
+    }
+    (lo, hi)
+}
+test "a pencil on its side shades across the lean, next to its point, and stays thin along it" {
+    let dab = Brush { size: 10.0, lead: 0.9, mode: MODE_DAB, dab: Dab { main: Tip { spacing: 0.1 } } }
+    let ps = Brush { size: 10.0, lead: 0.9, mode: MODE_DAB, dab: Dab { main: Tip { spacing: 0.1 }, ps: .Some(Ps {}) } }
+    for b in [Brush { size: 10.0, lead: 0.9 }, dab, ps] {
+        // Upright, and at 60 degrees, only the point draws.
+        for up in [90.0f32, 61.0] {
+            let e = lead_box(b, pen_at(up, 90.0), false)
+            assert lead_nigh(e.0.y, -5.0, 0.3) && lead_nigh(e.1.y, 5.0, 0.3)
+        }
+        let low = lead_box(b, pen_at(25.0, 90.0), false)
+        assert low.0.y > -6.0 && low.0.y < -3.0
+        assert low.1.y > 70.0 && low.1.y < 95.0
+        let mid = lead_box(b, pen_at(45.0, 90.0), false)
+        assert mid.1.y > 12.0 && mid.1.y < low.1.y * 0.6
+        // Leaning the other way, the paint is on the other side.
+        assert lead_box(b, pen_at(25.0, 270.0), false).0.y < -70.0
+        // Along the lean it is a line as thin as ever.
+        let thin = lead_box(b, pen_at(25.0, 90.0), true)
+        assert thin.1.x - thin.0.x < 12.0
+    }
+}
+test "strokes from before pencils had a lead keep their shape however the pen leaned" {
+    let b = Brush { size: 10.0, tilt: 1.0 }
+    let u = lead_box(b, pt(0.0, 0.0), false)
+    let v = lead_box(b, pen_at(25.0, 90.0), false)
+    assert u.0.y == v.0.y && u.1.y == v.1.y
+}
+test "the width grows evenly while a pencil is laid over: no jump anywhere" {
+    let b = Brush { lead: 0.9 }
+    let was = b.side(pen_at(89.0, 10.0)).long
+    for i in 0..350u64 {
+        let now = b.side(pen_at(89.0 - i.to_f32() * 0.2, 10.0)).long
+        assert now >= was - 0.001 && now - was < 0.12
+        was = now
+    }
+    assert was > 8.0
+}
+test "a wrong first answer about the lean leaves no trace at the start, and a trembling upright pen does not swing about" {
+    let b = Brush { size: 7.0, lead: 0.9 }
+    let k = Ink {}
+    k.begin(Raw { p: pt(0.0, 0.0), w: 0.5, lean: pen_at(30.0, 270.0) }, b, true)
+    for i in 1..60u64 { k.add(Raw { p: pt(i.to_f32() * 3.0, 0.0), w: 0.5, t: i.to_f32() * 5.0, lean: pen_at(30.0, 90.0) }, b, true, 0.0, 1.0) }
+    k.finish(b)
+    for s in k.pts { assert s.t.y > 0.7 }
+    k = Ink {}
+    k.begin(Raw { p: pt(0.0, 0.0), w: 0.5, lean: pen_at(60.0, 0.0) }, b, true)
+    for i in 1..200u64 {
+        // First sure of its way, then upright with a way that jumps about.
+        let l = if i < 40 { pen_at(60.0, 0.0) } else { pen_at(86.0, if i % 2 == 0 { 160.0 } else { 220.0 }) }
+        k.add(Raw { p: pt(i.to_f32() * 3.0, 0.0), w: 0.5, t: i.to_f32() * 5.0, lean: l }, b, true, 0.0, 1.0)
+    }
+    k.finish(b)
+    for s in k.pts { assert s.t.x > 0.0 && std.f32.abs(s.t.y) < 0.01 }
+}
+test "the lean is kept along a straight line, and turns with the drawing" {
+    let s: Vec<S> = []
+    for i in 0..=100u64 { s.push(S { p: pt(i.to_f32() * 4.0, 0.0), f: 0.5, t: pen_at(if i < 50 { 85.0 } else { 30.0 }, 90.0) }) }
+    let q = fit_lean(s, false, 0.5, 0.08, 0.04)
+    let f = flatten(q, 0.03, 8)
+    for e in f {
+        if e.p.x < 190.0 { assert e.t.y < 0.15 }
+        if e.p.x > 210.0 { assert e.t.y > 0.7 }
+    }
+    q.map(Mat.turn_at(pt(0.0, 0.0), 1.5707963))
+    let e = q.a[q.a.len() - 1].t
+    assert lead_nigh(e.x, -0.8, 0.01) && lead_nigh(e.y, 0.0, 0.01)
+    let a = App {}
+    a.rot = 1.5707963
+    let t = a.on_page(pt(0.0, 0.8))
+    assert lead_nigh(t.x, 0.8, 0.001) && lead_nigh(t.y, 0.0, 0.001)
+}
+test "paint left by the side of a pencil can be picked where it lies" {
+    let b = Brush { size: 10.0, lead: 0.9 }
+    let u = S { p: pt(0.0, 0.0), t: pen_at(25.0, 90.0) }
+    let v = S { p: pt(100.0, 0.0), t: pen_at(25.0, 90.0) }
+    assert under_lead(b, u, v, pt(50.0, 60.0), 0.0) && !under_lead(b, u, v, pt(50.0, -20.0), 0.0) && !under_lead(b, u, v, pt(50.0, 120.0), 0.0)
+}

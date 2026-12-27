@@ -1,0 +1,586 @@
+/// Texture shapes: dust, scratches, dry ink, sprays, print faults, halftones. Drawn by code when they are first asked for, as plain outlines
+/// that can be placed, turned, filled or used to take paint away. Another number gives another one of the same kind.
+namespace drawslop
+
+/// Tiles of the shelf are tips with these numbers in the small-tip list.
+pub const STAMP_KEY: u64 = 5000
+pub const STAMP_Q: f32 = 8192.0
+const FIELD: u64 = 640
+
+struct Rack { q: Vec<i32> = [], n: Vec<u64> = [] }
+fn Rack.ring(mut r: Rack, v: [P]) {
+    for p in v {
+        r.q.push((clampf(p.x, 0.0, 1.0) * STAMP_Q).to_i32())
+        r.q.push((clampf(p.y, 0.0, 1.0) * STAMP_Q).to_i32())
+    }
+    r.n.push(v.len())
+}
+fn Rack.melt(mut r: Rack) {
+    let v: Vec<Vec<P>> = []
+    let at: u64 = 0
+    for n in r.n {
+        let o: Vec<P> = []
+        for k in at..at + n { o.push(pt(r.q[k * 2].to_f32(), r.q[k * 2 + 1].to_f32())) }
+        // All the same way round, so crossing marks add up.
+        if area(o) < 0.0 { o.reverse() }
+        at += n
+        v.push(move o)
+    }
+    r.q.clear()
+    r.n.clear()
+    for o in resolve(v) { if o.len() > 2 {
+        for e in o {
+            r.q.push(std.f32.round(e.x).to_i32())
+            r.q.push(std.f32.round(e.y).to_i32())
+        }
+        r.n.push(o.len())
+    } }
+}
+/// An uneven speck, `far` times as long as it is wide.
+fn Rack.speck(mut r: Rack, c: P, size: f32, far: f32, ang: f32, z: u64) {
+    let n: u64 = if size > 0.008 { 36 } else { if size > 0.003 { 14 } else { 7 } }
+    let cs = std.f32.cos(ang)
+    let sn = std.f32.sin(ang)
+    let v: Vec<P> = []
+    for k in 0..n {
+        let g = (k.to_f32() + rand01(z + k) * 0.3) / n.to_f32() * 6.2831853
+        // A few slow waves make it lumpy, a little noise keeps its edge from being smooth.
+        let e = size * (0.84 + 0.16 * std.f32.sin(g * 2.0 + rand01(z + 40) * 6.28) + 0.12 * std.f32.sin(g * 3.0 + rand01(z + 41) * 6.28) + 0.07 * std.f32.sin(g * 5.0 + rand01(z + 42) * 6.28) + 0.12 * (rand01(z + 50 + k) - 0.5))
+        let x = std.f32.cos(g) * e * far
+        let y = std.f32.sin(g) * e
+        v.push(pt(c.x + x * cs - y * sn, c.y + x * sn + y * cs))
+    }
+    r.ring(v)
+}
+/// A thin mark along a slightly bent line, thick in the middle, uneven all along.
+fn Rack.scratch(mut r: Rack, c: P, ang: f32, len: f32, wide: f32, bend: f32, z: u64) {
+    let n: u64 = clampf(len * 60.0, 4.0, 40.0).to_u64()
+    let up: Vec<P> = []
+    let down: Vec<P> = []
+    let g = ang - bend * 0.5
+    let p = c.sub(pt(std.f32.cos(ang), std.f32.sin(ang)).mul(len * 0.5))
+    for k in 0..=n {
+        let t = k.to_f32() / n.to_f32()
+        let d = pt(std.f32.cos(g), std.f32.sin(g))
+        let w = wide * 0.5 * std.f32.sqrt(std.f32.sin(clampf(t, 0.01, 0.99) * 3.1415927)) * (0.45 + 0.9 * rand01(z + k))
+        up.push(p.add(d.perp().mul(w)))
+        down.push(p.sub(d.perp().mul(w * (0.6 + 0.8 * rand01(z + 90 + k)))))
+        p = p.add(d.mul(len / n.to_f32()))
+        g += bend / n.to_f32()
+    }
+    down.reverse()
+    for e in down { up.push(e) }
+    r.ring(up)
+}
+fn stamp_spot(z: u64) -> P { pt(rand01(z), rand01(z + 1)) }
+/// Outlines of where a field is above one half. Rings smaller than `least` pixels are left out.
+fn Rack.trace(mut r: Rack, f: Vec<f32>, least: f32) {
+    let n = FIELD
+    let a: Vec<u8> = Vec.filled(n * n, 0)
+    for i in 0..n * n { a[i] = clampf((f[i] - 0.5) * 900.0 + 127.5, 0.0, 255.0).to_u8() }
+    let v = borders(over_tone(a, n, n, 127.5), a, Shot { w: n, h: n }, Tinted {}, least)
+    let from: u64 = 0
+    for end in v.ends {
+        let o = kept_thin(v.p, from, end)
+        from = end
+        if o.len() < 3 { continue }
+        for e in mut o { e = e.mul(1.0 / n.to_f32()) }
+        r.ring(o)
+    }
+}
+/// Ink that fades out towards the borders, ragged.
+fn rim(x: f32, y: f32, s: u64) -> f32 {
+    let e = fmin(fmin(x, 1.0 - x), fmin(y, 1.0 - y))
+    sm(0.0, 0.16, e + (cloud(x, y, 9, 9, 4, s + 71) - 0.5) * 0.16)
+}
+fn grit_at(kind: u64, x: f32, y: f32, s: u64) -> f32 {
+    if kind > 19 { return grit_more(kind, x, y, s) }
+    match kind {
+        7 => {
+            let streak = cloud(x, y, 2, 90, 2, s)
+            let patch = cloud(x, y, 5, 4, 4, s + 5)
+            let grain = cloud(x, y, 120, 120, 2, s + 9)
+            let lap = sm(0.0, 0.1, y - 0.04) * sm(0.0, 0.1, 0.96 - y)
+            0.2 + (streak * 0.5 + patch * 0.62 + grain * 0.34) * lap * sm(0.0, 0.22, fmin(x, 1.0 - x) + (cloud(x, y, 3, 60, 3, s + 3) - 0.5) * 0.26) - 0.31
+        }
+        8 => {
+            let hair = cloud(x, y, 3, 150, 2, s)
+            let run = sm(0.02, 0.1, x + (cloud(x, y, 2, 80, 2, s + 4) - 0.5) * 0.1) * (1.15 - x * 0.75)
+            let side = sm(0.0, 0.14, fmin(y, 1.0 - y) + (cloud(x, y, 6, 40, 3, s + 8) - 0.5) * 0.14)
+            (hair * 0.75 + cloud(x, y, 7, 26, 3, s + 2) * 0.55 + cloud(x, y, 160, 160, 1, s + 6) * 0.2 - 0.1) * run * side
+        }
+        9 => (cloud(x, y, 7, 7, 5, s) * 0.62 + cloud(x, y, 90, 90, 3, s + 5) * 0.62 - 0.02) * rim(x, y, s)
+        10 => {
+            let e = 0.62 + (cloud(x, y, 4, 4, 5, s) - 0.5) * 0.34 + (cloud(x, y, 60, 60, 3, s + 3) - 0.5) * 0.34
+            clampf(0.5 + (e - y) * 3.0, 0.0, 1.0) * (1.0 - 0.75 * sm(0.62, 0.72, cloud(x, y, 70, 70, 3, s + 9)))
+        }
+        13 => {
+            let q = cells_at(x + (cloud(x, y, 12, 12, 2, s + 1) - 0.5) * 0.05, y + (cloud(x, y, 12, 12, 2, s + 2) - 0.5) * 0.05, 26, s)
+            let h = cells_at(x, y, 60, s + 7)
+            (sm(0.12 + 0.35 * q.1, 0.32 + 0.45 * q.1, q.0) * 0.6 + sm(0.1, 0.5, h.0) * 0.3 + cloud(x, y, 6, 6, 4, s + 4) * 0.5 - 0.22) * rim(x, y, s)
+        }
+        14 => {
+            let u = x + (cloud(x, y, 9, 9, 3, s) - 0.5) * 0.016
+            let v = y + (cloud(x, y, 9, 9, 3, s + 1) - 0.5) * 0.016
+            let a = std.f32.abs(std.f32.sin(u * 150.0))
+            let b = std.f32.abs(std.f32.sin(v * 150.0))
+            let over = std.f32.sin(u * 150.0) * std.f32.sin(v * 150.0) > 0.0
+            ((if over { a * 0.8 } else { b * 0.8 }) * 0.6 + cloud(x, y, 8, 8, 4, s + 3) * 0.5 + cloud(x, y, 130, 130, 2, s + 4) * 0.3 - 0.15) * rim(x, y, s)
+        }
+        15 => {
+            // Creases across and down, worn where they meet, and a net of smaller ones.
+            let w = (cloud(x, y, 5, 5, 4, s) - 0.5) * 0.02
+            let near: f32 = 9.0
+            for k in 0..3u64 {
+                near = fmin(near, std.f32.abs(x + w - (k.to_f32() + 1.0) * 0.25 - (rand01(s + k) - 0.5) * 0.02))
+                if k < 2 { near = fmin(near, std.f32.abs(y - w - (k.to_f32() + 1.0) * 0.333 - (rand01(s + 7 + k) - 0.5) * 0.02)) }
+            }
+            let wear = cloud(x, y, 60, 60, 3, s + 5)
+            let patch = cloud(x, y, 7, 7, 3, s + 8)
+            let net = std.f32.abs(cloud(x, y, 6, 6, 3, s + 11) - 0.5)
+            fmax(wear * 1.1 + patch * 0.55 - near * 42.0, wear * 0.7 + patch * 0.35 - net * 26.0)
+        }
+        _ => {
+            // Drum lines: long streaks down the page that break up.
+            let line = cloud(x, 0.0, 70, 1, 3, s)
+            let run = cloud(x, y, 60, 5, 3, s + 4)
+            line * 0.72 + run * 0.4 + cloud(x, y, 170, 170, 2, s + 6) * 0.3 - 0.24
+        }
+    }
+}
+fn seed_in(kind: u64, seed: u64) -> u64 { seed * 7919 + kind * 104729 + 13 }
+/// `quick` leaves out what only shows large.
+fn stamp_rack(kind: u64, seed: u64, quick: bool) -> Rack {
+    let r = Rack {}
+    let s = seed_in(kind, seed)
+    let lie = rand01(s) * 6.2831853
+    match kind {
+        0 | 1 | 3 => {
+            let many: u64 = if kind == 1 { 1500 } else { 2600 }
+            let i: u64 = 0
+            let tries: u64 = 0
+            while i < many && tries < 60000 {
+                let z = s + 1000 + tries * 211
+                tries += 1
+                let p = stamp_spot(z)
+                let d = cloud(p.x, p.y, 5, 5, 4, s % 100000)
+                let keep = if kind == 3 { std.f32.pow(1.0 - p.y, 2.2) * (0.4 + d) } else { std.f32.pow(d * 1.45, 5.0) }
+                if rand01(z + 2) > keep * rim(p.x, p.y, s % 100000) { continue }
+                let u = rand01(z + 3)
+                let size = (if kind == 1 { 0.0011 } else { 0.0007 }) / std.f32.pow(fmax(u, 0.004), if kind == 1 { 0.62 } else { 0.42 })
+                r.speck(p, fmin(size, 0.02), 1.0 + rand01(z + 4) * 1.1, rand01(z + 5) * 6.28, z + 6)
+                i += 1
+            }
+        }
+        2 => {
+            for i in 0..90u64 {
+                let z = s + i * 977
+                r.scratch(stamp_spot(z).mul(0.8).add(pt(0.1, 0.1)), rand01(z + 2) * 6.28, 0.03 + 0.16 * rand01(z + 3) * rand01(z + 4), 0.0016 + 0.0014 * rand01(z + 5), (rand01(z + 6) - 0.5) * 6.0, z + 10)
+            }
+            for i in 0..500u64 {
+                let z = s + 200000 + i * 211
+                r.speck(stamp_spot(z), 0.0007 / std.f32.pow(fmax(rand01(z + 3), 0.01), 0.4), 1.4, rand01(z + 5) * 6.28, z + 6)
+            }
+        }
+        4 | 5 => for i in 0..(if kind == 4 { 420u64 } else { 60 }) {
+            let z = s + i * 977
+            let big = rand01(z + 3) * rand01(z + 4)
+            let deep = kind == 5
+            r.scratch(stamp_spot(z), lie + (rand01(z + 2) - 0.5) * (if deep { 0.9 } else { 0.35 }), if deep { 0.1 + big * 0.7 } else { 0.03 + big * 0.5 }, if deep { 0.002 + 0.007 * rand01(z + 7) } else { 0.0009 + 0.0016 * rand01(z + 7) }, (rand01(z + 6) - 0.5) * 0.25, z + 10)
+        }
+        6 => for g in 0..26u64 {
+            let q = s + g * 50021
+            let c = stamp_spot(q).mul(0.76).add(pt(0.12, 0.12))
+            let a = lie + (rand01(q + 2) - 0.5) * 1.3
+            let bend = (rand01(q + 3) - 0.5) * 0.8
+            for i in 0..34u64 {
+                let z = q + 100 + i * 463
+                let off = (rand01(z) + rand01(z + 1) - 1.0) * 0.06
+                let on = (rand01(z + 2) - 0.5) * 0.09
+                let d = pt(std.f32.cos(a), std.f32.sin(a))
+                r.scratch(c.add(d.mul(on)).add(d.perp().mul(off)), a + (rand01(z + 3) - 0.5) * 0.09, 0.02 + 0.11 * rand01(z + 4), 0.001 + 0.0026 * rand01(z + 5), bend, z + 10)
+            }
+        }
+        11 => for i in 0..3000u64 {
+            let z = s + i * 211
+            let g = rand01(z) * 6.2831853
+            let e = std.f32.pow(rand01(z + 1), 0.72) * 0.47 * (0.75 + 0.5 * rand01(z + 2))
+            r.speck(pt(0.5 + std.f32.cos(g) * e, 0.5 + std.f32.sin(g) * e), 0.0009 / std.f32.pow(fmax(rand01(z + 3), 0.004), 0.36), 1.1, g, z + 6)
+        }
+        12 => {
+            let c = pt(0.42 + 0.16 * rand01(s + 1), 0.42 + 0.16 * rand01(s + 2))
+            for i in 0..620u64 {
+                let z = s + 50 + i * 211
+                let g = rand01(z) * 6.2831853
+                let e = std.f32.pow(rand01(z + 1), 1.3) * 0.46
+                let size = 0.0016 / std.f32.pow(fmax(rand01(z + 3), 0.003), 0.6)
+                r.speck(c.add(pt(std.f32.cos(g), std.f32.sin(g)).mul(e)), fmin(size, 0.05 * (1.15 - e * 1.6)), 1.0 + e * 2.4 * rand01(z + 4), g, z + 6)
+            }
+        }
+        17 => {
+            let n: u64 = 46
+            for j in 0..n * 2 { for i in 0..n {
+                let x = (i.to_f32() + (if j % 2 == 0 { 0.25 } else { 0.75 })) / n.to_f32()
+                let y = (j.to_f32() + 0.5) / (n * 2).to_f32()
+                let z = s + (j * n + i) * 211
+                let q = (1.0 - y) * 0.0078 * (0.94 + 0.12 * rand01(z)) + (cloud(x, y, 5, 5, 3, s % 100000) - 0.5) * 0.0016
+                if q < 0.0009 { continue }
+                q = fmin(q, 0.0071)
+                let v: Vec<P> = []
+                for k in 0..14u64 {
+                    let g = k.to_f32() * 0.4487989
+                    v.push(pt(x + std.f32.cos(g) * q * (0.95 + 0.1 * rand01(z + k)), y + std.f32.sin(g) * q * (0.95 + 0.1 * rand01(z + 20 + k))))
+                }
+                r.ring(v)
+            } }
+        }
+        18 => for j in 0..44u64 {
+            let y = (j.to_f32() + 0.5) / 44.0
+            let w = 0.0011 + (1.0 - y) * 0.0072
+            let up: Vec<P> = []
+            let down: Vec<P> = []
+            for k in 0..=120u64 {
+                let x = k.to_f32() / 120.0
+                let wave = (cloud(x, y, 4, 4, 3, s % 100000) - 0.5) * 0.03
+                let q = w * (0.75 + 0.5 * cloud(x, y, 50, 44, 2, s % 100000 + 3))
+                up.push(pt(x, y + wave - q))
+                down.push(pt(x, y + wave + q))
+            }
+            down.reverse()
+            for e in down { up.push(e) }
+            r.ring(up)
+        }
+        19 => for i in 0..230u64 {
+            let z = s + i * 977
+            let t = i.to_f32() / 230.0
+            r.scratch(pt(0.06 + 0.88 * t + (rand01(z) - 0.5) * 0.012, 0.5 + (rand01(z + 1) - 0.5) * 0.12), 1.32 + (rand01(z + 2) - 0.5) * 0.09, 0.62 + 0.24 * rand01(z + 3), 0.0022 + 0.0024 * rand01(z + 4), (rand01(z + 5) - 0.5) * 0.12, z + 10)
+        }
+        _ => if !is_field(kind) { let _ = r.more(kind, s) } else {
+            let f: Vec<f32> = Vec.filled(FIELD * FIELD, 0.0)
+            let q = s % 100000
+            for y in 0..FIELD { for x in 0..FIELD { f[y * FIELD + x] = grit_at(kind, (x.to_f32() + 0.5) / FIELD.to_f32(), (y.to_f32() + 0.5) / FIELD.to_f32(), q) } }
+            r.trace(f, 1.6)
+        }
+    }
+    // Marks that cross become one, or they would cancel each other out.
+    if !quick && !is_field(kind) && kind != 17 && kind != 18 && kind != 46 && kind != 47 { r.melt() }
+    r
+}
+/// A texture shape as the short text that shapes carry.
+pub fn stamp_ink(kind: u64, seed: u64) -> str {
+    let r = stamp_rack(stamp_code(kind), seed, false)
+    pack_parts([Part { tone: 1.0, q: r.q.clone(), n: r.n.clone() }])
+}
+/// The outlines of a texture shape where they lie on the canvas.
+pub fn stamp_rings(s: Shape) -> Vec<Vec<P>> {
+    let out: Vec<Vec<P>> = []
+    let u = s.t1.sub(s.t0).mul(1.0 / STAMP_Q)
+    let v = s.t2.sub(s.t0).mul(1.0 / STAMP_Q)
+    for p in unpack_parts(s.tex) {
+        let at: u64 = 0
+        for n in p.n {
+            let r: Vec<P> = []
+            for k in at..at + n { r.push(s.t0.add(u.mul(p.q[k * 2].to_f32())).add(v.mul(p.q[k * 2 + 1].to_f32()))) }
+            at += n
+            out.push(move r)
+        }
+    }
+    out
+}
+/// Moves a shape: its paths and its texture.
+pub fn Shape.map(mut s: Shape, m: Mat) {
+    for q in mut s.paths { q.map(m) }
+    for r in mut s.area { for p in mut r { p = m.apply(p) } }
+    for r in mut s.own { for p in mut r { p = m.apply(p) } }
+    s.grad.map(m)
+    s.grow = s.grow * std.f32.sqrt(std.f32.abs(m.a * m.d - m.b * m.c))
+    move_lie(mut s.lie, m, s.stroke && s.brush.grows())
+    if s.tex.is_empty() && s.burn.len() == 0 { return }
+    s.t0 = m.apply(s.t0)
+    s.t1 = m.apply(s.t1)
+    s.t2 = m.apply(s.t2)
+}
+/// Triangles between points far apart first: a ragged outline then costs no more than its own size.
+fn fan_out(mut m: Mesh, r: [P], i: u64, j: u64, id: u32) {
+    if j < i + 2 { return }
+    let k = (i + j) / 2
+    m.tri(Vtx { x: r[i].x, y: r[i].y, s: id }, Vtx { x: r[k].x, y: r[k].y, s: id }, Vtx { x: r[j].x, y: r[j].y, s: id })
+    fan_out(mut m, r, i, k, id)
+    fan_out(mut m, r, k, j, id)
+}
+/// `row` is where the shape's colours are; its second bit from the top says that it takes paint away.
+pub fn stamp_mesh(mut m: Mesh, s: Shape, id: u32) {
+    let row = if s.wipe { id | 0x40000000 } else { id }
+    let from = m.v.len()
+    for r in stamp_rings(s) { if r.len() > 2 { fan_out(mut m, r, 0, r.len() - 1, id) } }
+    let n = m.v.len()
+    if n == from { return }
+    m.segs.push(Seg { kind: K_FAN, start: from, count: n - from, row: row })
+    let a = Vtx { x: s.t0.x, y: s.t0.y, s: id }
+    let b = Vtx { x: s.t1.x, y: s.t1.y, u: 1.0, s: id }
+    let d = Vtx { x: s.t2.x, y: s.t2.y, v: 1.0, s: id }
+    let c = Vtx { x: s.t1.x + s.t2.x - s.t0.x, y: s.t1.y + s.t2.y - s.t0.y, u: 1.0, v: 1.0, s: id }
+    m.tri(a, b, c)
+    m.tri(a, c, d)
+    m.segs.push(Seg { kind: K_COVER, start: n, count: 6, row: row })
+}
+pub fn stamp_hit(s: Shape, p: P) -> bool { inside([s.t0, s.t1, s.t1.add(s.t2).sub(s.t0), s.t2], p) }
+
+// ---- The shelf
+pub const TILE_IN: u64 = 384
+/// A tile in the making.
+pub struct Batch { kind: u64 = 0, seed: u64 = 0, row: u64 = 0, on: Vec<u8> = [] }
+/// The small picture of one for the shelf. None as long as there is more to work out.
+pub fn stamp_tile(mut m: Batch, i: u64, seed: u64) -> Option<Vec<u8>> {
+    let side = TILE_IN
+    if m.kind != i + 1 || m.seed != seed { m = Batch { kind: i + 1, seed: seed, on: Vec.filled(side * side, 0) } }
+    let code = stamp_code(i)
+    if is_field(code) {
+        let q = seed_in(code, seed) % 100000
+        let k = 1.0 / side.to_f32()
+        let to = m.row + 24
+        while m.row < to && m.row < side {
+            for x in 0..side { if grit_at(code, (x.to_f32() + 0.5) * k, (m.row.to_f32() + 0.5) * k, q) > 0.5 { m.on[m.row * side + x] = 1 } }
+            m.row += 1
+        }
+        if m.row < side { return .None }
+    } else { flip_rows(mut m.on, stamp_rack(code, seed, true), side) }
+    let o = tile_of(m.on, side)
+    m = Batch {}
+    .Some(o)
+}
+/// Four spots to a pixel, in the two bytes that tips have.
+fn tile_of(on: Vec<u8>, side: u64) -> Vec<u8> {
+    let o: Vec<u8> = []
+    for y in 0..side / 2 { for x in 0..side / 2 {
+        let c = (y * side + x) * 2
+        o.push(((on[c] + on[c + 1] + on[c + side] + on[c + side + 1]).to_u32() * 255 / 4).to_u8())
+        o.push(255)
+    } }
+    o
+}
+/// Marks what lies inside the rings.
+fn flip_rows(mut v: Vec<u8>, r: Rack, side: u64) {
+    let at: u64 = 0
+    let k = side.to_f32() / STAMP_Q
+    // Every edge flips what lies to its right; an odd count is inside.
+    for m in r.n {
+        for j in 0..m {
+            let e = (at + j) * 2
+            let f = (at + (j + 1) % m) * 2
+            let ax = r.q[e].to_f32() * k
+            let ay = r.q[e + 1].to_f32() * k
+            let bx = r.q[f].to_f32() * k
+            let by = r.q[f + 1].to_f32() * k
+            let y0 = std.f32.ceil(fmin(ay, by) - 0.5)
+            let y1 = std.f32.ceil(fmax(ay, by) - 0.5)
+            let y = fmax(y0, 0.0)
+            while y < y1 && y < side.to_f32() {
+                let x = std.f32.ceil(ax + (bx - ax) * (y + 0.5 - ay) / (by - ay) - 0.5)
+                if x < side.to_f32() {
+                    let c = y.to_u64() * side + fmax(x, 0.0).to_u64()
+                    v[c] = v[c] ^ 1
+                }
+                y += 1.0
+            }
+        }
+        at += m
+    }
+    for y in 0..side {
+        let on: u8 = 0
+        for x in 0..side {
+            on = on ^ v[y * side + x]
+            v[y * side + x] = on
+        }
+    }
+}
+pub fn App.seed_of(a: App, i: u64) -> u64 { if i < a.shelf.seeds.len() { a.shelf.seeds[i] } else { 1 } }
+fn App.reseed(mut a: App, i: u64) {
+    while a.shelf.seeds.len() < STAMP_NAMES.len() { a.shelf.seeds.push(1) }
+    a.shelf.seeds[i] = 2 + (rand01(a.shelf.seeds[i] * 31 + a.now.to_u64() + i) * 90000.0).to_u64()
+    a.shelf_new = true
+    // Its picture on the shelf is out of date.
+    for q in mut a.tip_at { if q.key == LITTLE + STAMP_KEY + i {
+        q.key = 0
+        q.used = 0
+    } }
+}
+/// Puts a texture on the layer in use, in the middle of what is in view, ready to be moved.
+pub fn App.place_stamp(mut a: App, i: u64) needs { Host } {
+    a.settle_stamp()
+    a.place_ink(stamp_ink(i, a.seed_of(i)), 1.0, i)
+}
+/// kind is the number of a texture that can be drawn anew, or one past the last for a shape of your own.
+pub fn App.place_ink(mut a: App, ink: str, aspect: f32, kind: u64) needs { Host } {
+    a.settle_stamp()
+    if !a.can_draw() { return }
+    let c = a.world(pt((a.w - 60.0 * a.dpi) * 0.5, a.h * 0.5))
+    let r = fmin(fmin(a.w, a.h) * 0.62 * a.px(), fmax(a.doc.w, a.doc.h)) * 0.5
+    let w = if aspect > 1.0 { r } else { r * aspect }
+    let h = if aspect > 1.0 { r / aspect } else { r }
+    a.before = a.doc.clone()
+    a.mark()
+    let id = a.add(Shape { fill: true, fc: a.col, fc2: a.col2, stroke: false, seed: a.next_seed, tex: ink.clone(), t0: c.sub(pt(w, h)), t1: c.add(pt(w, 0.0 - h)), t2: c.add(pt(0.0 - w, h)) })
+    a.placing = .Some(a.marks)
+    let ink = a.col
+    a.used(ink)
+    a.stamp_kind = kind
+    a.sel = [id]
+    a.nodes.clear()
+    a.tool = .Select
+    a.pop = .None
+}
+/// The texture that is being placed or dragged, when nothing on its layer lies over it. It is drawn apart from the layer, like a stroke under
+/// the pen, so a heavy drawing need not be painted again for every step.
+pub fn App.lifted(a: App) -> Option<u64> {
+    if a.sel.len() != 1 || (a.placing.is_none() && a.drag != .Move && a.drag != .Scale && a.drag != .Turn) { return .None }
+    let id = a.sel[0]
+    if a.pool[id].sh.tex.is_empty() { return .None }
+    let l = a.layer_of(id) ?? return .None
+    let n = a.doc.layers[l].items.len()
+    if a.doc.layers[l].items[n - 1] == id && l == a.cur { .Some(id) } else { .None }
+}
+/// Placing ends: everything done to the shape since becomes one step back.
+pub fn App.settle_stamp(mut a: App) {
+    if a.placing is .Some(n) {
+        a.placing = .None
+        if a.marks < n {
+            a.before = Doc {}
+            return
+        }
+        a.undo_placing(n)
+        a.undo.push(std.mem.replace(mut a.before, Doc {}))
+        a.marks = n
+        if a.stamp_kind < STAMP_NAMES.len() { a.reseed(a.stamp_kind) }
+    }
+}
+/// Forgets the steps since placing began, that one included.
+fn App.undo_placing(mut a: App, n: u64) {
+    let steps = a.marks - n + 1
+    a.undo.truncate(if a.undo.len() > steps { a.undo.len() - steps } else { 0 })
+}
+/// The words under a texture that is being placed. True while there is one: the usual bars then stay away.
+pub fn App.stamp_bar(mut a: App) -> bool needs { Host, std.tasks.Tasks } {
+    let .Some(from) = a.placing else { return false }
+    if a.tool != .Select || a.sel.len() != 1 || a.marks < from || a.pool[a.sel[0]].sh.tex.is_empty() {
+        a.settle_stamp()
+        return false
+    }
+    let d = a.dpi
+    let words: [str; 4] = ["Fill", "Erase", "Surprise me", "Cancel"]
+    let ws: [f32; 4] = [96.0, 96.0, 128.0, 96.0]
+    let own = a.stamp_kind >= STAMP_NAMES.len()
+    let w = (if own { 313.0 } else { 446.0 }) * d
+    let x = a.bar_x(w)
+    let y = a.h - 78.0 * d
+    a.bar_top(y)
+    a.panel(x, y, w, 60.0 * d)
+    let q = x + 8.0 * d
+    for i in 0..4u64 {
+        if own && i == 2 { continue }
+        if a.btn(4900 + i, q, y + 8.0 * d, (ws[i] - 4.0) * d, 44.0 * d, words[i], i == 0) {
+            let id = a.sel[0]
+            match i {
+                0 => {
+                    a.settle_stamp()
+                    a.sel.clear()
+                }
+                1 => {
+                    a.pool[id].sh.wipe = true
+                    a.pool[id].sh.fc = Col {}
+                    a.pool[id].sh.flook = Look {}
+                    a.pool[id].sh.grad = Grad {}
+                    a.refresh_sel()
+                    a.settle_stamp()
+                    a.sel.clear()
+                }
+                2 => {
+                    let k = a.stamp_kind
+                    a.reseed(k)
+                    a.pool[id].sh.tex = stamp_ink(k, a.seed_of(k))
+                    a.refresh_sel()
+                }
+                _ => {
+                    a.placing = .None
+                    a.undo_placing(from)
+                    a.marks = from - 1
+                    a.doc = std.mem.replace(mut a.before, Doc {})
+                    a.wake()
+                    a.sel.clear()
+                    a.nav_new = true
+                    a.touch()
+                }
+            }
+            return true
+        }
+        q += (ws[i] + 5.0) * d
+    }
+    true
+}
+/// The Textures tab: groups on the left, every kind as a tile.
+pub fn App.stamp_shelf(mut a: App, x: f32, y: f32, w: f32, h: f32) needs { Host, std.sys.Fs } {
+    a.load_mine()
+    let d = a.dpi
+    let t = a.theme()
+    let side = fmin(172.0 * d, w * 0.27)
+    let gx = x + side + 8.0 * d
+    let gw = w - side - 8.0 * d
+    let cols: u64 = if gw < 440.0 * d { 3 } else { 4 }
+    let cw = std.f32.floor((gw - 12.0 * d) / cols.to_f32())
+    let ch = cw + 20.0 * d
+    let head = 32.0 * d
+    // Where every group starts.
+    let tops: Vec<f32> = []
+    let all: f32 = 0.0
+    for g in 0..STAMP_GROUPS.len() {
+        tops.push(all)
+        all += head + ((STAMP_SPLIT[g + 1] - STAMP_SPLIT[g] + cols - 1) / cols).to_f32() * ch + 6.0 * d
+    }
+    tops.push(all)
+    all += a.mine_tall(cw, cols)
+    let now: u64 = 0
+    for g in 0..tops.len() { if a.scroll[4] + 60.0 * d >= tops[g] { now = g } }
+    if a.scroll[4] >= all - h - 2.0 { if a.stamp_group > now { now = a.stamp_group } }
+    let gh = fmin(46.0 * d, h / tops.len().to_f32())
+    for g in 0..tops.len() {
+        let ry = y + g.to_f32() * gh
+        if g == now { a.box(x, ry, side, gh - 2.0 * d, 9.0 * d, t.field) }
+        a.text(if g == now { 1 } else { 0 }, x + 12.0 * d, ry + gh * 0.5 - 1.0 * d, if g < 8 { STAMP_GROUPS[g] } else { "Mine" }, if g == now { t.ink } else { t.ink.fade(0.75) })
+        if a.tap(4780 + g, x, ry, side, gh - 2.0 * d) {
+            a.scroll[4] = tops[g]
+            a.stamp_group = g
+            a.fling = 99
+        }
+    }
+    a.clip_to(gx, y, gw, h)
+    let off = std.f32.round(a.scroller(4, all))
+    let pick: Option<u64> = .None
+    a.little = true
+    for g in 0..STAMP_GROUPS.len() {
+        let gy = y + tops[g] - off
+        if gy > y + h || y + tops[g + 1] - off < y { continue }
+        a.text(1, gx + 6.0 * d, gy + 16.0 * d, STAMP_GROUPS[g], t.ink)
+        for i in STAMP_SPLIT[g]..STAMP_SPLIT[g + 1] {
+            let k = i - STAMP_SPLIT[g]
+            let bx = gx + (k % cols).to_f32() * cw
+            let by = gy + head + (k / cols).to_f32() * ch
+            if by > y + h || by + ch < y { continue }
+            a.box(bx + 3.0 * d, by + 3.0 * d, cw - 6.0 * d, cw - 6.0 * d, 9.0 * d, if a.over(bx, by, cw, ch) && !a.scrolling { t.field } else { t.panel.mix(t.ink, 0.05) })
+            a.stamp_ui(i, bx + cw * 0.5, by + cw * 0.5, cw * 0.5 - 8.0 * d, t.ink)
+            a.text_mid(3, bx + cw * 0.5, by + cw + 6.0 * d, STAMP_NAMES[i], t.dim)
+            if a.tap(4800 + i, bx, by, cw, ch) { pick = .Some(i) }
+        }
+    }
+    if pick.is_none() { a.mine_part(gx, y + tops[8] - off, cw, cols, y, y + h) }
+    a.little = false
+    a.clip_off()
+    if pick is .Some(i) { a.place_stamp(i) }
+}
+fn App.stamp_ui(mut a: App, i: u64, x: f32, y: f32, r: f32, c: Col) {
+    if a.slot + ROWS > UI_ROWS { return }
+    let id = a.slot
+    a.slot += ROWS
+    a.lacks = false
+    a.brush_rows(id, c, c, Brush { mode: MODE_DAB, size: r * 2.0, min_size: 1.0, dab: Dab { main: Tip { tip: STAMP_KEY + i, contrast: 0.0 }, p_grain: 0.0 } }, 0.37, [])
+    if !a.lacks { a.dab_ui(id, x, y, r) }
+}

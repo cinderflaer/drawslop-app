@@ -1,0 +1,63 @@
+/// Brushes so faint that no outline comes of them.
+namespace drawslop
+
+/// The paint of a wide touch, `strong` of 255 everywhere within its round.
+priv fn pale_round(strong: u8) -> Shot {
+    let z = Shot { px: Vec.filled(200 * 200 * 4, 0), w: 200, h: 200, x: -100.0, y: -100.0, k: 1.0 }
+    for y in 0..200u64 { for x in 0..200u64 { if pt(x.to_f32() - 99.5, y.to_f32() - 99.5).len() < 90.0 { z.px[(y * 200 + x) * 4 + 3] = strong } } }
+    z
+}
+/// A drawing with one wide stroke whose brush paints that faintly, ready to be written: its job, and which stroke.
+priv fn pale_job(mut a: App, strong: u8) -> (StrokeJob, u64) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    let b = Brush { size: 180.0, min_size: 1.0 }
+    let id = a.add(Shape { paths: [Path { a: [corner_at(pt(300.0, 300.0)), corner_at(pt(300.05, 300.0))] }], brush: b })
+    let j = a.pens_begin(ExportSet { kind: OUT_AI, paper: false })
+    while a.pens_step(mut j) {}
+    let k = AiKind { how: LIVE_SCATTER, half: 90.0, b: b, name: "Faint" }
+    k.ai_trace(RawArt { go: true, z: pale_round(strong), b: b, r: paint_run(Path { a: [corner_at(pt(0.0, 0.0))] }, b), most: 500 })
+    j.of.insert(id, j.kinds.len())
+    j.kinds.push(move k)
+    (move j, id)
+}
+test "a very faint wide stroke never becomes a solid disc" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = App {}
+        a.presets = presets()
+        a.sync_dirty()
+        a.reset()
+        let j = pale_job(mut a, 2)
+        let k = j.0.kinds[j.0.kinds.len() - 1].clone()
+        // Nothing to outline in so little paint, and it is known how little.
+        assert k.bits.len() == 0 && k.empty()
+        assert std.f32.abs(k.pale - 2.0 / 255.0) < 0.001
+        let p = a.pen_of(j.0, j.1, a.pool[j.1].sh.paths[0], .None).0
+        assert p.wide > 100.0 && std.f64.abs(p.op - 0.0078) < 0.001
+        assert a.pens_log(j.0).contains("has no outlines") && !a.pens_log(j.0).contains("left out")
+    }
+}
+test "a stroke that can not be seen in the app is left out, and said to be" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = App {}
+        a.presets = presets()
+        a.sync_dirty()
+        a.reset()
+        let j = pale_job(mut a, 0)
+        assert a.pen_of(j.0, j.1, a.pool[j.1].sh.paths[0], .None).0.op < UNSEEN
+        assert j.0.never_seen(j.1) && a.pens_log(j.0).contains("left out")
+        // When its picture never came nobody knows, so it stays.
+        let n = j.0.kinds.len() - 1
+        j.0.kinds[n].pale = -1.0
+        assert j.0.shows_none(j.1) && !j.0.never_seen(j.1) && !a.pens_log(j.0).contains("left out")
+        // Brushes that are lines by nature stay as they are.
+        assert !AiKind { how: LIVE_LINE }.empty() && !AiKind { how: LIVE_NIB }.empty()
+    }
+}
+test "paint too faint to tell from bristles is still paint" {
+    // On paper all that is this faint is wiped before it is outlined; how strong it was is known all the same.
+    let b = Brush { size: 180.0, min_size: 1.0 }
+    let q = Path { a: [corner_at(pt(-60.0, 0.0)), corner_at(pt(60.0, 0.0))] }
+    let k = AiKind { how: LIVE_ART, half: 80.0, b: b, paper: AiPaper { kinds: [AiSpecks { bits: [AiBit {}] }], touches: [1.0] } }
+    assert k.paper.on() && !k.paper.clean
+    k.ai_trace(RawArt { go: true, z: pale_round(6), b: b, r: paint_run(q, b), long: 120.0, most: 500 })
+    assert k.pale > 0.01 && k.pale < 0.03
+}

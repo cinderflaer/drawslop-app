@@ -1,0 +1,19 @@
+namespace drawslop
+
+test "a canvas without a background stays so in the file, and leaves the paper out of the exports" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = sheet()
+        assert a.svg_flat(ExportSet {}).len() > 0
+        a.doc.clear = true
+        let t = a.encode(true)
+        let b = sheet()
+        assert b.load_text(t) && b.doc.clear
+        // Older files have none of this.
+        assert b.load_text(t.replace(",\"clear\":true", "")) && !b.doc.clear
+        let j = a.export_begin(ExportSet { kind: OUT_SVG })
+        assert !(j.o.to_str() ?? "").contains("id=\"Canvas\"")
+        a.doc.clear = false
+        let k = a.export_begin(ExportSet { kind: OUT_SVG })
+        assert (k.o.to_str() ?? "").contains("id=\"Canvas\"")
+    }
+}

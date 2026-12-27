@@ -1,0 +1,297 @@
+/// The size of the canvas: choosing one for a new drawing, and changing it later.
+namespace drawslop
+
+pub const PX_LEAST: f32 = 16.0
+pub const PX_MOST: f32 = 12000.0
+pub const UNITS: [str; 4] = ["px", "mm", "cm", "inch"]
+/// What is typed. unit: see UNITS. field: which one is being typed in, 1 width, 2 height, 3 dpi, 4 the name of a drawing. anew: the next letter replaces what is there.
+/// anchor: the part of the canvas that stays where it is, 0 to 8, row by row.
+@derive(std.Json)
+pub struct Form { w: str = "", h: str = "", dpi: str = "300", unit: u64 = 0, field: u64 = 0, anew: bool = false, anchor: u64 = 4, name: str = "" }
+pub struct Fixed { name: str, w: f32, h: f32, unit: u64, dpi: f32 }
+/// The sizes to pick from. The first is the screen of this device.
+pub fn App.fixed_sizes(a: App) -> Vec<Fixed> {
+    [
+        Fixed { name: "Screen", w: fmax(a.w, a.h), h: fmin(a.w, a.h), unit: 0, dpi: 0.0 }
+        Fixed { name: "Square", w: 2048.0, h: 2048.0, unit: 0, dpi: 0.0 }
+        Fixed { name: "4K", w: 3840.0, h: 2160.0, unit: 0, dpi: 0.0 }
+        Fixed { name: "A5", w: 148.0, h: 210.0, unit: 1, dpi: 300.0 }
+        Fixed { name: "A4", w: 210.0, h: 297.0, unit: 1, dpi: 300.0 }
+        Fixed { name: "A3", w: 297.0, h: 420.0, unit: 1, dpi: 300.0 }
+        Fixed { name: "Postcard", w: 148.0, h: 105.0, unit: 1, dpi: 300.0 }
+        Fixed { name: "Instagram post", w: 1080.0, h: 1350.0, unit: 0, dpi: 0.0 }
+        Fixed { name: "Instagram story", w: 1080.0, h: 1920.0, unit: 0, dpi: 0.0 }
+    ]
+}
+/// Pixels in one of a unit.
+pub fn unit_px(unit: u64, dpi: f32) -> f32 {
+    match unit {
+        1 => dpi / 25.4
+        2 => dpi / 2.54
+        3 => dpi
+        _ => 1.0
+    }
+}
+/// A number as a person writes it, with at most two decimals.
+pub fn show_num(v: f32) -> str {
+    let q = std.f32.round(v * 100.0).to_i64()
+    if q % 100 == 0 { return "${q / 100}" }
+    if q % 10 == 0 { return "${q / 100}.${q % 100 / 10}" }
+    "${q / 100}.${if q % 100 < 10 { "0" } else { "" }}${q % 100}"
+}
+pub fn read_num(s: str) -> f32 { (std.num.parse_f64(s.replace(",", ".")) ?? 0.0).to_f32() }
+pub fn Form.dots(f: Form) -> f32 {
+    let q = read_num(f.dpi)
+    if q > 0.0 { q } else { 0.0 }
+}
+/// The size in whole pixels.
+pub fn Form.pixels(f: Form) -> (f32, f32) {
+    let k = unit_px(f.unit, f.dots())
+    (std.f32.round(read_num(f.w) * k), std.f32.round(read_num(f.h) * k))
+}
+/// Why this size can't be, empty when it can.
+pub fn Form.wrong(f: Form) -> str {
+    let q = f.pixels()
+    if f.unit > 0 && f.dots() < 1.0 { return "Fill in the dpi" }
+    if !(q.0 >= PX_LEAST && q.1 >= PX_LEAST) { return "Too small: at least 16 pixels" }
+    if !(q.0 <= PX_MOST && q.1 <= PX_MOST) { return "Too large: at most 12000 pixels" }
+    ""
+}
+/// The same size in another unit.
+pub fn Form.in_unit(mut f: Form, unit: u64) {
+    if f.unit == unit { return }
+    if f.dots() < 1.0 { f.dpi = "300" }
+    let k = unit_px(f.unit, f.dots()) / unit_px(unit, f.dots())
+    f.w = show_num(read_num(f.w) * k)
+    f.h = show_num(read_num(f.h) * k)
+    if unit == 0 {
+        f.w = show_num(std.f32.round(read_num(f.w)))
+        f.h = show_num(std.f32.round(read_num(f.h)))
+    }
+    f.unit = unit
+}
+pub fn Form.turned(mut f: Form, wide: bool) {
+    if (read_num(f.w) < read_num(f.h)) != wide || read_num(f.w) == read_num(f.h) { return }
+    let w = f.w.clone()
+    f.w = f.h.clone()
+    f.h = move w
+}
+pub fn Form.fill(mut f: Form, q: Fixed) {
+    f.unit = q.unit
+    f.w = show_num(q.w)
+    f.h = show_num(q.h)
+    if q.dpi > 0.0 { f.dpi = show_num(q.dpi) }
+}
+/// Starts from the size of the canvas as it is.
+pub fn App.form_from_doc(mut a: App) {
+    let unit: u64 = if a.doc.dpi > 0.0 { a.form.unit } else { 0 }
+    let k = unit_px(unit, a.doc.dpi)
+    a.form = Form { w: show_num(a.doc.w / k), h: show_num(a.doc.h / k), unit: unit, dpi: if a.doc.dpi > 0.0 { show_num(a.doc.dpi) } else { "300" } }
+}
+/// The dpi to keep with a drawing: for a size in pixels it says nothing until someone wants it on paper.
+fn Form.paper_dpi(f: Form) -> f32 { if f.unit == 0 { 0.0 } else { f.dots() } }
+
+/// A character for the field that is being typed in. True when it was for one.
+pub fn App.type_form(mut a: App, c: u32) -> bool {
+    let k = a.form.field
+    if k == 0 { return false }
+    if c == 27 {
+        a.form.field = 0
+        a.typing = false
+        return true
+    }
+    if c == 13 || c == 10 {
+        // Return goes on to the next number; after the last one, and after a name, it is done.
+        if k == 1 { a.form.go_to(2) } else {
+            a.form.field = 0
+            a.typing = false
+            if k == 4 { a.home.done = true }
+        }
+        return true
+    }
+    let s = match k {
+        1 => a.form.w.clone()
+        2 => a.form.h.clone()
+        3 => a.form.dpi.clone()
+        _ => a.form.name.clone()
+    }
+    let rub = c == 8 || c == 127
+    if a.form.anew && (rub || c >= 32) { s = "" } else { if rub && s.len() > 0 { s = cut_text(s, 0, s.len() - 1) } }
+    a.form.anew = false
+    if !rub {
+        if k == 4 {
+            if c >= 32 && c < 127 && s.len() < 60 { s.push_byte(c.to_u8()) }
+            if c >= 192 && c < 256 && s.len() < 60 { s = "$s${plain(std.text.from_utf8([195, (128 + (c & 63)).to_u8()]) ?? "")}" }
+        } else {
+            let dot = c == 44 || c == 46
+            if s.len() < 8 && (c >= 48 && c <= 57 || dot && !s.contains(".")) { s.push_byte(if dot { 46 } else { c.to_u8() }) }
+        }
+    }
+    match k {
+        1 => a.form.w = move s
+        2 => a.form.h = move s
+        3 => a.form.dpi = move s
+        _ => a.form.name = move s
+    }
+    true
+}
+pub fn Form.go_to(mut f: Form, k: u64) {
+    f.field = k
+    f.anew = true
+}
+
+// ---- What it looks like
+/// A box to type in.
+pub fn App.type_box(mut a: App, id: u64, k: u64, x: f32, y: f32, w: f32, s: str) {
+    let d = a.dpi
+    let t = a.theme()
+    let h = 44.0 * d
+    let on = a.form.field == k && a.typing
+    a.box(x, y, w, h, 10.0 * d, t.field)
+    if on { a.ring(x, y, w, h, 10.0 * d, t.on) }
+    let q = s.clone()
+    while a.text_w(1, q) > w - 26.0 * d && q.len() > 1 { q = cut_text(q, 1, q.len()) }
+    let tw = a.text_w(1, q)
+    if on && a.form.anew && !q.is_empty() { a.box(x + 9.0 * d, y + 11.0 * d, tw + 6.0 * d, h - 22.0 * d, 4.0 * d, t.on.fade(0.35)) }
+    a.text(1, x + 12.0 * d, y + h * 0.5, q, t.ink)
+    if on && !a.form.anew { a.box(x + 13.0 * d + tw, y + 12.0 * d, 1.5 * d, h - 24.0 * d, 0.0, t.on) }
+    if a.tap(id, x, y, w, h) {
+        a.typing = true
+        a.form.go_to(k)
+    }
+}
+/// The numbers, the unit and which way up; the same for a new drawing and for changing one. Returns how tall it is.
+pub fn App.size_fields(mut a: App, x: f32, y: f32, w: f32) -> f32 {
+    let d = a.dpi
+    let t = a.theme()
+    let g = 10.0 * d
+    let bw = (w - g * 2.0) / 3.0
+    let words: [str; 3] = ["Width", "Height", "Dots per inch (dpi)"]
+    for i in 0..3u64 {
+        let bx = x + i.to_f32() * (bw + g)
+        a.text(3, bx + 2.0 * d, y + 8.0 * d, if i == 2 && bw < 124.0 * d { "Dpi" } else { words[i] }, t.dim)
+        let s = match i {
+            0 => a.form.w.clone()
+            1 => a.form.h.clone()
+            _ => a.form.dpi.clone()
+        }
+        a.type_box(1910 + i, i + 1, bx, y + 20.0 * d, bw, s)
+    }
+    let q = y + 74.0 * d
+    let uw = w / 4.0
+    for i in 0..4u64 { if a.btn(1914 + i, x + i.to_f32() * uw, q, uw - 5.0 * d, 44.0 * d, UNITS[i], a.form.unit == i) { a.form.in_unit(i) } }
+    let r = q + 52.0 * d
+    let fw = read_num(a.form.w)
+    let fh = read_num(a.form.h)
+    if a.btn(1918, x, r, w * 0.5 - 5.0 * d, 44.0 * d, "Portrait", fw < fh) { a.form.turned(false) }
+    if a.btn(1919, x + w * 0.5, r, w * 0.5 - 5.0 * d, 44.0 * d, "Landscape", fw > fh) { a.form.turned(true) }
+    let bad = a.form.wrong()
+    let px = a.form.pixels()
+    let say = if bad.is_empty() { "${px.0.to_i64()} x ${px.1.to_i64()} pixels" } else { bad.clone() }
+    a.text(0, x + 2.0 * d, r + 62.0 * d, say, if bad.is_empty() { t.dim } else { rgb(0xf2614a) })
+    200.0 * d
+}
+/// Where the canvas would lie: the anchored part stays in place.
+pub fn App.new_frame(a: App) -> (P, P) {
+    let q = a.form.pixels()
+    let u = (a.form.anchor % 3).to_f32() * 0.5
+    let v = (a.form.anchor / 3).to_f32() * 0.5
+    let o = pt(a.doc.x + std.f32.round((a.doc.w - q.0) * u), a.doc.y + std.f32.round((a.doc.h - q.1) * v))
+    (o, o.add(pt(q.0, q.1)))
+}
+/// Cuts the canvas or makes it larger. No stroke moves and none is thrown away: what falls outside is there again when the canvas grows.
+pub fn App.resize(mut a: App) {
+    if !a.form.wrong().is_empty() { return a.say(a.form.wrong()) }
+    let e = a.new_frame()
+    let dpi = a.form.paper_dpi()
+    let w = e.1.x - e.0.x
+    let h = e.1.y - e.0.y
+    if e.0.x == a.doc.x && e.0.y == a.doc.y && w == a.doc.w && h == a.doc.h && (dpi == a.doc.dpi || dpi == 0.0) { return }
+    a.mark()
+    let same = w == a.doc.w && h == a.doc.h
+    if !same { a.doc.side = a.doc.long() }
+    a.doc.x = e.0.x
+    a.doc.y = e.0.y
+    a.doc.w = w
+    a.doc.h = h
+    if dpi > 0.0 { a.doc.dpi = dpi }
+    a.touch()
+    a.nav_new = true
+    a.fit_view()
+}
+pub fn App.size_window(mut a: App) {
+    let d = a.dpi
+    let t = a.theme()
+    let w = 330.0 * d
+    let x = a.w - 62.0 * d - w - a.studio_w()
+    let y = 62.0 * d
+    a.panel(x, y, w, 512.0 * d)
+    let ix = x + 18.0 * d
+    let iw = w - 36.0 * d
+    if a.icon_btn(1900, I_BACKWARD, x + 30.0 * d, y + 30.0 * d, 44.0 * d, false, true) {
+        a.pop = .Canvas
+        a.typing = false
+        return
+    }
+    a.text(2, x + 58.0 * d, y + 30.0 * d, "Canvas size", t.ink)
+    let ok = a.form.wrong().is_empty()
+    if a.btn(1901, x + w - 98.0 * d, y + 8.0 * d, 86.0 * d, 44.0 * d, "Change", ok) && ok {
+        a.typing = false
+        a.resize()
+        a.pop = .None
+        return
+    }
+    let q = y + 66.0 * d + a.size_fields(ix, y + 66.0 * d, iw)
+    a.text(0, ix, q + 14.0 * d, "What stays in place", t.ink)
+    let s = 44.0 * d
+    for i in 0..9u64 {
+        let bx = ix + (i % 3).to_f32() * (s + 4.0 * d)
+        let by = q + 30.0 * d + (i / 3).to_f32() * (s + 4.0 * d)
+        a.box(bx, by, s, s, 8.0 * d, if a.form.anchor == i { t.on } else { t.field })
+        a.dot(pt(bx + s * 0.5, by + s * 0.5), 4.0 * d, if a.form.anchor == i { rgb(0xffffff) } else { t.dim })
+        if a.tap(1920 + i, bx, by, s, s) { a.form.anchor = i }
+    }
+    let tx = ix + 158.0 * d
+    for i in 0..4u64 {
+        let l: [str; 4] = ["Nothing is lost:", "paint outside the", "canvas is there when", "you make it larger."]
+        a.text(3, tx, q + 62.0 * d + i.to_f32() * 17.0 * d, l[i], t.dim)
+    }
+    // The common sizes, one tap each.
+    let z = q + 186.0 * d
+    let all = a.fixed_sizes()
+    let names: [str; 9] = ["Screen", "Square", "4K", "A5", "A4", "A3", "Postcard", "Post", "Story"]
+    let bw = iw / 5.0
+    for k in 0..5u64 {
+        let i: [u64; 5] = [0, 1, 2, 4, 5]
+        if a.btn(1930 + k, ix + k.to_f32() * bw, z, bw - 5.0 * d, 44.0 * d, names[i[k]], false) {
+            let wide = a.doc.w > a.doc.h
+            a.form.fill(all[i[k]])
+            a.form.turned(wide)
+        }
+    }
+}
+/// Once a canvas was cut, what lies outside is out of sight, as in the export. While a size is being chosen it shows.
+pub fn App.hide_outside(mut a: App) {
+    if a.doc.side <= 0.0 || a.pop == .Size { return }
+    let m = a.view()
+    let c = a.theme().desk
+    let o = a.doc.corner()
+    let e = a.doc.far()
+    let far = (a.w + a.h) * 2.0
+    let k = far * a.px()
+    let h = k * 0.5
+    a.line(m.apply(pt(o.x - k, o.y - h)), m.apply(pt(e.x + k, o.y - h)), far, c)
+    a.line(m.apply(pt(o.x - k, e.y + h)), m.apply(pt(e.x + k, e.y + h)), far, c)
+    a.line(m.apply(pt(o.x - h, o.y - k)), m.apply(pt(o.x - h, e.y + k)), far, c)
+    a.line(m.apply(pt(e.x + h, o.y - k)), m.apply(pt(e.x + h, e.y + k)), far, c)
+}
+/// The new edge, drawn on the canvas while a size is being chosen.
+pub fn App.size_outline(mut a: App) {
+    if !a.form.wrong().is_empty() { return }
+    let e = a.new_frame()
+    let m = a.view()
+    let c: [P; 4] = [m.apply(e.0), m.apply(pt(e.1.x, e.0.y)), m.apply(e.1), m.apply(pt(e.0.x, e.1.y))]
+    let on = a.theme().on
+    for i in 0..4u64 { a.line(c[i], c[(i + 1) % 4], 5.0 * a.dpi, rgb(0xffffff).fade(0.7)) }
+    for i in 0..4u64 { a.line(c[i], c[(i + 1) % 4], 2.5 * a.dpi, on) }
+}

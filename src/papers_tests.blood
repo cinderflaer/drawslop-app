@@ -1,0 +1,26 @@
+/// Paper on top: every sheet can be made, only darkens, repeats without a seam, and is off in older drawings.
+namespace drawslop
+
+test "every paper is made and meets itself at the edges" {
+    for k in 1..=PAPERS.len() {
+        let n: u64 = 96
+        let m = mill(k, n)
+        while !m.turn(37) {}
+        let sum: u64 = 0
+        let seam: f32 = 0.0
+        let near: f32 = 0.0
+        for y in 0..n {
+            for x in 0..n { sum += m.px[(y * n + x) * 4 + 1].to_u64() }
+            seam += std.f32.abs(m.px[y * n * 4 + 1].to_f32() - m.px[(y * n + n - 1) * 4 + 1].to_f32())
+            near += std.f32.abs(m.px[(y * n + 40) * 4 + 1].to_f32() - m.px[(y * n + 41) * 4 + 1].to_f32())
+        }
+        let mean = sum / (n * n)
+        assert mean > 120
+        assert mean < 253
+        assert seam < near * 3.0 + 600.0
+    }
+}
+test "older drawings have no paper on top" {
+    let f = (try std.json.decode<Doc>("{}")).ok() ?? Doc { w: 1.0 }
+    assert f.sheet.kind == 0 && f.w > 2.0
+}

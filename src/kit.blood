@@ -1,0 +1,46 @@
+/// What was in hand: the brush with all its settings, its size, the colours and the eraser. Kept in hand.json, so a new start goes on where the last one stopped.
+namespace drawslop
+
+@derive(std.Json)
+pub struct Kit {
+    v: u64 = 1, held: str = "", brush: BrushFile = BrushFile {}, col: Col = Col {}, col2: Col = Col {}
+    eraser: f32 = 30.0, erase_how: u64 = 1, two_ways: bool = false, erase_op: f32 = 1.0, light: bool = false, form: Form = Form {}, turn_snap: u64 = 0, still: bool = false
+}
+pub fn App.kit(a: App) -> Kit needs { std.sys.Fs } {
+    let g = a.bag(false)
+    // While the pen rubs out, the brush in hand is the eraser's.
+    let b = a.stow(mut g, if a.lent { a.own_brush } else { a.brush })
+    Kit { held: a.held.clone(), brush: BrushFile { presets: [Preset { name: "In hand", group: 5, b: b }], art: g.art.clone(), tips: g.tips.clone(), grains: g.grains.clone() }, col: a.col, col2: a.col2, eraser: a.eraser, erase_how: a.erase_how, two_ways: true, erase_op: a.erase_op, light: a.light, form: a.home.size.clone(), turn_snap: a.turn_snap, still: a.still }
+}
+/// Writes it when anything is different from last time.
+pub fn App.keep_kit(mut a: App) needs { std.sys.Fs } {
+    if a.data.is_empty() || a.drag != .None { return }
+    a.kit_at = a.now
+    let t = std.json.encode(a.kit())
+    if t == a.kit_was { return }
+    if (try std.sys.Fs.write_atomic("${a.data}/hand.json", t)).is_ok() { a.kit_was = move t }
+}
+pub fn App.load_kit(mut a: App) needs { std.sys.Fs } {
+    let .Some(t) = (try std.sys.Fs.read_text("${a.data}/hand.json")).ok() else { return }
+    let .Some(k) = (try std.json.decode<Kit>(t)).ok() else { return }
+    if k.brush.presets.len() == 1 {
+        let l = a.unstow(k.brush.art, k.brush.tips, k.brush.grains)
+        let b = l.fix(k.brush.presets[0].b)
+        b.size = clampf(b.size, 0.5, SIZE_MAX)
+        b.opacity = clampf(b.opacity, 0.02, 1.0)
+        a.brush = b
+        a.held = k.held.clone()
+        if a.brush_at(k.held) is .Some(i) { a.preset = i }
+    }
+    a.col2 = k.col2
+    let c = k.col
+    a.col = c
+    a.set_col(c)
+    a.eraser = clampf(k.eraser, 0.5, SIZE_MAX)
+    a.erase_how = if k.erase_how < 4 && k.two_ways { k.erase_how } else { 1 }
+    a.erase_op = clampf(k.erase_op, 0.02, 1.0)
+    a.light = k.light
+    a.home.size = k.form.clone()
+    a.still = k.still
+    a.turn_snap = if k.turn_snap == 45 || k.turn_snap == 90 { k.turn_snap } else { 0 }
+}

@@ -1,0 +1,63 @@
+namespace drawslop
+
+// Fingers on the page. The system tells of them one after the other, often several places of the first before any of the second, though they
+// moved at the same moment. What two fingers mean can only be told once all of them have been heard.
+
+/// A finger that lifts among others that still move in the same breath: their moves go first, or the last bit of the way would be measured with one finger.
+pub fn moves_first(mut v: Vec<Ev>, n: u64) {
+    let late: Vec<Ev> = []
+    let to: u64 = 0
+    for i in 0..n {
+        let e = v[i]
+        if e.dev == 2 && e.kind == 3 { late.push(e) } else {
+            if e.dev != 2 || e.kind != 2 {
+                for q in late {
+                    v[to] = q
+                    to += 1
+                }
+                late.clear()
+            }
+            v[to] = e
+            to += 1
+        }
+    }
+    for q in late {
+        v[to] = q
+        to += 1
+    }
+}
+/// Whether more moves of fingers follow before one comes down or lifts: only the last of them shows where they all are.
+pub fn more_moves(v: Vec<Ev>, from: u64, n: u64) -> bool {
+    for i in from..n { if v[i].dev == 2 { return v[i].kind == 2 } }
+    false
+}
+/// How long ago something was that has a time of its own, in ms. While the app was busy its own clock stood still: the times of the touches did not.
+pub fn since(at: u32, seen: f32, e: Ev, now: f32) -> f32 { if at > 0 && e.t >= at { (e.t - at).to_f32() } else { now - seen } }
+
+const HAND_LAY: f32 = 500.0
+const PAIR_MS: f32 = 200.0
+/// Two fingers that come down beside a hand that has been lying still: they are the ones that mean something, the hand is left out until it lifts.
+pub fn App.leave_hand(mut a: App, e: Ev) {
+    if a.touches.len() != 3 || a.gest_moved { return }
+    let (h, u) = (a.touches[0], a.touches[1])
+    if since(h.t, h.seen, e, a.now) - since(u.t, u.seen, e, a.now) < HAND_LAY || since(u.t, u.seen, e, a.now) > PAIR_MS { return }
+    if h.at.dist(h.first) > 9.0 * a.dpi { return }
+    a.touches.retain { q => q.id != h.id }
+    a.gest = 2
+    a.gest_t = u.seen
+    a.gest_at = u.t
+}
+/// Right after the pen a finger is taken for the hand and passed over. When it turns out to be the first of two that came together, it counts after all.
+pub fn App.call_back(mut a: App, e: Ev) {
+    if a.early is .Some(q) { if a.touches.is_empty() && q.id != e.id && since(q.t, q.seen, e, a.now) < PAIR_MS {
+        a.touches.push(q)
+        a.gest = 1
+        a.gest_t = q.seen
+        a.gest_at = q.t
+        a.gest_moved = false
+        a.was_pan = a.pan
+        a.was_zoom = a.zoom
+        a.was_rot = a.rot
+    } }
+    a.early = .None
+}

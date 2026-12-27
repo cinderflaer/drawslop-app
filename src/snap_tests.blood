@@ -1,0 +1,41 @@
+namespace drawslop
+
+priv fn round_at(g: f32, r: f32) -> P { pt(600.0 + std.f32.cos(g) * r, 500.0 + std.f32.sin(g) * r) }
+test "a held circle stays a circle with full smoothing, and can be pulled larger before the pen lifts" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = App {}
+        a.presets = presets()
+        a.w = 1200.0
+        a.h = 800.0
+        a.font = Vec.filled(380, Glyph {})
+        a.sync_dirty()
+        a.reset()
+        a.fit_view()
+        a.brush = Brush { size: 10.0, min_size: 1.0, smooth: 1.0 }
+        for i in 0..=60u64 {
+            let p = a.screen(round_at(i.to_f32() / 60.0 * 6.3, 150.0))
+            let _ = a.event(Ev { kind: if i == 0 { 1 } else { 2 }, x: p.x, y: p.y, p: 0.5, dev: 1, id: 7, t: i.to_u32() * 8 + 10 })
+        }
+        let q = quick_shape(a.held_line(), a.px() * a.dpi) ?? Path {}
+        assert q.closed && q.a.len() == 4
+        a.snap_to(q)
+        let p = a.screen(round_at(0.017, 225.0))
+        let _ = a.event(Ev { kind: 2, x: p.x, y: p.y, p: 0.5, dev: 1, id: 7, t: 700 })
+        let _ = a.event(Ev { kind: 3, x: p.x, y: p.y, dev: 1, id: 7, t: 710 })
+        let id = a.doc.layers[0].items[0]
+        let wide = a.pool[id].hi.x - a.pool[id].lo.x
+        let high = a.pool[id].hi.y - a.pool[id].lo.y
+        assert a.pool[id].sh.paths[0].closed && std.f32.abs(wide - high) < 2.0 && wide > 420.0 && wide < 470.0
+    }
+}
+test "a fast start with full smoothing has no hook" {
+    let k = Ink {}
+    let b = Brush { size: 10.0, min_size: 1.0, smooth: 1.0 }
+    k.begin(Raw { p: pt(0.0, 0.0), w: 0.5, t: 10.0 }, b, true)
+    for i in 1..60u64 {
+        let u = i.to_f32() * 8.0
+        k.add(Raw { p: pt(u, u * u * 0.002), w: 0.5, t: 10.0 + i.to_f32() * 8.0 }, b, true, 0.0, 1.0)
+    }
+    k.finish(b)
+    for j in 2..k.pts.len() { assert k.pts[j].p.sub(k.pts[j - 1].p).unit().dot(k.pts[j - 1].p.sub(k.pts[j - 2].p).unit()) > 0.9 }
+}

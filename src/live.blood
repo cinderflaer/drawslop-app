@@ -1,0 +1,447 @@
+/// The dab stroke under the pen. Ink that can't change any more is worked out once: what a frame costs is what is new in it, however long
+/// the stroke is and however many mirror images it has. The dabs come out exactly as spine() and lay() would lay them over the whole stroke.
+namespace drawslop
+
+/// One mirror image of the stroke under the pen.
+pub struct LiveRun {
+    // Points of the line that are there for good, from the last finished one on, and how far they reach
+    raw: Vec<R> = [], len: f32 = 0.0, last: P = P {}, has: bool = false, wide: f32 = 0.0
+    // Finished ones, as far as dabs still have to be laid between them, and the strength of the last one before the ease back
+    r: Vec<R> = [], fix: u64 = 0, af: f32 = 0.0
+    rolls: [Roll; 2] = [Roll {}, Roll {}], sure: [u64; 2] = [0, 0], lo: [P; 2] = [P {}, P {}], hi: [P; 2] = [P {}, P {}]
+    // Water: how many points of the line are gone from r, and whether r[0] has had its piece already
+    gone: u64 = 0, had: bool = false
+    // How much the dabs come to, as Roll counts it, with those at the end
+    area: [f32; 2] = [0.0, 0.0]
+}
+pub struct LiveRuns { on: bool = false, fed: u64 = 0, t0: f32 = 0.0, seed: f32 = 0.0, size: f32 = 0.0, how: f32 = 0.0, preset: u64 = 0, sym: u64 = 0, sym_n: f32 = 0.0, grid: f32 = 0.0, one: Vec<LiveRun> = [] }
+
+/// Which strokes can be gone on with. Not those that look different all along as they get longer.
+pub fn can_run(b: Brush, art: Vec<Art>) -> bool {
+    if b.cut is .Some(_) { return false }
+    match b.mode {
+        4 | 5 | 7 => true
+        0 => !(b.look.mat == 4 || b.look.mat == 7 || b.look.mat == 9 && !b.look.print || b.look.mat == 15 || b.look.mat == 17 || b.look.fade == 1)
+        1 => !has_own(b, art)
+        _ => false
+    }
+}
+
+/// Adds a point to the line, with the steps a lean needs. False when it lies on the one before.
+priv fn grow(mut o: Vec<R>, mut len: f32, mut last: P, mut has: bool, q: S, b: Brush, gap: f32) {
+    if has {
+        let e = q.p.dist(last)
+        last = q.p
+        if e < 0.0005 { return }
+        len += e
+    }
+    last = q.p
+    let f = if q.f < 0.0 { clampf(q.w, 0.0, 1.0) } else { std.f32.pow(clampf(q.f, 0.0, 1.0), b.curve) }
+    let z = R { p: q.p, h: q.w, s: len, a: f, f: f, t: q.t, v: q.v, g: q.g }
+    if has && o.len() > 0 {
+        let a = o[o.len() - 1]
+        if gap > 0.0 {
+            // Tapers bend a straight line, so that needs points.
+            let m = clampf(std.f32.ceil((z.s - a.s) / gap), 1.0, 400.0).to_u64()
+            for j in 1..m { lean_to(mut o, between_r(a, z, j.to_f32() / m.to_f32()), b) }
+        }
+    }
+    has = true
+    lean_to(mut o, z, b)
+}
+priv fn lean_to(mut o: Vec<R>, z: R, b: Brush) {
+    if b.lead > 0.0 && o.len() > 0 {
+        let a = o[o.len() - 1]
+        let m = clampf(std.f32.ceil(a.t.dist(z.t) / 0.02), 1.0, 100.0).to_u64()
+        for j in 1..m { o.push(between_r(a, z, j.to_f32() / m.to_f32())) }
+    }
+    o.push(z)
+}
+priv fn between_r(a: R, z: R, t: f32) -> R { R { p: a.p.mix(z.p, t), h: mixf(a.h, z.h, t), s: mixf(a.s, z.s, t), a: mixf(a.a, z.a, t), f: mixf(a.f, z.f, t), t: a.t.mix(z.t, t), v: mixf(a.v, z.v, t), g: mixf(a.g, z.g, t) } }
+
+/// What came of the line this time: `k.r` holds what is needed of it, the first `fixed` of that for good, up to `safe` along it.
+@derive(Copy)
+pub struct Lined { n: u64 = 0, fixed: u64 = 0, safe: f32 = -1.0, ends: f32 = 0.0, dot: bool = false }
+/// Goes on with the line itself, as spine() makes it.
+pub fn LiveRun.line(mut k: LiveRun, sure: [S], tail: [S], b: Brush) -> Lined {
+    let ti = b.taper_in * b.size * 2.0
+    let to = b.taper_out * b.size * 2.0
+    let gap = if ti + to > 0.0 { b.size * 0.2 } else { 0.0 }
+    for q in sure {
+        grow(mut k.raw, mut k.len, mut k.last, mut k.has, q, b, gap)
+        k.wide = fmax(k.wide, q.w)
+    }
+    let set = k.raw.len()
+    let z = k.raw.clone()
+    let len = k.len
+    let wide = k.wide
+    {
+        let last = k.last
+        let has = k.has
+        for q in tail {
+            grow(mut z, mut len, mut last, mut has, q, b, gap)
+            wide = fmax(wide, q.w)
+        }
+    }
+    let n = z.len()
+    if n == 0 { return Lined {} }
+    // The pen is still coming down on the first few points; a wet brush lands round and full.
+    let down = true
+    if b.mode == MODE_WATER && k.fix == 0 && n > 1 {
+        let half = b.size * 0.5
+        let i: u64 = 0
+        while i + 1 < n && z[i].s < half * 0.8 { i += 1 }
+        down = i + 1 < set && z[i].s >= half * 0.8
+        for j in 0..i { if z[j].h < z[i].h {
+            z[j].h = z[i].h
+            z[j].f = z[i].f
+            z[j].a = z[i].a
+        } }
+    }
+    // From here on as in spine(). z[0] is finished already when there is anything before.
+    let from: u64 = if k.fix > 0 { 1 } else { 0 }
+    let squeeze = if ti + to > len * 0.9 && ti + to > 0.0 { len * 0.9 / (ti + to) } else { 1.0 }
+    let point = clampf((len / fmax(wide * b.size, 0.01) - 0.4) / 1.6, 0.0, 1.0)
+    point = point * point * (3.0 - 2.0 * point)
+    let ribbon = b.mode == MODE_RIBBON
+    if ribbon && point <= 0.0 && ti + to > 0.0 && n > 1 && k.fix == 0 {
+        // Only the tremor of a tap so far: a dot.
+        let d = z[0]
+        for q in z { if q.h >= wide {
+            d = q
+            break
+        } }
+        k.r = [R { s: 0.0, h: fmax(half_of(b, pt(1.0, 0.0), d.h), 0.02 * fmin(b.unit(), 1.0)), d: pt(1.0, 0.0), a: mixf(1.0, d.a, b.press_op), ..d }]
+        return Lined { n: 1, dot: true }
+    }
+    let press = if b.mode != MODE_DAB && b.look.prints() { fmax(b.press_op, b.look.grit) } else { b.press_op }
+    let tin = ti * squeeze
+    let tout = to * squeeze
+    for j in from..n {
+        let prev = if j > 0 { z[j - 1].p } else { z[j].p }
+        let next = if j + 1 < n { z[j + 1].p } else { z[j].p }
+        let d = next.sub(z[j].p).unit().add(z[j].p.sub(prev).unit()).unit()
+        if d.len() < 0.5 { d = if j > 0 { z[j - 1].d } else { pt(1.0, 0.0) } }
+        let h = half_of(b, d, z[j].h)
+        let s = z[j].s
+        if tin > 0.0 && s < tin { h *= mixf(1.0, std.f32.sin(s / tin * 1.5708), point) }
+        if tout > 0.0 && len - s < tout { h *= mixf(1.0, std.f32.sin((len - s) / tout * 1.5708), point) }
+        if b.wobble > 0.0 {
+            let x = s / fmax(b.size, if b.at > 0.0 { 0.01 } else { 1.0 }) * 1.6
+            let i = std.f32.floor(x)
+            let f = x - i
+            h *= 1.0 - b.wobble * mixf(rand01(i.to_u64()), rand01(i.to_u64() + 1), f * f * (3.0 - 2.0 * f))
+        }
+        z[j].d = d
+        z[j].h = fmax(h, 0.02 * fmin(b.unit(), 1.0))
+        z[j].a = mixf(1.0, z[j].a, press)
+    }
+    // How many of these stay as they are: the next point is there for good, and nothing further on reaches back this far.
+    let ends = z[n - 1].s
+    let done = from
+    let ready = down && ti + to <= 0.0 || down && (k.len * 0.9 > ti + to && k.len > b.size * 8.0 * fmax(wide, 1.0))
+    let ease = fmax(b.size * 0.35, 0.01)
+    let back = if press > 0.0 { ease * 18.0 } else { 0.0 }
+    // The lead of a pencil is turned at both ends of the line, see lead_over().
+    let laid = ribbon && b.lead > 0.0
+    let most = n
+    if laid {
+        let far = false
+        for j in 1..set { if z[j].p.dist(z[0].p) > z[0].h * 0.5 { far = true } }
+        if k.fix == 0 && !far { ready = false }
+        most = 0
+        for i in 1..n { if z[n - 1 - i].p.dist(z[n - 1].p) > z[n - 1].h * 0.5 {
+            most = n - i
+            break
+        } }
+    }
+    while ready && done < most && done + 1 < set && ends - z[done].s >= back && k.len - z[done].s >= to { done += 1 }
+    let af = k.af
+    if press > 0.0 && k.fix + n - from > 2 {
+        let was = if from > 0 { z[0].a } else { 0.0 }
+        if from > 0 { z[0].a = k.af }
+        for j in 1..n { z[j].a = mixf(z[j - 1].a, z[j].a, 1.0 - std.f32.exp((z[j - 1].s - z[j].s) / ease)) }
+        if done > 0 { af = z[done - 1].a }
+        for j in 1..n {
+            let i = n - 1 - j
+            z[i].a = mixf(z[i + 1].a, z[i].a, 1.0 - std.f32.exp((z[i].s - z[i + 1].s) / ease))
+        }
+        if from > 0 { z[0].a = was }
+    }
+    // What the next time starts from: the last finished point, and those that are there but not finished.
+    if done > from {
+        k.fix += done - from
+        let q: Vec<R> = [k.raw[done - 1]]
+        q[0].d = z[done - 1].d
+        for j in done..set { q.push(k.raw[j]) }
+        k.raw = move q
+        k.af = af
+    }
+    if laid { lead_bit(mut z, b, from, k.fix == done - from) }
+    // The line as far as it is needed: what was finished before, and all that is new.
+    for j in from..n { k.r.push(z[j]) }
+    // A dab near the end of what is finished may still look a little ahead; and the first few points say which way the stroke sets off.
+    let to_s = if done > 0 { z[done - 1].s } else { 0.0 }
+    Lined { n: n, fixed: k.r.len() - (n - done), safe: if done > 0 && to_s > b.size * 0.08 + 6.0 * b.unit() { to_s - b.unit() } else { -1.0 }, ends: ends }
+}
+/// Half the width of the line where it runs along `d`: a tip that isn't round is seen from the side.
+priv fn half_of(b: Brush, d: P, w: f32) -> f32 {
+    let h = b.size * 0.5 * w
+    if b.mode == MODE_DAB || b.mode == MODE_STAMP || b.round >= 0.995 { return h }
+    let cs = std.f32.cos(b.angle)
+    let sn = std.f32.sin(b.angle)
+    let along = d.x * cs + d.y * sn
+    let across = d.y * cs - d.x * sn
+    h * std.f32.sqrt(across * across + along * along * b.round * b.round)
+}
+/// lead_over() for the points from `from` on; `first` when these are the first of the line.
+priv fn lead_bit(mut r: Vec<R>, b: Brush, from: u64, first: bool) {
+    let n = r.len()
+    if first { for k in 1..n { if r[k].p.dist(r[0].p) > r[0].h * 0.5 {
+        for j in 0..k { if r[j].p.dist(r[0].p) < r[0].h * 0.1 { r[j].d = r[k].p.sub(r[0].p).unit() } }
+        break
+    } } }
+    for i in 1..n {
+        let k = n - 1 - i
+        if r[k].p.dist(r[n - 1].p) > r[n - 1].h * 0.5 {
+            for j in k + 1..n { if r[j].p.dist(r[n - 1].p) < r[n - 1].h * 0.1 { r[j].d = r[n - 1].p.sub(r[k].p).unit() } }
+            break
+        }
+    }
+    for k in from..n {
+        let q = b.side(r[k].t)
+        if q.long <= 1.001 { continue }
+        r[k].small = r[k].h
+        r[k].big = r[k].h * q.long
+        r[k].way = q.way
+        r[k].pale = 1.0 - q.push
+        r[k].h = r[k].side(r[k].d).dot(r[k].d.perp())
+        r[k].p = r[k].p.add(q.way.mul(r[k].big - r[k].small))
+        r[k].a = r[k].a * q.push * (0.55 + 0.45 * q.tone)
+    }
+}
+/// Goes on with one image: `sure` is new ink that stays, `tail` what may still change. What is to be drawn comes in `out`, one mesh for each
+/// tip, from corner or dab `sure` of that tip on; the only segment of each says how many of them stay. The boxes in `k` are of those that do.
+pub fn LiveRun.go(mut k: LiveRun, sure: [S], tail: [S], b: Brush, id: u32, seed: u64, art: Vec<Art>) -> [Mesh; 2] {
+    let q = k.line(sure, tail, b)
+    let out: [Mesh; 2] = [Mesh {}, Mesh {}]
+    if q.n == 0 { return out }
+    if b.mode == MODE_RIBBON {
+        k.ribbon_on(mut out[0], q, b, id)
+        return out
+    }
+    let two = if b.mode == MODE_DAB && b.dab.dual > 0 && b.dab.tool != 1 && b.dab.tool != 2 { 2u64 } else { 1u64 }
+    let tris = if b.mode == MODE_STAMP { stamp_art(b, art) } else { [] }
+    for i in 0..two {
+        if q.safe > 0.0 {
+            lay_part(mut out[i], k.r, b, id, seed, i, mut k.rolls[i], q.safe, tris)
+            grow_box(mut k.lo[i], mut k.hi[i], out[i].v, k.sure[i] == 0, b.mode == MODE_DAB)
+        }
+        let keep = out[i].v.len()
+        let w = k.rolls[i]
+        lay_part(mut out[i], k.r, b, id, seed, i, mut w, q.ends, tris)
+        k.area[i] = w.area
+        out[i].segs.push(Seg { kind: K_DAB, start: 0, count: keep })
+    }
+    // Lets go of what no dab needs any more.
+    let cut = if k.rolls[0].on { k.rolls[0].k } else { 0 }
+    if two > 1 { cut = if k.rolls[1].on { if k.rolls[1].k < cut { k.rolls[1].k } else { cut } } else { 0 } }
+    k.keep_from(cut, q.fixed)
+    if cut > 0 { for i in 0..two { k.rolls[i].k -= cut } }
+    out
+}
+/// Live oil: one band. `step`: how far apart the places are where its colours are kept, `reach`: how far along those go already; what lies
+/// beyond has the last of them for now.
+pub fn LiveRun.oil_on(mut k: LiveRun, sure: [S], tail: [S], b: Brush, id: u32, step: f32, reach: f32) -> Mesh {
+    let q = k.line(sure, tail, b)
+    let m = Mesh {}
+    let n = k.r.len()
+    if q.n == 0 || n == 0 { return m }
+    let span = step * (OIL_SPAN - 1).to_f32()
+    let v: Vec<Vtx> = []
+    for e in k.r { v.push(Vtx { x: e.p.x, y: e.p.y, u: e.s, a: oil_cover(b, e.f, e.s), w: fmax(e.h, 0.05), t: fmin(e.s, reach) / span, s: id }) }
+    // The round start.
+    if k.sure[0] == 0 {
+        let e = k.r[0]
+        oil_band(mut m, e.p.add(e.d.mul(0.0 - e.h)), e.d.perp().mul(e.h), Vtx { u: e.s - e.h, t: -1.0, ..v[0] }, e.p, e.d.perp().mul(e.h), Vtx { t: 0.0, ..v[0] })
+    }
+    let keep: u64 = 0
+    let at: u64 = 0
+    for j in 0..n - 1 {
+        oil_slab(mut m, k.r[j], v[j], k.r[j + 1], v[j + 1], if j + 2 < n { k.r[j + 2].p } else { k.r[j + 1].p })
+        // A piece stays when both its ends do, the turn after it is known, and its colours are there.
+        if j + 1 < q.fixed && j + 2 < n && at == j && k.r[j + 1].s <= reach {
+            keep = m.v.len()
+            at = j + 1
+        }
+    }
+    if keep > 0 { grow_box(mut k.lo[0], mut k.hi[0], m.v[..keep], k.sure[0] == 0, false) }
+    let e = k.r[n - 1]
+    oil_band(mut m, e.p, e.d.perp().mul(e.h), Vtx { t: 4.0, ..v[n - 1] }, e.p.add(e.d.mul(e.h)), e.d.perp().mul(e.h), Vtx { u: e.s + e.h, t: 5.0, ..v[n - 1] })
+    m.segs.push(Seg { kind: K_STAMP, start: 0, count: keep })
+    k.keep_from(at, q.fixed)
+    m
+}
+/// Live water: the outline as small rings, see wet_mesh(). Those of points that stay come first.
+pub fn LiveRun.wet_on(mut k: LiveRun, sure: [S], tail: [S], b: Brush, id: u32) -> Mesh {
+    let q = k.line(sure, tail, b)
+    let m = Mesh {}
+    let n = k.r.len()
+    if q.n == 0 || n == 0 { return m }
+    let from: u64 = if k.had { 1 } else { 0 }
+    let keep: u64 = 0
+    let at = from
+    for j in from..n {
+        wet_spot(mut m, k.r[if j > 0 { j - 1 } else { 0 }], k.r[j], k.r[if j + 1 < n { j + 1 } else { j }], j > 0, j + 1 < n, id)
+        // A point has its piece for good when the one after it stays as well.
+        if at == j && j + 1 < q.fixed {
+            at = j + 1
+            keep = m.v.len()
+        }
+    }
+    // Where the points that stay reach, with the brush around them.
+    for j in from..at {
+        let e = k.r[j]
+        let z = k.r[j + 1]
+        let lo = pt(fmin(e.p.x - e.h, z.p.x - z.h), fmin(e.p.y - e.h, z.p.y - z.h))
+        let hi = pt(fmax(e.p.x + e.h, z.p.x + z.h), fmax(e.p.y + e.h, z.p.y + z.h))
+        let new = !k.had && j == from
+        k.lo[0] = if new { lo } else { pt(fmin(k.lo[0].x, lo.x), fmin(k.lo[0].y, lo.y)) }
+        k.hi[0] = if new { hi } else { pt(fmax(k.hi[0].x, hi.x), fmax(k.hi[0].y, hi.y)) }
+    }
+    let lo = if at > from || k.had { k.lo[0] } else { pt(1.0e9, 1.0e9) }
+    let hi = if at > from || k.had { k.hi[0] } else { pt(-1.0e9, -1.0e9) }
+    for j in at..n {
+        let e = k.r[j]
+        lo = pt(fmin(lo.x, e.p.x - e.h), fmin(lo.y, e.p.y - e.h))
+        hi = pt(fmax(hi.x, e.p.x + e.h), fmax(hi.y, e.p.y + e.h))
+    }
+    m.segs.push(Seg { kind: K_FILL, start: 0, count: keep })
+    let c0 = m.v.len()
+    wet_cover(mut m, lo, hi, id)
+    m.segs.push(Seg { kind: K_COVER, start: c0, count: 6 })
+    if at > from {
+        k.keep_from(at - 1, q.fixed)
+        k.had = true
+    } else { k.keep_from(0, q.fixed) }
+    m
+}
+priv fn LiveRun.wet_two(mut k: LiveRun, sure: [S], tail: [S], b: Brush, id: u32) -> [Mesh; 2] {
+    let m = k.wet_on(sure, tail, b, id)
+    let out: [Mesh; 2] = [Mesh {}, Mesh {}]
+    if m.segs.len() < 2 { return out }
+    let c0 = m.segs[1].start
+    for i in c0..c0 + 6 { out[1].v.push(m.v[i]) }
+    out[1].segs.push(Seg { kind: K_COVER })
+    out[0].segs.push(m.segs[0])
+    m.v.truncate(c0)
+    out[0].v = move m.v
+    out
+}
+/// Of the line only the points from `from` to `to` are kept.
+pub fn LiveRun.keep_from(mut k: LiveRun, from: u64, to: u64) {
+    if from == 0 {
+        k.r.truncate(to)
+        return
+    }
+    let q: Vec<R> = []
+    for j in from..to { q.push(k.r[j]) }
+    k.r = move q
+}
+/// The pieces of a ribbon in the order they are drawn by the pen; the host turns them round, so the newest lies on top.
+priv fn LiveRun.ribbon_on(mut k: LiveRun, mut m: Mesh, q: Lined, b: Brush, id: u32) {
+    let fine = b.at > 0.0
+    let n = k.r.len()
+    if n == 1 {
+        cap(mut m, R { d: pt(1.0, 0.0), ..k.r[0] }, pt(1.0, 0.0), 0.0, id, true, 1.0, fine)
+        m.segs.push(Seg { kind: K_RIBBON })
+        if q.dot || q.fixed == 0 { k.r.clear() }
+        return
+    }
+    let flat = b.round < 0.6
+    // Pieces between two finished points stay. The first of those also has the round end the line begins with.
+    if q.fixed > 1 {
+        if k.sure[0] == 0 && !flat { cap(mut m, k.r[0], k.r[0].d.mul(-1.0), q.ends, id, false, -1.0, fine) }
+        for j in 0..q.fixed - 1 { ribbon_piece(mut m, k.r[j], k.r[j + 1], q.ends, b, id) }
+        ribbon_ends(mut m.v, b, 0)
+        grow_box(mut k.lo[0], mut k.hi[0], m.v, k.sure[0] == 0, false)
+    }
+    let keep = m.v.len()
+    if !flat {
+        if k.sure[0] + keep == 0 { cap(mut m, k.r[0], k.r[0].d.mul(-1.0), q.ends, id, false, -1.0, fine) }
+        cap(mut m, k.r[n - 1], k.r[n - 1].d, q.ends, id, false, 1.0, fine)
+    }
+    for j in (if q.fixed > 1 { q.fixed - 1 } else { 0 })..n - 1 { ribbon_piece(mut m, k.r[j], k.r[j + 1], q.ends, b, id) }
+    ribbon_ends(mut m.v, b, keep)
+    m.segs.push(Seg { kind: K_RIBBON, start: 0, count: keep })
+    k.keep_from(if q.fixed > 1 { q.fixed - 1 } else { 0 }, q.fixed)
+}
+priv fn lay_part(mut m: Mesh, r: [R], b: Brush, id: u32, seed: u64, i: u64, mut w: Roll, end: f32, tris: [P]) {
+    if b.mode == MODE_STAMP { return stamps_on(mut m, r, b, id, seed, tris, mut w, end) }
+    let t = if i > 0 { b.dab.second } else { b.dab.main }
+    let kind = if i > 0 { K_DUAL } else { if b.dab.tool == 1 || b.dab.tool == 2 { K_MIX } else { K_DAB } }
+    let row = if i > 0 { id + 2 } else { id }
+    if b.dab.ps is .Some(p) { lay_ps_on(mut m, r, b, t, p, if i > 0 { p.b } else { p.a }, row, seed, kind, mut w, end) } else { lay_on(mut m, r, b, t, row, seed, kind, mut w, end) }
+}
+priv fn grow_box(mut lo: P, mut hi: P, v: [Vtx], new: bool, dabs: bool) {
+    if v.len() == 0 { return }
+    let e = seg_box(v, Seg { kind: if dabs { K_DAB } else { K_STAMP }, start: 0, count: v.len() })
+    lo = if new { e.0 } else { pt(fmin(lo.x, e.0.x), fmin(lo.y, e.0.y)) }
+    hi = if new { e.1 } else { pt(fmax(hi.x, e.1.x), fmax(hi.y, e.1.y)) }
+}
+/// Works out the stroke under the pen and hands the new dabs to the host; what there is to draw comes in a.live_runs.
+pub fn App.live_go(mut a: App, b: Brush, slot: u64) needs { Host } {
+    let ms = a.mirrors()
+    let oil = b.mode == MODE_OIL
+    // When its colours are kept further apart, each has another place in the picture.
+    let grid: f32 = 0.0
+    if oil { for c in a.carry { grid += c.step } }
+    let g = a.runs.on && a.runs.grid == grid && a.runs.t0 == a.ink.t0 && a.runs.seed == a.next_seed && a.runs.size == b.size && a.runs.how == b.opacity && a.runs.preset == a.preset && a.runs.sym == a.sym && a.runs.sym_n == a.sym_n && a.runs.one.len() == ms.len() && a.runs.fed <= a.ink.pts.len() && a.hot == 0
+    if !g {
+        a.runs = LiveRuns { on: true, t0: a.ink.t0, seed: a.next_seed, size: b.size, how: b.opacity, preset: a.preset, sym: a.sym, sym_n: a.sym_n, grid: grid }
+        for _ in ms { a.runs.one.push(LiveRun {}) }
+    }
+    // The first point still settles while it is alone.
+    let from = a.runs.fed
+    let upto = if a.ink.pts.len() > 1 { a.ink.pts.len() } else { 0 }
+    let end = if upto > 0 { a.ink.shown_past(a.brush, a.now) } else { a.ink.shown(a.brush, a.now) }
+    let row = slot.to_u32()
+    if b.dab.wet + b.dab.burnt > 0.0 { row = row | 0x80000000 }
+    if b.dab.ps is .Some(p) { if p.wetedge { row = row | 0x80000000 } }
+    if b.dab.stroke_blend() > 0 { row = row | 0x40000000 }
+    let mix = b.dab.tool == 1 || b.dab.tool == 2
+    if mix || b.mode != MODE_DAB { row = slot.to_u32() }
+    if b.mode != MODE_DAB && a.wiping() { row = row | 0x40000000 }
+    let top = if a.inside_now() && !mix && b.mode == MODE_DAB { row | 0x40000000 } else { row }
+    let seed = (a.next_seed * 1000.0).to_u64()
+    for i in 0..ms.len() {
+        let m = ms[i]
+        let s: Vec<S> = []
+        for j in from..upto { s.push(S { p: m.apply(a.ink.pts[j].p), t: m.aim(a.ink.pts[j].t), ..a.ink.pts[j] }) }
+        let t: Vec<S> = []
+        for q in end { t.push(S { p: m.apply(q.p), t: m.aim(q.t), ..q }) }
+        if oil { row = oil_live_row(i).to_u32() }
+        let v = if b.mode == MODE_WATER { a.runs.one[i].wet_two(s, t, b, slot.to_u32()) } else { if oil { [a.runs.one[i].oil_on(s, t, b, row, if i < a.carry.len() { a.carry[i].step } else { 1.0 }, a.oil_reach(i)), Mesh {}] } else { a.runs.one[i].go(s, t, b, slot.to_u32(), seed, a.art) } }
+        for j in 0..(if b.mode == MODE_WATER || b.mode == MODE_DAB && b.dab.dual > 0 && !mix { 2u64 } else { 1u64 }) {
+            let base = a.runs.one[i].sure[j]
+            if v[j].segs.len() == 0 { continue }
+            let keep = v[j].segs[0].count
+            let at = i * 2 + j
+            Host.run(at.to_u32(), base.to_u32(), v[j].v)
+            a.runs.one[i].sure[j] = base + keep
+            let all = base + v[j].v.len()
+            if all == 0 { continue }
+            if b.mode == MODE_WATER {
+                // The cover is as large as all of the outline.
+                let e = v[1].v
+                a.live_runs.push(GDraw { kind: if j > 0 { K_COVER } else { K_FILL }, count: all.to_u32(), src: 1, ver: (at + 1).to_u32(), x0: e[0].x, y0: e[0].y, x1: e[2].x, y1: e[2].y })
+                continue
+            }
+            let lo = a.runs.one[i].lo[j]
+            let hi = a.runs.one[i].hi[j]
+            grow_box(mut lo, mut hi, v[j].v[keep..], base + keep == 0, b.mode == MODE_DAB)
+            a.live_runs.push(GDraw { kind: if b.mode == MODE_RIBBON { K_RIBBON } else { if b.mode == MODE_STAMP || oil { K_STAMP } else { if j > 0 { K_DUAL } else { if mix { K_MIX } else { K_DAB } } } }, count: all.to_u32(), src: 1, row: if j > 0 || oil { row } else { top }, cost: if b.under { 1 } else { 0 }, ver: (at + 1).to_u32(), x0: lo.x, y0: lo.y, x1: hi.x, y1: hi.y })
+        }
+    }
+    a.runs.fed = upto
+}

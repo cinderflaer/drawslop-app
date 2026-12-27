@@ -1,0 +1,543 @@
+/// Paint as it runs, for a PDF: a mesh of small squares whose corners have a value each, with everything between them flowing over, so there
+/// are no steps to see at any size. Squares are small where there is detail and large where there is none, by how far they are off.
+/// A crisp edge is no mesh but an outline: the paint on its high side is a second mesh, seen only inside that outline.
+namespace drawslop
+
+/// Steps of an outline to a pixel, and with that what one step of the file is.
+pub const LINE_M: f32 = 4.0
+const LINE_K: f64 = 0.03125
+/// Pixels to a canvas unit in the picture that is measured, and with that the finest step a corner can lie on.
+pub const MESH_K: u64 = 8
+/// Corners along one side of a patch, less one. A patch is so many squares wide and high.
+const SIDE: u64 = 4
+/// The widest patch and the narrowest, in pixels. TILE_WIDE is a whole number of the widest.
+const PATCH: u64 = 256
+const PATCH_LEAST: u64 = 8
+/// How far from an edge its two sides are kept apart, in pixels.
+const APART: u64 = 20
+/// How far an outline goes on past its square, so that the pieces of one edge lie over each other.
+const PAST: u64 = 4
+
+/// One kind of paint in a square: the mesh under everything, the mesh over it and the outline that one is seen in, all packed. Or `even`, plain
+/// outlines in even colours (even.blood). Outlines are counted from `x`, `y` in steps of LINE_K.
+pub struct Skin { x: f32 = 0.0, y: f32 = 0.0, even: Vec<u8> = [], base: Vec<u8> = [], over: Vec<u8> = [], clip: Vec<u8> = [], base_at: [i64; 4] = [0, 0, 0, 0], over_at: [i64; 4] = [0, 0, 0, 0] }
+pub fn Skin.is_empty(s: Skin) -> bool { s.base.len() == 0 && s.over.len() == 0 && s.even.len() == 0 }
+/// `n` values for each pixel, and how much each pixel counts.
+struct Field { v: Vec<u8> = [], n: u64 = 1, wt: Vec<u8> = [], w: u64 = 0, h: u64 = 0 }
+
+/// The least or the most within `r` to every side.
+fn reach_out(a: Vec<u8>, w: u64, h: u64, r: u64, most: bool) -> Vec<u8> {
+    let v: Vec<u8> = a.clone()
+    // The least and the most of each row: a row that is one value all along, or can add nothing to another, takes no work.
+    let lo: Vec<u8> = Vec.filled(h, 255)
+    let hi: Vec<u8> = Vec.filled(h, 0)
+    for y in 0..h {
+        let l = y * w
+        let p: u8 = 255
+        let q: u8 = 0
+        let at: u64 = 0
+        if w >= 16 {
+            let low = std.simd.u8x16.splat(255)
+            let top = std.simd.u8x16.splat(0)
+            while at + 16 <= w {
+                let c = std.simd.u8x16.load_slice(a, l + at)
+                low = low.min(c)
+                top = top.max(c)
+                at += 16
+            }
+            let e = low.to_array()
+            let f = top.to_array()
+            for k in 0..16u64 {
+                if e[k] < p { p = e[k] }
+                if f[k] > q { q = f[k] }
+            }
+        }
+        for x in at..w {
+            let c = a[l + x]
+            if c < p { p = c }
+            if c > q { q = c }
+        }
+        lo[y] = p
+        hi[y] = q
+        if p == q { continue }
+        let x: u64 = 0
+        while x < w {
+            // Sixteen at a time where all that is looked at lies within the row.
+            if x >= r && x + r + 16 <= w {
+                let m = std.simd.u8x16.load_slice(a, l + x - r)
+                for u in 1..=r * 2 {
+                    let c = std.simd.u8x16.load_slice(a, l + x - r + u)
+                    m = if most { m.max(c) } else { m.min(c) }
+                }
+                m.store_slice(mut v, l + x)
+                x += 16
+                continue
+            }
+            let m = a[l + x]
+            for u in (if x > r { x - r } else { 0 })..(if x + r + 1 < w { x + r + 1 } else { w }) {
+                let c = a[l + u]
+                if most { if c > m { m = c } } else { if c < m { m = c } }
+            }
+            v[l + x] = m
+            x += 1
+        }
+    }
+    let o = v.clone()
+    let from: Vec<u64> = []
+    for y in 0..h {
+        let l = y * w
+        // Only the rows that can change this one, all of them at once.
+        from.clear()
+        for q in (if y > r { y - r } else { 0 })..(if y + r + 1 < h { y + r + 1 } else { h }) { if q != y && !(if most { hi[q] <= lo[y] } else { lo[q] >= hi[y] }) { from.push(q * w) } }
+        if from.len() == 0 { continue }
+        let x: u64 = 0
+        while x + 16 <= w {
+            let m = std.simd.u8x16.load_slice(v, l + x)
+            for f in from { m = if most { m.max(std.simd.u8x16.load_slice(v, f + x)) } else { m.min(std.simd.u8x16.load_slice(v, f + x)) } }
+            m.store_slice(mut o, l + x)
+            x += 16
+        }
+        for i in x..w { for f in from {
+            let c = v[f + i]
+            if most { if c > o[l + i] { o[l + i] = c } } else { if c < o[l + i] { o[l + i] = c } }
+        } }
+    }
+    o
+}
+/// Ways to make one value of a colour, in 256ths, and what is added: how light it is, and what tells apart colours that are as light as each other.
+const TELLS: [[i64; 4]; 6] = [[77, 128, 51, 0], [154, 51, 51, 0], [51, 51, 154, 0], [128, -128, 0, 32640], [128, 0, -128, 32640], [0, 128, -128, 32640]]
+@inline fn tell(v: Vec<u8>, i: u64, k: [i64; 4]) -> i64 { (v[i].to_i64() * k[0] + v[i + 1].to_i64() * k[1] + v[i + 2].to_i64() * k[2] + k[3]) / 256 }
+/// The one of these that misses the fewest borders in this square. Squares need not take the same: each draws only within itself.
+fn telling(f: Field) -> Vec<u8> {
+    let lost: [u64; 6] = [0, 0, 0, 0, 0, 0]
+    let y: u64 = 2
+    while y < f.h {
+        let x: u64 = 2
+        while x < f.w {
+            let i = y * f.w + x
+            x += 3
+            for j in [i - 2, i - 2 * f.w] {
+                if f.wt[i] < 64 || f.wt[j] < 64 { continue }
+                let gap: i64 = 0
+                for m in 0..3u64 {
+                    let d = f.v[i * 3 + m].to_i64() - f.v[j * 3 + m].to_i64()
+                    gap = greater(gap, if d < 0 { 0 - d } else { d })
+                }
+                if gap < 24 { continue }
+                for k in 0..6u64 {
+                    let d = tell(f.v, i * 3, TELLS[k]) - tell(f.v, j * 3, TELLS[k])
+                    if (if d < 0 { 0 - d } else { d }) * 3 < gap { lost[k] += 1 }
+                }
+            }
+        }
+        y += 3
+    }
+    let best: u64 = 0
+    for k in 1..6u64 { if lost[k] < lost[best] { best = k } }
+    let n = f.w * f.h
+    let g: Vec<u8> = Vec.filled(n, 0)
+    for i in 0..n { g[i] = tell(f.v, i * 3, TELLS[best]).to_u8() }
+    g
+}
+/// Where the crisp edges are. `side`: 1 on the low side of one, 2 on the high side, 0 away from all; `run`: how far a pixel is between the two, 0 to 255.
+struct Edges { side: Vec<u8> = [], run: Vec<u8> = [], keen: Vec<u8> = [], far: Vec<u8> = [], any: bool = false }
+/// From here on the high side is right in both meshes, so where one takes over from the other nothing shows.
+const BOTH: u8 = 14
+fn edges_of(f: Field, least: i64) -> Edges {
+    let n = f.w * f.h
+    // One value to tell the sides apart by.
+    let g = if f.n == 1 { f.v.clone() } else { telling(f) }
+    let e = Edges { side: Vec.filled(n, 0), run: Vec.filled(n, 0), keen: Vec.filled(n, 0) }
+    let lo = g.clone()
+    let hi = g.clone()
+    // Where there is next to no paint its colour says nothing.
+    if f.n > 1 { for i in 0..n { if f.wt[i] < 24 {
+        lo[i] = 255
+        hi[i] = 0
+    } } }
+    let lo1 = reach_out(lo, f.w, f.h, 1, false)
+    let hi1 = reach_out(hi, f.w, f.h, 1, true)
+    // No step anywhere: no edges, and nothing more to look for.
+    let some = false
+    for i in 0..n { if hi1[i].to_i64() - lo1[i].to_i64() >= least {
+        some = true
+        break
+    } }
+    if !some { return e }
+    let lo4 = reach_out(lo, f.w, f.h, 4, false)
+    let hi4 = reach_out(hi, f.w, f.h, 4, true)
+    let q: Vec<u32> = []
+    for i in 0..n {
+        let near = hi1[i].to_i64() - lo1[i].to_i64()
+        if near < least { continue }
+        if f.n > 1 && (f.wt[i] < 24 || near * f.wt[i].to_i64() < least * 255) { continue }
+        let wide = hi4[i].to_i64() - lo4[i].to_i64()
+        if near * 4 < wide * 3 { continue }
+        let at = (g[i].to_i64() - lo4[i].to_i64()) * 255 / wide
+        e.keen[i] = 1
+        e.run[i] = at.to_u8()
+        e.side[i] = if at > 127 { 2 } else { 1 }
+        q.push(i.to_u32())
+    }
+    if q.len() == 0 { return e }
+    e.any = true
+    // Each side goes on from the edge to the pixels around it, all edges at once, so it stops halfway to the next one.
+    let far: Vec<u8> = Vec.filled(n, 0)
+    let k: u64 = 0
+    while k < q.len() {
+        let i = q[k].to_u64()
+        k += 1
+        if far[i].to_u64() >= APART { continue }
+        let x = i % f.w
+        let y = i / f.w
+        for d in 0..4u64 {
+            if d == 0 && x == 0 || d == 1 && x + 1 == f.w || d == 2 && y == 0 || d == 3 && y + 1 == f.h { continue }
+            let j = if d == 0 { i - 1 } else { if d == 1 { i + 1 } else { if d == 2 { i - f.w } else { i + f.w } } }
+            if e.side[j] != 0 { continue }
+            far[j] = far[i] + 1
+            // Right beside the edge a pixel knows itself which side it is on.
+            let wide = hi4[j].to_i64() - lo4[j].to_i64()
+            if far[j] < 4 && wide >= least && (f.n == 1 || f.wt[j] > 23) {
+                let at = (g[j].to_i64() - lo4[j].to_i64()) * 255 / wide
+                e.run[j] = at.to_u8()
+                e.side[j] = if at > 127 { 2 } else { 1 }
+            } else {
+                e.side[j] = e.side[i]
+                e.run[j] = if e.side[i] == 2 { 255 } else { 0 }
+            }
+            q.push(j.to_u32())
+        }
+    }
+    // What is all the way up or down right at the edge is no in-between of the two; so is the top of a speck too small to have a middle.
+    let lo2 = reach_out(lo, f.w, f.h, 2, false)
+    let hi2 = reach_out(hi, f.w, f.h, 2, true)
+    for i in 0..n { if e.keen[i] == 1 && (if e.side[i] == 2 { g[i].to_u64() + 3 >= hi2[i].to_u64() } else { g[i].to_u64() <= lo2[i].to_u64() + 3 }) { e.keen[i] = 0 } }
+    e.far = move far
+    e
+}
+/// The paint of one side alone: what is not of it takes what lies nearest.
+fn one_side(f: Field, e: Edges, other: u8) -> Vec<u8> {
+    let n = f.w * f.h
+    let v = f.v.clone()
+    // Without edges there are no sides, and strengths are all there is of paint: nothing to fill in.
+    if !e.any && f.n == 1 { return v }
+    let far: Vec<u16> = Vec.filled(n, 0)
+    let some = false
+    let q: Vec<u32> = []
+    for i in 0..n { if f.n > 1 && f.wt[i] < 4 || e.any && (e.side[i] == other && (other == 1 || e.far[i] < BOTH) || e.keen[i] == 1) {
+        far[i] = 65535
+        some = true
+    } }
+    if !some { return v }
+    for i in 0..n {
+        if far[i] == 65535 { continue }
+        if i >= f.w && i + f.w < n && far[i - 1] != 65535 && far[i + 1] != 65535 && far[i - f.w] != 65535 && far[i + f.w] != 65535 { continue }
+        let x = i % f.w
+        if x > 0 && far[i - 1] == 65535 || x + 1 < f.w && far[i + 1] == 65535 || i >= f.w && far[i - f.w] == 65535 || i + f.w < n && far[i + f.w] == 65535 { q.push(i.to_u32()) }
+    }
+    let k: u64 = 0
+    while k < q.len() {
+        let i = q[k].to_u64()
+        k += 1
+        let x = i % f.w
+        let y = i / f.w
+        for d in 0..4u64 {
+            if d == 0 && x == 0 || d == 1 && x + 1 == f.w || d == 2 && y == 0 || d == 3 && y + 1 == f.h { continue }
+            let j = if d == 0 { i - 1 } else { if d == 1 { i + 1 } else { if d == 2 { i - f.w } else { i + f.w } } }
+            if far[j] != 65535 { continue }
+            far[j] = if far[i] < 60000 { far[i] + 1 } else { far[i] }
+            // The mean of all around it that is known by now and as near.
+            let sum: [u64; 3] = [0, 0, 0]
+            let c: u64 = 0
+            let u = j % f.w
+            let t = j / f.w
+            for b in (if t > 0 { t - 1 } else { 0 })..(if t + 2 < f.h { t + 2 } else { f.h }) { for a in (if u > 0 { u - 1 } else { 0 })..(if u + 2 < f.w { u + 2 } else { f.w }) {
+                let z = b * f.w + a
+                if z == j || far[z] >= far[j] { continue }
+                for m in 0..f.n { sum[m] += v[z * f.n + m].to_u64() }
+                c += 1
+            } }
+            for m in 0..f.n { v[j * f.n + m] = ((sum[m] + c / 2) / c).to_u8() }
+            q.push(j.to_u32())
+        }
+    }
+    v
+}
+/// Running sums over a picture, for the mean of any box in it.
+struct Sums { s: Vec<u32> = [], w: u64 = 0, h: u64 = 0, n: u64 = 1 }
+fn sums_of(v: Vec<u8>, w: u64, h: u64, n: u64) -> Sums {
+    let o = Sums { s: Vec.filled((w + 1) * (h + 1) * n, 0), w: w, h: h, n: n }
+    for y in 0..h { for m in 0..n {
+        let row: u32 = 0
+        for x in 0..w {
+            row += v[(y * w + x) * n + m].to_u32()
+            o.s[((y + 1) * (w + 1) + x + 1) * n + m] = o.s[(y * (w + 1) + x + 1) * n + m] + row
+        }
+    } }
+    o
+}
+/// The mean of `r` pixels to every side of a corner between pixels.
+@inline fn Sums.mean(s: Sums, x: u64, y: u64, r: u64, m: u64) -> f32 {
+    let x0 = if x > r { x - r } else { 0 }
+    let y0 = if y > r { y - r } else { 0 }
+    let x1 = if x + r < s.w { x + r } else { s.w }
+    let y1 = if y + r < s.h { y + r } else { s.h }
+    let l = s.w + 1
+    let a = s.s[(y1 * l + x1) * s.n + m] + s.s[(y0 * l + x0) * s.n + m]
+    let b = s.s[(y1 * l + x0) * s.n + m] + s.s[(y0 * l + x1) * s.n + m]
+    (a - b).to_f32() / ((x1 - x0) * (y1 - y0)).to_f32()
+}
+/// The value at a corner: over a wide spot where paint runs evenly, which takes out the steps of the picture itself, over a small one where there is detail.
+/// It never asks how large the patch is, so patches that share a corner have the same there.
+@inline fn Sums.at(s: Sums, x: u64, y: u64, m: u64) -> f32 {
+    let a = s.mean(x, y, 1, m)
+    let b = s.mean(x, y, 2, m)
+    if std.f32.abs(a - b) > 1.6 { return a }
+    let c = s.mean(x, y, 5, m)
+    if std.f32.abs(b - c) > 1.1 { b } else { c }
+}
+/// One mesh being made. Its patches go into `o`, corner after corner: two whole numbers and the values.
+struct Mesher { v: Vec<u8> = [], n: u64 = 1, wt: Vec<u8> = [], see: Vec<u8> = [], only: Vec<u8> = [], w: u64 = 0, h: u64 = 0, s: Sums = Sums {}, px: i64 = 0, py: i64 = 0, wide: bool = false, less: bool = false, o: Vec<u8> = [], at: [i64; 4] = [1000000000, 1000000000, 0, 0] }
+/// `see`: where it has to be right. `only`: 1 for the least patches that are wanted, when it is not all of them.
+fn Mesher.patch(mut q: Mesher, x: u64, y: u64, s: u64) {
+    let n = q.n
+    let any = false
+    let y1 = if y + s < q.h { y + s } else { q.h }
+    let x1 = if x + s < q.w { x + s } else { q.w }
+    for j in y..y1 {
+        let l = j * q.w
+        for i in x..x1 { if q.see[l + i] != 0 && q.wt[l + i] != 0 {
+            any = true
+            break
+        } }
+        if any { break }
+    }
+    if !any { return }
+    if q.only.len() > 0 {
+        let some = false
+        let whole = true
+        let l = q.w / PATCH_LEAST
+        for j in y / PATCH_LEAST..(y1 + PATCH_LEAST - 1) / PATCH_LEAST { for i in x / PATCH_LEAST..(x1 + PATCH_LEAST - 1) / PATCH_LEAST { if q.only[j * l + i] == 0 { whole = false } else { some = true } } }
+        if !some { return }
+        if !whole { return q.four(x, y, s / 2) }
+    }
+    let c = s / SIDE
+    let k: [f32; 75] = [0.0; 75]
+    for j in 0..=SIDE { for i in 0..=SIDE { for m in 0..n { k[(j * 5 + i) * n + m] = q.s.at(x + i * c, y + j * c, m) } } }
+    if s > PATCH_LEAST {
+        // Where paint runs evenly a mesh has to be right to the last step or two. In grain it may be a little off as long as that evens out:
+        // nobody sees it there, and noise would otherwise become a corner for every pixel.
+        let tol: f32 = if c >= 16 { 1.9 } else { if c >= 8 { 7.0 } else { 18.0 } }
+        let rough: f32 = if c >= 16 { 9.0 } else { if c >= 8 { 5.0 } else { 20.0 } }
+        let most: u64 = s * s / 100
+        let bad: u64 = 0
+        let sum: f32 = 0.0
+        let seen: f32 = 0.0
+        let step: u64 = if c >= 32 { 2 } else { 1 }
+        let inv = 1.0 / c.to_f32()
+        // More than this and it is too rough, whatever the rest of it is like.
+        let full = (((y1 - y + step - 1) / step) * ((x1 - x + step - 1) / step) * n).to_f32() * rough
+        let j = y
+        while j < y1 {
+            let fy = ((j - y).to_f32() + 0.5) * inv
+            let cy = fy.to_u64()
+            let ty = fy - cy.to_f32()
+            let i = x
+            while i < x1 {
+                let p = j * q.w + i
+                if q.see[p] != 0 && q.wt[p] > 0 {
+                    let fx = ((i - x).to_f32() + 0.5) * inv
+                    let cx = fx.to_u64()
+                    let tx = fx - cx.to_f32()
+                    let a = (cy * 5 + cx) * n
+                    for m in 0..n {
+                        let u = k[a + m] + (k[a + n + m] - k[a + m]) * tx
+                        let v = k[a + 5 * n + m] + (k[a + 6 * n + m] - k[a + 5 * n + m]) * tx
+                        let e = std.f32.abs(u + (v - u) * ty - q.v[p * n + m].to_f32()) * q.wt[p].to_f32() * 0.003921569
+                        sum += e * e
+                        if e > tol { bad += if e > tol * 2.0 { most + 1 } else { step * step } }
+                    }
+                    seen += n.to_f32()
+                    if bad > most { break }
+                }
+                i += step
+            }
+            if bad > most || sum > full { break }
+            j += step
+        }
+        if bad > most || sum > full || sum > seen * rough {
+            return q.four(x, y, s / 2)
+        }
+    }
+    q.at[0] = lesser(q.at[0], q.px + x.to_i64())
+    q.at[1] = lesser(q.at[1], q.py + y.to_i64())
+    q.at[2] = greater(q.at[2], q.px + (x + s).to_i64())
+    q.at[3] = greater(q.at[3], q.py + (y + s).to_i64())
+    // Each row of the patch is a band of triangles, two corners after the other: the first three start it, every next one adds a triangle.
+    for j in 0..SIDE { for i in 0..=SIDE { for t in 0..2u64 {
+        q.o.push(if i * 2 + t > 2 { 1 } else { 0 })
+        put_corner(mut q.o, q.px + (x + i * c).to_i64(), q.wide)
+        put_corner(mut q.o, q.py + (y + (j + t) * c).to_i64(), q.wide)
+        for m in 0..n {
+            let v = clampf(k[((j + t) * 5 + i) * n + m] + 0.5, 0.0, 255.0).to_u8()
+            q.o.push(if q.less { 255 - v } else { v })
+        }
+    } } }
+}
+fn Mesher.four(mut q: Mesher, x: u64, y: u64, z: u64) {
+    q.patch(x, y, z)
+    q.patch(x + z, y, z)
+    q.patch(x, y + z, z)
+    q.patch(x + z, y + z, z)
+}
+fn put_corner(mut o: Vec<u8>, v: i64, wide: bool) {
+    let c = if v < 0 { 0u64 } else { v.to_u64() }
+    if wide { o.push(((c >> 16) & 255).to_u8()) }
+    o.push(((c >> 8) & 255).to_u8())
+    o.push((c & 255).to_u8())
+}
+@inline fn lesser(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+@inline fn greater(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+fn packed(v: Vec<u8>) -> Vec<u8> { if v.len() == 0 { [] } else { std.compress.deflate.deflate_zlib(v) } }
+/// A picture of `s`'s size as meshes, for the patches from `x0`, `y0` to `x1`, `y1` in its pixels. `least`: the smallest crisp step that gets an outline.
+fn skin_of(f: Field, s: Shot, x0: u64, y0: u64, x1: u64, y1: u64, least: i64, cv: Cover, less: bool, only: Vec<u8>) -> Skin {
+    let wide = cv.wide()
+    let o = Skin { x: s.x, y: s.y }
+    let n = f.w * f.h
+    let e = edges_of(f, least)
+    let px = std.f32.round((s.x - cv.from.x) * MESH_K.to_f32()).to_i64()
+    let py = std.f32.round((s.y - cv.from.y) * MESH_K.to_f32()).to_i64()
+    for high in [false, true] {
+        if high && !e.any { continue }
+        let v = one_side(f, e, if high { 1 } else { 2 })
+        let see: Vec<u8> = Vec.filled(n, if high { 0 } else { 1 })
+        if e.any { for i in 0..n {
+            if high { if e.side[i] == 2 { see[i] = 1 } } else { if e.side[i] == 2 && e.far[i] < BOTH { see[i] = 0 } }
+            if e.keen[i] == 1 { see[i] = 1 }
+        } }
+        // The outline is drawn as a smooth line and may run a little beside its pixels: there has to be paint there too.
+        if e.any {
+            let t = reach_out(see, f.w, f.h, 2, true)
+            for i in 0..n { if t[i] > 0 { see[i] = 1 } }
+        }
+        let u = sums_of(v, f.w, f.h, f.n)
+        let q = Mesher { v: move v, n: f.n, wt: f.wt.clone(), see: move see, only: only.clone(), w: f.w, h: f.h, s: move u, px: px, py: py, wide: wide, less: less }
+        let y = y0
+        while y < y1 {
+            let x = x0
+            while x < x1 {
+                q.patch(x, y, PATCH)
+                x += PATCH
+            }
+            y += PATCH
+        }
+        if !high {
+            o.base = mesh_packed(q.o, f.n, wide)
+            o.base_at = q.at
+            continue
+        }
+        if q.o.len() == 0 { continue }
+        let on: Vec<u8> = Vec.filled((f.w + 2) * (f.h + 2), 0)
+        for j in (if y0 > PAST { y0 - PAST } else { 0 })..(if y1 + PAST < f.h { y1 + PAST } else { f.h }) {
+            for i in (if x0 > PAST { x0 - PAST } else { 0 })..(if x1 + PAST < f.w { x1 + PAST } else { f.w }) {
+                if e.side[j * f.w + i] == 2 { on[(j + 1) * (f.w + 2) + i + 1] = 1 }
+            }
+        }
+        if only.len() > 0 {
+            // Only the edges that run through the patches there are, and a little past them.
+            let l = f.w / PATCH_LEAST
+            let near = reach_out(only, l, f.h / PATCH_LEAST, 1, true)
+            for j in 0..f.h { for i in 0..f.w { if near[j / PATCH_LEAST * l + i / PATCH_LEAST] == 0 { on[(j + 1) * (f.w + 2) + i + 1] = 0 } } }
+        }
+        let r = borders(Fieldmap { on: move on, w: f.w, h: f.h, at: 127.5 }, e.run, s, Tinted {}, 1.0)
+        if r.ends.len() == 0 { continue }
+        let w = std.bytes.Bytes.new()
+        put_outline(mut w, r, LINE_M, 0.25, (0.0, 0.0))
+        o.clip = packed(std.bytes.Bytes.into_vec(move w))
+        o.over = mesh_packed(q.o, f.n, wide)
+        o.over_at = q.at
+    }
+    o
+}
+/// Meshes for all of it, or only where even paint does not say it all, to lie over that.
+fn skin_with(e: Option<Evened>, f: Field, s: Shot, b: [u64; 4], least: i64, c: Cover, less: bool) -> Skin {
+    let .Some(q) = e else { return skin_of(f, s, b[0], b[1], b[2], b[3], least, c, less, []) }
+    let o = if q.more { skin_of(f, s, b[0], b[1], b[2], b[3], least, c, less, q.only) } else { Skin { x: s.x, y: s.y } }
+    o.even = q.o.clone()
+    o
+}
+/// How strong the paint of a picture is.
+fn strength_skin(s: Shot, b: [u64; 4], c: Cover, less: bool) -> Skin {
+    let n = s.w * s.h
+    let f = Field { v: Vec.filled(n, 0), wt: Vec.filled(n, 255), w: s.w, h: s.h }
+    let any = false
+    for i in 0..n {
+        f.v[i] = s.px[i * 4 + 3]
+        if f.v[i] > 0 { any = true }
+    }
+    if !any { return Skin {} }
+    let e = even_strengths(f, s, b, less)
+    // A patch with nothing in it is left out, but the last of an edge still counts.
+    let t = reach_out(f.v, f.w, f.h, 1, true)
+    for i in 0..n { if t[i] == 0 { f.wt[i] = 0 } }
+    skin_with(e, f, s, b, 8, c, less)
+}
+fn colours_of(s: Shot) -> Field {
+    let n = s.w * s.h
+    let f = Field { v: Vec.filled(n * 3, 0), n: 3, wt: Vec.filled(n, 0), w: s.w, h: s.h }
+    for i in 0..n {
+        let a = s.px[i * 4 + 3].to_u64()
+        f.wt[i] = a.to_u8()
+        if a == 0 { continue }
+        for m in 0..3u64 {
+            let c = (s.px[i * 4 + m].to_u64() * 255 + a / 2) / a
+            f.v[i * 3 + m] = (if c > 255 { 255 } else { c }).to_u8()
+        }
+    }
+    f
+}
+/// Its colours, as if it were solid all over.
+fn colour_skin(s: Shot, b: [u64; 4], cv: Cover) -> Skin {
+    let n = s.w * s.h
+    let f = colours_of(s)
+    let z = s.clone()
+    calm(mut z, 2, 8)
+    let e = even_colours(colours_of(z), z, b)
+    // Colour lies a little past the paint, so none of its own border shows.
+    let t = reach_out(f.wt, f.w, f.h, 2, true)
+    for i in 0..n { if f.wt[i] == 0 && t[i] > 0 { f.wt[i] = 1 } }
+    skin_with(e, f, s, b, 12, cv, false)
+}
+/// Bytes in one band of a patch. `n`: values in a corner.
+fn band(n: u64, wide: bool) -> u64 { (SIDE + 1) * 2 * (n + (if wide { 7u64 } else { 5 })) }
+/// A mesh ready for the file: every band as what differs from the one before, which packs far better.
+fn mesh_packed(b: Vec<u8>, n: u64, wide: bool) -> Vec<u8> {
+    let row = band(n, wide)
+    let o: Vec<u8> = []
+    let i: u64 = 0
+    while i + row <= b.len() {
+        o.push(2)
+        for k in 0..row { o.push(if i == 0 { b[k] } else { ((b[i + k].to_u64() + 256 - b[i + k - row].to_u64()) & 255).to_u8() }) }
+        i += row
+    }
+    packed(o)
+}
+/// What comes before a mesh in the file. Corners are counted in the finest steps from the corner of the page (`from`), the same for every mesh, so
+/// two that touch have their corners on exactly the same spots.
+fn mesh_head(at: [i64; 4], n: u64, wide: bool, from: P) -> str {
+    let bits: u64 = if wide { 24 } else { 16 }
+    let far = (((1u64 << bits) - 1).to_f64() / MESH_K.to_f64())
+    let zero = [from.x.to_f64(), from.y.to_f64()]
+    let w = std.bytes.Bytes.new()
+    w.push_str("/ShadingType 4 /ColorSpace ${if n == 1 { "/DeviceGray" } else { "/DeviceRGB" }} /BitsPerCoordinate $bits /BitsPerComponent 8 /BitsPerFlag 8 /BBox [")
+    // Its box lets a viewer pass over what is not in sight; a little wider than the mesh, so it never cuts.
+    for i in 0..4u64 { put_n(mut w, zero[i % 2] + at[i].to_f64() / MESH_K.to_f64() + (if i < 2 { -1.0 } else { 1.0 })) }
+    w.push_str("] /Decode [")
+    for k in 0..2u64 {
+        put_n(mut w, zero[k])
+        put_n(mut w, zero[k] + far)
+    }
+    for _ in 0..n { w.push_str("0 1 ") }
+    w.push_str("] /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns ${band(n, wide)} >>")
+    w.to_str() ?? ""
+}

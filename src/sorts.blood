@@ -1,0 +1,39 @@
+/// Sorting whole numbers by their digits: many times quicker than comparing them two by two, and equal ones stay in their order.
+namespace drawslop
+
+/// Sorts numbers by their upper half. Below that, each may carry a number of its own along.
+pub fn by_digits(mut v: Vec<u64>) {
+    let n = v.len()
+    if n < 2 { return }
+    if n < 24 {
+        for i in 1..n {
+            let x = v[i]
+            let k = i
+            while k > 0 && (v[k - 1] >> 32) > (x >> 32) {
+                v[k] = v[k - 1]
+                k -= 1
+            }
+            v[k] = x
+        }
+        return
+    }
+    let all: u64 = 0
+    let none = v[0]
+    for x in v { all = all | (x ^ none) }
+    let w: Vec<u64> = Vec.filled(n, 0)
+    for turn in 0..3u64 {
+        let by = 32 + turn * 11
+        // Digits that are the same everywhere have nothing to say.
+        if (all >> by) & 2047 == 0 { continue }
+        let at: Vec<u32> = Vec.filled(2049, 0)
+        for x in v { at[((x >> by) & 2047) + 1] += 1 }
+        for k in 0..2048u64 { at[k + 1] += at[k] }
+        for x in v {
+            let d = (x >> by) & 2047
+            w[at[d].to_u64()] = x
+            at[d] += 1
+        }
+        let t = std.mem.replace(mut v, [])
+        v = std.mem.replace(mut w, move t)
+    }
+}

@@ -1,0 +1,829 @@
+/// Paper and canvas under the brushes, for Illustrator. In the app such grain lies still while strokes move over it. In the file it is one seamless
+/// swatch for a brush, and every stroke is seen through it: an opacity mask on the stroke itself, not linked to it, so the grain stays where it is
+/// when the stroke is moved, its nodes are changed or it gets another brush. The artwork of the brush is then only its bristles.
+namespace drawslop
+
+/// The grain of one brush, made of a piece of paper `w` by `h` that repeats without a seam. The thinner the paint the more of the paper stays bare: so
+/// there are a few of them, for certain shares of bare paper, whose specks lie within one another. unit: how large the grain was drawn.
+/// touches: the share that stays bare when the pen presses as hard as TOUCHES says. own: the tip has holes of its own, that its artwork has to keep.
+/// clean: its artwork is painted without the paper; other brushes paint so much more without it that it has to be taken out of a sample.
+pub struct AiPaper { name: str = "", kinds: Vec<AiSpecks> = [], touches: Vec<f32> = [], w: f32 = 0.0, h: f32 = 0.0, unit: f32 = 1.0, fine: f32 = 1.0, own: bool = false, clean: bool = false, tile: PaperTile = PaperTile {}, sheet_at: u64 = 0 }
+/// How much of the paper is bare, where that is, and how much of the paint is left on the whole.
+/// there: it has outlines, which are kept elsewhere (AiPaper.light).
+pub struct AiSpecks { share: f32 = 0.0, bits: Vec<AiBit> = [], mean: f32 = 1.0, there: bool = false }
+fn AiSpecks.drawn(k: AiSpecks) -> bool { k.there || k.bits.len() > 0 }
+/// The same paper without its outlines. Those are some 4 MB, and every brush on this paper had them once more, and every copy of such a brush: 200 MB in a
+/// drawing with 130 brushes. n: where they are in the list of the export, counted from 1.
+fn AiPaper.light(p: AiPaper, n: u64) -> AiPaper {
+    let o = AiPaper { name: p.name.clone(), touches: p.touches.clone(), w: p.w, h: p.h, unit: p.unit, fine: p.fine, own: p.own, clean: p.clean, tile: p.tile.clone(), sheet_at: n }
+    for k in p.kinds { o.kinds.push(AiSpecks { share: k.share, mean: k.mean, there: k.drawn() }) }
+    o
+}
+const TOUCHES: [f32; 5] = [0.08, 0.22, 0.42, 0.68, 1.0]
+const SHARES: [f32; 12] = [0.0, 0.012, 0.025, 0.045, 0.07, 0.1, 0.135, 0.18, 0.24, 0.32, 0.5, 0.72]
+/// Whether strokes can be looked at place by place for how much of this paper they leave bare. Holes of the tip itself are told
+/// from it by painting the stroke once without its paper.
+pub fn AiPaper.weaves(p: AiPaper) -> bool { p.on() && p.tile.px.len() > 0 }
+pub fn AiPaper.on(p: AiPaper) -> bool {
+    for k in p.kinds { if k.drawn() { return true } }
+    false
+}
+/// What an area is filled with that shows this one. A swatch without a single dot is not in the file: naming it all the same makes Illustrator refuse the
+/// whole file, so that area is plain.
+fn AiPaper.word_used(p: AiPaper, i: u64) -> str { if p.kinds[i].drawn() { p.word(i) } else { "" } }
+/// Goes by another name from here on, in all it is asked for by.
+fn AiPaper.named(mut p: AiPaper, name: str) {
+    p.name = name.clone()
+    p.tile.words = []
+    for i in 0..p.kinds.len() { p.tile.words.push(p.word_used(i)) }
+}
+/// Whether two of them are the same to the last dot, whatever they are called.
+fn AiPaper.same_swatches(p: AiPaper, q: AiPaper) -> bool {
+    if p.w != q.w || p.h != q.h || p.kinds.len() != q.kinds.len() { return false }
+    for i in 0..p.kinds.len() {
+        let a = p.kinds[i].bits
+        let b = q.kinds[i].bits
+        if p.kinds[i].share != q.kinds[i].share || a.len() != b.len() { return false }
+        for n in 0..a.len() {
+            if a[n].op != b[n].op || a[n].q.len() != b[n].q.len() { return false }
+            for k in 0..a[n].q.len() {
+                if a[n].q[k].a.len() != b[n].q[k].a.len() { return false }
+                for e in 0..a[n].q[k].a.len() { if a[n].q[k].a[e].p.dist(b[n].q[k].a[e].p) > 0.0001 { return false } }
+            }
+        }
+    }
+    true
+}
+/// Which of them has about this much bare paper.
+fn AiPaper.nearest(p: AiPaper, share: f32) -> u64 {
+    let best: u64 = 0
+    let want = std.f32.sqrt(fmax(share, 0.0))
+    for i in 1..p.kinds.len() { if std.f32.abs(std.f32.sqrt(p.kinds[i].share) - want) < std.f32.abs(std.f32.sqrt(p.kinds[best].share) - want) { best = i } }
+    best
+}
+/// Which of them this pressure asks for.
+fn AiPaper.at(p: AiPaper, force: f32) -> u64 {
+    if p.touches.len() < 5 { return 0 }
+    let i: u64 = 0
+    while i < 3 && force > TOUCHES[i + 1] { i += 1 }
+    p.nearest(mixf(p.touches[i], p.touches[i + 1], clampf((force - TOUCHES[i]) / (TOUCHES[i + 1] - TOUCHES[i]), 0.0, 1.0)))
+}
+fn short_run(r: Vec<R>) -> bool {
+    let hi: f32 = 0.0
+    for e in r { hi = fmax(hi, e.h) }
+    r.len() > 0 && r[r.len() - 1].s - r[0].s < hi * 1.2
+}
+fn AiPaper.mean(p: AiPaper, force: f32) -> f32 { if p.kinds.len() == 0 { 1.0 } else { fmax(p.kinds[p.at(force)].mean, 0.05) } }
+fn AiPaper.word(p: AiPaper, i: u64) -> str { "${p.name}, ${std.f32.round(p.kinds[i].share * 100.0).to_u64()}% bare" }
+/// How many points the artwork of a brush may have that leaves its grain to a swatch: Illustrator bends it along every stroke.
+pub const BARE_POINTS: f32 = 700.0
+/// And one swatch: it is there once, however many strokes there are.
+const PAPER_POINTS: u64 = 7000
+/// Pixels to a unit of the canvas its picture has at most.
+const PAPER_FINE: f32 = 1.6
+const PAPER_SIDE: f32 = 420.0
+const PAPER_LEAST: f32 = 190.0
+/// The same for swatches that go down to hardly any paint: those are all specks, and without the small ones they would be flakes.
+const DEEP_POINTS: u64 = 10000
+const DEEP_SIDE: f32 = 110.0
+const FINER: f32 = 0.75
+
+/// Whether the grain of a brush lies still on the paper.
+pub fn lies_still(b: Brush) -> bool {
+    if b.mode == MODE_DAB { return b.dab.main.grain > 0 && b.dab.main.move_g > 0.995 && b.dab.main.depth > 0.004 && b.dab.tool != 1 }
+    b.mode == MODE_RIBBON && (b.look.mat == 2 || b.look.mat == 3) && b.look.follow < 0.01
+}
+/// About how large the smallest detail of its grain is, on the canvas.
+fn grain_fine(b: Brush) -> f32 {
+    let g = grain_size(b, [])
+    if b.mode == MODE_DAB { fmax(b.dab.main.gscale * g, 0.01) } else { 0.4 * g / fmax(b.look.scale, 0.01) }
+}
+/// How large the grain of a brush is drawn: its own setting, and what the brush and the stroke make of it.
+fn grain_unit(b: Brush, lie: [f32]) -> f32 { grain_size(b, lie) * (if b.mode == MODE_DAB { b.dab.main.gscale } else { 1.0 / fmax(b.look.scale, 0.01) }) }
+/// What tells brushes with the same grain apart: the deeper it is, the more of the paper stays bare.
+pub fn grain_key(b: Brush) -> str { if lies_still(b) { let d = if b.mode == MODE_DAB { b.dab.main.depth } else { b.look.amount }
+    "/${std.f32.round(d * 7.0).to_u64()}" } else { "" } }
+/// Where a repeat fits best: the length, at most `n - lap`, after which a picture is most like its beginning. across: along its height instead.
+fn best_repeat(m: Vec<u8>, w: u64, h: u64, lap: u64, across: bool) -> u64 {
+    let n = if across { h } else { w }
+    let o = if across { w } else { h }
+    let best = n - lap
+    let low: f32 = 1.0e30
+    for d in (n - lap) * 8 / 10..=n - lap {
+        let sum: f32 = 0.0
+        let y: u64 = 0
+        while y < o {
+            for x in 0..lap {
+                let p = if across { m[x * w + y].to_f32() - m[(x + d) * w + y].to_f32() } else { m[y * w + x].to_f32() - m[y * w + x + d].to_f32() }
+                sum += p * p
+            }
+            y += 3
+        }
+        if sum < low {
+            low = sum
+            best = d
+        }
+    }
+    best
+}
+/// Makes a picture `n` wide that repeats: what comes after it is laid over its beginning, up to a border that winds along where both are alike.
+fn wound(m: Vec<u8>, w: u64, h: u64, n: u64, lap: u64) -> Vec<u8> {
+    let cost: Vec<f32> = Vec.filled(lap * h, 0.0)
+    for y in 0..h { for x in 0..lap {
+        let e = std.f32.abs(m[y * w + x].to_f32() - m[y * w + x + n].to_f32())
+        if y > 0 {
+            let c = cost[(y - 1) * lap + x]
+            if x > 0 { c = fmin(c, cost[(y - 1) * lap + x - 1]) }
+            if x + 1 < lap { c = fmin(c, cost[(y - 1) * lap + x + 1]) }
+            e += c
+        }
+        cost[y * lap + x] = e
+    } }
+    let at: u64 = 0
+    for x in 0..lap { if cost[(h - 1) * lap + x] < cost[(h - 1) * lap + at] { at = x } }
+    let o: Vec<u8> = Vec.filled(n * h, 0)
+    for i in 0..h {
+        let y = h - 1 - i
+        for x in 0..n { o[y * n + x] = if x < at { m[y * w + x + n] } else { m[y * w + x] } }
+        if y > 0 {
+            let to = at
+            for x in (if at > 0 { at - 1 } else { 0 })..(if at + 2 < lap { at + 2 } else { lap }) { if cost[(y - 1) * lap + x] < cost[(y - 1) * lap + to] { to = x } }
+            at = to
+        }
+    }
+    o
+}
+fn flipped_over(m: Vec<u8>, w: u64, h: u64) -> Vec<u8> {
+    let o: Vec<u8> = Vec.filled(w * h, 0)
+    for y in 0..h { for x in 0..w { o[x * h + y] = m[y * w + x] } }
+    o
+}
+/// What a very wide copy of the brush leaves on a piece of paper `far` wide. v: how much paint is on every spot, compared to the most there is near it
+/// along the stroke: bristles run along with it and so count for nothing. thick: how much paint there is on the whole.
+struct Rubbing { z: Shot = Shot {}, v: Vec<f32> = [], w: u64 = 0, h: u64 = 0, k: f32 = 1.0, thick: f32 = 0.0 }
+fn paper_ask(k: AiKind, b: Brush, force: f32, far: f32, px: f32) -> Asked {
+    let grow = fmax(far * 2.2 / fmax(b.size * (if b.mode == MODE_DAB { b.dab.main.size } else { 1.0 }), 0.01), 1.0)
+    let q = Brush { size: b.size * grow, at: b.at * grow, ..b }
+    let line = Path { a: [Anchor { f: force, t: k.lean, ..corner_at(pt(0.0 - q.size, far * 0.5)) }, Anchor { f: force, t: k.lean, ..corner_at(pt(far + q.size, far * 0.5)) }] }
+    Asked { s: Shape { paths: [to_and_fro(line, k.passes)], brush: q, seed: 0.37 }, lo: P {}, hi: pt(far, far), k: px }
+}
+/// All of these at once: painted together, and then looked at on every core.
+fn App.paper_rubs(mut a: App, v: Vec<Asked>) -> Vec<Option<Rubbing>> needs { Host, std.tasks.Tasks } {
+    let zs = a.samples(v)
+    std.tasks.par_map(zs, { e => if e is .Some(z) { rubbed(z) } else { Option<Rubbing>.None } })
+}
+fn rubbed(z: Shot) -> Option<Rubbing> {
+    if z.w < 60 || z.h < 60 { return .None }
+    let o = Rubbing { z: z.clone(), w: z.w, h: z.h, k: z.k }
+    let near: u64 = 32
+    for y in 0..z.h {
+        // The fullest of every few spots, then of the few pieces around each.
+        let tops: Vec<f32> = Vec.filled(z.w / near + 1, 0.0)
+        for x in 0..z.w {
+            let e = z.px[(y * z.w + x) * 4 + 3].to_f32()
+            tops[x / near] = fmax(tops[x / near], e)
+            o.thick += e / (z.w * z.h * 255).to_f32()
+        }
+        for x in 0..z.w {
+            let t = tops[x / near]
+            if x >= near { t = fmax(t, tops[x / near - 1]) }
+            if x / near + 1 < tops.len() { t = fmax(t, tops[x / near + 1]) }
+            o.v.push(if t < 6.0 { -1.0 } else { z.px[(y * z.w + x) * 4 + 3].to_f32() / t })
+        }
+    }
+    .Some(move o)
+}
+/// A picture of how much the paper of a brush holds paint back, 255 where it does most, and how many units of the canvas one pixel is.
+fn App.paper_shot(mut a: App, k: AiKind, b: Brush, px: f32) -> Option<(Vec<u8>, u64, u64, f32)> needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    if b.mode == MODE_DAB {
+        let g = b.dab.main.grain
+        let size: (u64, u64) = (TILE, TILE)
+        let v: Vec<u8> = []
+        let unit = b.dab.main.gscale * grain_size(b, [])
+        // Where our own papers are high they take paint; with those of Photoshop that depends on the texture mode.
+        let high = true
+        if g >= USER_GRAIN {
+            if g - USER_GRAIN >= a.grains.len() { return .None }
+            let p = a.grains[g - USER_GRAIN].clone()
+            size = p.size()
+            v = pic_px(p, a.data)
+            if p.nw > 0 { unit = unit * p.nw.to_f32() / size.0.to_f32() }
+            if b.dab.ps is .Some(e) { high = !(e.tmode == 1 || e.tmode == 8 || e.tmode == 9) != e.inv }
+        } else { v = grain_draw(g) }
+        if v.len() < size.0 * size.1 || v.len() == 0 { return .None }
+        if high { for i in 0..v.len() { v[i] = 255 - v[i] } }
+        let w = fmax(size.0.to_f32() * fmin(unit * px, 1.0), 8.0).to_u64()
+        let h = fmax(size.1.to_f32() * fmin(unit * px, 1.0), 8.0).to_u64()
+        let to = size.0.to_f32() * unit / w.to_f32()
+        return .Some((shrink(v, size.0, size.1, w, h), w, h, to))
+    }
+    // Such grain is there or not there. All touches together tell where it goes first and where last.
+    let v: Vec<f32> = []
+    let w: u64 = 0
+    let h: u64 = 0
+    let unit: f32 = 1.0
+    let asks: Vec<Asked> = []
+    for f in TOUCHES { asks.push(paper_ask(k, b, f, PAPER_SIDE * 1.16 / px, px)) }
+    for e in a.paper_rubs(asks) {
+        let .Some(z) = e else { return .None }
+        if v.len() == 0 { v = Vec.filled(z.v.len(), 0.0) }
+        if v.len() != z.v.len() { return .None }
+        for i in 0..v.len() { v[i] += clampf(z.v[i], 0.0, 1.0) * 0.2 }
+        w = z.w
+        h = z.h
+        unit = 1.0 / z.k
+    }
+    let px: Vec<u8> = []
+    for e in v { px.push(clampf(255.0 - e * 255.0, 0.0, 255.0).to_u8()) }
+    .Some((move px, w, h, unit))
+}
+/// How much of the paper is bare under this paint, spots that hold back a part of it counted for half; and how much paint is left there.
+fn Rubbing.bare(z: Rubbing) -> (f32, f32) {
+    let n: f32 = 0.0
+    let left: f32 = 0.0
+    let all: f32 = 1.0
+    for v in z.v {
+        if v < 0.0 { continue }
+        all += 1.0
+        let e = if v < 0.4 { 1.0 } else { if v < 0.72 { 0.5 } else { 0.0 } }
+        n += e
+        left += v * e
+    }
+    (n / all, left / fmax(n, 1.0))
+}
+/// Without the holes there are anyhow.
+fn less_holes(share: f32, holes: f32) -> f32 { clampf((share - holes) / fmax(1.0 - holes, 0.05), 0.0, 0.8) }
+/// How much of the paper shows through a stroke as it lies there, all its passes together. .None where that can not be seen.
+pub fn App.paper_shown(mut a: App, s: Shape, q: Path) -> Option<f32> needs { Host } {
+    let r = paint_run(q, s.brush)
+    if r.len() == 0 { return .None }
+    let px = fmin(1.0 / grain_fine(s.brush), PAPER_FINE)
+    let far = 260.0 / px
+    let sum: [f32; 2] = [0.0, 0.0]
+    let all: [f32; 2] = [0.0, 0.0]
+    let taps = short_run(r)
+    for part in [0.5f32, 0.2, 0.8] {
+        if taps && part != 0.5 { continue }
+        let mid = r[(part * (r.len() - 1).to_f32()).to_u64()].p
+        for k in 0..2u64 {
+            // Once as it is, and once without its paper: what is bare then too is not the paper's doing.
+            let b = if k == 0 || s.brush.mode != MODE_DAB { s.brush } else { Brush { dab: Dab { main: Tip { grain: 0, ..s.brush.dab.main }, ..s.brush.dab }, ..s.brush } }
+            if k == 1 && s.brush.mode != MODE_DAB { continue }
+            let one = Shape { paths: [q.clone()], fill: false, stroke: true, atop: false, area: [], own: [], bit: false, wipe: false, brush: Brush { opacity: 1.0, ..b }, sc: Col { a: 1.0, ..s.sc }, ..s.clone() }
+            let .Some(z) = a.sample(one, pt(mid.x - far * 0.5, mid.y - far * 0.5), pt(mid.x + far * 0.5, mid.y + far * 0.5), px) else { continue }
+            if z.w == 0 || z.h == 0 { continue }
+            // Well within the stroke only, not at its rims.
+            let on: Vec<bool> = Vec.filled(z.w * z.h, false)
+            let last: f32 = -1.0e9
+            for e in r {
+                if e.s - last < e.h * 0.3 { continue }
+                last = e.s
+                let o = e.h * 0.65 * z.k
+                let x = (e.p.x - z.x) * z.k
+                let y = (e.p.y - z.y) * z.k
+                if x + o < 0.0 || y + o < 0.0 || x - o >= z.w.to_f32() || y - o >= z.h.to_f32() { continue }
+                for v in fmax(y - o, 0.0).to_u64()..fmin(y + o + 1.0, z.h.to_f32()).to_u64() { for u in fmax(x - o, 0.0).to_u64()..fmin(x + o + 1.0, z.w.to_f32()).to_u64() {
+                    if (u.to_f32() - x) * (u.to_f32() - x) + (v.to_f32() - y) * (v.to_f32() - y) <= o * o { on[v * z.w + u] = true }
+                } }
+            }
+            let m = Rubbing {}
+            let near: u64 = 20
+            let bw = z.w / near + 1
+            let bh = z.h / near + 1
+            let tops: Vec<f32> = Vec.filled(bw * bh, 0.0)
+            for y in 0..z.h { for x in 0..z.w { if on[y * z.w + x] { tops[y / near * bw + x / near] = fmax(tops[y / near * bw + x / near], z.px[(y * z.w + x) * 4 + 3].to_f32()) } } }
+            for y in 0..z.h { for x in 0..z.w {
+                if !on[y * z.w + x] { continue }
+                let t = tops[y / near * bw + x / near]
+                // Where there is no paint anywhere near all of it is bare.
+                m.v.push(if t < 6.0 { 0.0 } else { z.px[(y * z.w + x) * 4 + 3].to_f32() / t })
+            } }
+            if m.v.len() < 30 { continue }
+            sum[k] += m.bare().0 * m.v.len().to_f32()
+            all[k] += m.v.len().to_f32()
+        }
+    }
+    if all[0] < 30.0 { return .None }
+    .Some(less_holes(sum[0] / all[0], if all[1] > 0.0 { sum[1] / all[1] } else { 0.0 }))
+}
+/// Whether a stroke has one sheet of grain: it lies over itself, so that a light part would bare what a firm one covered; or it is a tap.
+pub fn one_sheet(r: Vec<R>) -> bool { short_run(r) || passes_of(r) > MANY_PASSES || over_itself(r) > OVER_ITSELF }
+/// The grain of a brush as a swatch, and how much of it a usual stroke shows.
+pub fn App.ai_paper(mut a: App, k: AiKind) -> AiPaper needs { Host, std.sys.Fs, std.tasks.Tasks } { paper_drawn(a.paper_raw(k)) }
+/// What a swatch is made of: `flat`, w x h, the paper itself, one pixel of it `unit` large; `seen`: what each touch left on it; `faint`: how much of the
+/// paint is left on bare spots.
+struct PaperRaw { out: AiPaper = AiPaper {}, go: bool = false, flat: Vec<u8> = [], w: u64 = 0, h: u64 = 0, unit: f32 = 1.0, seen: Vec<Shot> = [], faint: f32 = 0.0, deep: bool = false }
+/// The half that needs painting.
+fn App.paper_raw(mut a: App, k: AiKind) -> PaperRaw needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    let b = sample_brush(k.b)
+    let fine = grain_fine(b)
+    let out = AiPaper { name: "Grain of ${k.name}", unit: grain_unit(b, []), fine: fine }
+    // Detail smaller than this shows nowhere, and the piece would be so small that it is seen to repeat.
+    let .Some(z) = a.paper_shot(k, b, fmin(1.0 / fine, PAPER_FINE)) else { return PaperRaw { out: out } }
+    // Even light all over: spots that stand out would show where the piece repeats.
+    let flat: Vec<u8> = []
+    let soft = blurred_round(z.0, z.1, z.2, 12)
+    let rough: f32 = 0.0
+    for i in 0..z.0.len() {
+        let e = z.0[i].to_f32() - soft[i]
+        rough += e * e / z.0.len().to_f32()
+        flat.push(if b.mode == MODE_DAB { clampf(128.0 + e, 0.0, 255.0).to_u8() } else { z.0[i] })
+    }
+    if rough < 4.0 { return PaperRaw { out: out } }
+    let px = fmin(1.0 / fine, PAPER_FINE)
+    // Holes the tip has by itself are not those of the paper.
+    let holes: f32 = 0.0
+    if b.mode == MODE_DAB { if a.paper_rubs([paper_ask(k, Brush { dab: Dab { main: Tip { grain: 0, ..b.dab.main }, ..b.dab }, ..b }, k.force, 300.0 / px, px)])[0] is .Some(e) { holes = e.bare().0 } }
+    out.own = holes > 0.1
+    out.clean = out.own || b.mode == MODE_DAB && b.dab.ps.is_none()
+    // What is left of the paint on bare spots, where those are most.
+    let faint: f32 = 0.0
+    let seen: Vec<Shot> = []
+    for thin in 0..7u64 {
+        let most: f32 = 0.0
+        out.touches = []
+        let asks: Vec<Asked> = []
+        for f in TOUCHES { asks.push(paper_ask(k, b, f, 300.0 / px, px)) }
+        for r in a.paper_rubs(asks) {
+            let .Some(e) = r else { return PaperRaw { out: out } }
+            let q = e.bare()
+            seen.push(e.z.clone())
+            let share = less_holes(q.0, holes)
+            if e.thick < 0.02 { share = -1.0 }
+            if share > most {
+                most = share
+                faint = q.1
+            }
+            out.touches.push(share)
+        }
+        // A touch too light to paint is as the next one.
+        for i in 0..4u64 { if out.touches[3 - i] < 0.0 { out.touches[3 - i] = out.touches[4 - i] } }
+        for i in 0..5u64 { out.touches[i] = fmax(out.touches[i], 0.0) }
+        // Thick paint covers its paper; where it runs thin, at its rims, a little of that shows after all.
+        if b.mode != MODE_DAB || most > 0.03 || thin == 6 { break }
+        b.dab.main.flow = b.dab.main.flow * 0.6
+    }
+    PaperRaw { out: move out, go: true, flat: move flat, w: z.1, h: z.2, unit: z.3, seen: move seen, faint: faint }
+}
+/// Every pixel as the mean of those around it in a picture that repeats: past an edge comes the other side. With nothing past it the edges would seem darker
+/// than they are, and a swatch evened out by that has a pale rim: a grid all over the stroke.
+fn blurred_round(m: Vec<u8>, w: u64, h: u64, r: u64) -> Vec<f32> {
+    if w == 0 || h == 0 { return [] }
+    let pw = w + r * 2
+    let ph = h + r * 2
+    let wide: Vec<u8> = Vec.filled(pw * ph, 0)
+    // So many whole pictures further that nothing is less than none.
+    let more = (r / fmin(w.to_f32(), h.to_f32()).to_u64() + 1)
+    for y in 0..ph { for x in 0..pw { wide[y * pw + x] = m[(y + more * h - r) % h * w + (x + more * w - r) % w] } }
+    let v = blurred(wide, pw, ph, r)
+    let o: Vec<f32> = Vec.filled(w * h, 0.0)
+    for y in 0..h { for x in 0..w { o[y * w + x] = v[(y + r) * pw + x + r] } }
+    o
+}
+/// Makes a swatch let through as much as it is meant to (`mean`). Outlines of small specks have fewer nodes than those have pixels, and come out a little
+/// larger: up to a fifth of the paint was gone. greys: what is left under each outline; w, h: how large a tile is, unit: one pixel of its picture.
+fn AiSpecks.keep_true(mut k: AiSpecks, greys: Vec<f32>, w: f32, h: f32, unit: f32) {
+    if k.bits.len() == 0 || w <= 0.0 || h <= 0.0 { return }
+    let fine = 2.0 / unit
+    let page = Press { w: (w * fine).to_u64(), h: (h * fine).to_u64(), k: fine }
+    let v: Vec<f32> = Vec.filled(page.w * page.h, 1.0)
+    for i in 0..k.bits.len() {
+        let f = turns_of(page, k.bits[i].q, Mat {})
+        for y in 0..f.h {
+            let t: i32 = 0
+            for x in 0..f.w {
+                t += f.v[y * f.w + x]
+                if t != 0 { v[(y + f.y) * page.w + f.x + x] = greys[i] }
+            }
+        }
+    }
+    let drawn: f32 = 0.0
+    for e in v { drawn += (1.0 - e) / fmax(v.len().to_f32(), 1.0) }
+    if drawn < 0.0005 { return }
+    // All of its greys lighter or darker by the same part; none can be less than nothing.
+    let darkest: f32 = 0.0
+    for e in greys { darkest = fmax(darkest, 1.0 - e) }
+    let by = fmin((1.0 - k.mean) / drawn, 1.0 / fmax(darkest, 0.001))
+    let was: f32 = 1.0
+    for i in 0..k.bits.len() {
+        let left = clampf(1.0 - (1.0 - greys[i]) * by, 0.0, 1.0)
+        k.bits[i].op = clampf(1.0 - left / fmax(was, 0.001), 0.0, 1.0)
+        was = left
+    }
+    k.mean = 1.0 - drawn * by
+}
+/// The part of a paper that has grain: from and to, across and down. Many a scanned paper fades to nothing at its edges: nobody sees that in a stroke, but
+/// in a swatch it is a grid of pale bands.
+fn grain_within(m: Vec<u8>, w: u64, h: u64) -> [u64; 4] {
+    let o: [u64; 4] = [0, w, 0, h]
+    for way in 0..2u64 {
+        let n = if way == 0 { w } else { h }
+        let across = if way == 0 { h } else { w }
+        if n < 24 || across == 0 { continue }
+        // How rough every line is, a few together.
+        let one: Vec<f32> = []
+        for i in 0..n {
+            let mean: f32 = 0.0
+            for q in 0..across { mean += (if way == 0 { m[q * w + i] } else { m[i * w + q] }).to_f32() / across.to_f32() }
+            let sum: f32 = 0.0
+            for q in 0..across {
+                let e = (if way == 0 { m[q * w + i] } else { m[i * w + q] }).to_f32() - mean
+                sum += e * e / across.to_f32()
+            }
+            one.push(std.f32.sqrt(sum))
+        }
+        let line: Vec<f32> = []
+        for i in 0..n {
+            let a = if i > 2 { i - 2 } else { 0 }
+            let b = if i + 3 < n { i + 3 } else { n }
+            let sum: f32 = 0.0
+            for q in a..b { sum += one[q] / (b - a).to_f32() }
+            line.push(sum)
+        }
+        let v = line.clone()
+        v.sort_by { p, q => if p < q { Ordering.Less } else { if p > q { Ordering.Greater } else { Ordering.Equal } } }
+        let least = v[n / 2] * 0.75
+        // No more than a third from every side: what is left has to be paper still.
+        let a: u64 = 0
+        while a < n / 3 && line[a] < least { a += 1 }
+        let b = n
+        while b > n - n / 3 && line[b - 1] < least { b -= 1 }
+        o[way * 2] = a
+        o[way * 2 + 1] = b
+    }
+    o
+}
+/// How much the places of a paper keep, the deepest first, where `keep` of the paint is left on the whole. Seen in light strokes: every strength there is,
+/// a few places black, a few bare, most in between. A hard cut makes flakes of it.
+fn grain_row(keep: f32) -> Vec<f32> {
+    // Nothing in a light stroke is quite as strong as the paint of a firm one.
+    let top = clampf(0.62 + keep * 0.6, 0.0, 1.0)
+    let g = top / clampf(keep, 0.02, top * 0.999) - 1.0
+    let row: Vec<f32> = []
+    for d in 0..DEPTHS { row.push(top * std.f32.pow((d.to_f32() + 0.5) / DEPTHS.to_f32(), g)) }
+    row
+}
+/// Goes on below the barest a brush leaves of its paper by itself, for one that is painted solid: its light strokes would else only be paler. all: the whole
+/// way from solid paint on, for a brush whose grain does not go by the paper.
+fn deeper(mut shares: Vec<f32>, mut keeps: Vec<Vec<f32>>, all: bool) {
+    let low: f32 = 1.0
+    if all {
+        shares.truncate(0)
+        keeps.truncate(0)
+        shares.push(0.0)
+        keeps.push(Vec.filled(DEPTHS, 1.0))
+    } else {
+        let n = keeps.len()
+        if n == 0 { return }
+        low = 0.0
+        for e in keeps[n - 1] { low += e / DEPTHS.to_f32() }
+        if low < DEEPEST + 0.04 { return }
+    }
+    let last = shares[shares.len() - 1]
+    let more = std.f32.ceil((low - DEEPEST) / 0.08)
+    for i in 1..=more.to_u64() {
+        keeps.push(grain_row(mixf(low, DEEPEST, i.to_f32() / more)))
+        // They are only told apart by this, and go up.
+        shares.push(std.f32.round(mixf(last, 0.95, i.to_f32() / more) * 100.0) / 100.0)
+    }
+}
+const DEEPEST: f32 = 0.1
+/// The half that is thinking alone: a piece that repeats, and outlines of its specks.
+fn paper_drawn(q: PaperRaw) -> AiPaper {
+    let out = q.out.clone()
+    if !q.go { return out }
+    let flat = q.flat.clone()
+    let z = (0u64, q.w, q.h, q.unit)
+    let fine = out.fine
+    // How much paint each height of the paper keeps, for every share of it that is bare. The samples were painted on this very paper.
+    let rows = rows_seen(q.seen, PaperTile { px: flat.clone(), w: z.1, h: z.2, per: z.3, fine: fine }, q.faint)
+    let shares = even_shares(rows.0)
+    let keeps = rows_at(rows.0, shares)
+    if q.deep {
+        deeper(mut shares, mut keeps, rows.1)
+        // Outlines round off the smallest specks: they come out so much larger. Where they need not lie on those of the app that can be made good.
+        if rows.1 { z.3 *= FINER }
+    }
+    let some = grain_within(flat, z.1, z.2)
+    let cut = (some[1] - some[0] < z.1, some[3] - some[2] < z.2)
+    if cut.0 || cut.1 {
+        let m: Vec<u8> = []
+        for y in some[2]..some[3] { for x in some[0]..some[1] { m.push(flat[y * z.1 + x]) } }
+        flat = move m
+        z.1 = some[1] - some[0]
+        z.2 = some[3] - some[2]
+    }
+    let side = PAPER_SIDE
+    let least: f32 = 0.8
+    for turn in 0..6u64 {
+        let w = z.1
+        let h = z.2
+        let two = flat.clone()
+        // A small paper repeats as it does in the app; of a large one a piece has to do.
+        if cut.0 || w.to_f32() > side * 1.2 {
+            let c = fmin(side * 1.12, w.to_f32()).to_u64()
+            let m: Vec<u8> = []
+            for y in 0..h { for x in 0..c { m.push(two[y * w + x]) } }
+            w = best_repeat(m, c, h, c / 9, false)
+            two = wound(m, c, h, w, c / 9)
+        }
+        if cut.1 || h.to_f32() > side * 1.2 {
+            let c = fmin(side * 1.12, h.to_f32()).to_u64()
+            two.truncate(w * c)
+            h = best_repeat(two, w, c, c / 9, true)
+            two = flipped_over(wound(flipped_over(two, w, c), c, w, h, c / 9), h, w)
+        }
+        let count: Vec<u64> = Vec.filled(257, 0)
+        for e in two { count[e.to_u64()] += 1 }
+        let rim: u64 = 3
+        let pw = w + rim * 2
+        let ph = h + rim * 2
+        let more: Vec<u8> = Vec.filled(pw * ph, 0)
+        for y in 0..ph { for x in 0..pw { more[y * pw + x] = two[(y + h - rim) % h * w + (x + w - rim) % w] } }
+        let points: u64 = 0
+        out.kinds = []
+        out.tile = PaperTile { px: two.clone(), w: w, h: h, per: z.3, fine: fine }
+        out.tile.shares = shares.clone()
+        for t in 0..shares.len() {
+            let k = AiSpecks { share: shares[t] }
+            let mine: u64 = 0
+            // How much paint each of its outlines leaves.
+            let greys: Vec<f32> = []
+            let row = keeps[t].clone()
+            // The strongest there is lies over all of it, the rest is told against that.
+            let over = if q.deep && t > 0 { row[DEPTHS - 1] } else { 1.0 }
+            if over < 0.97 { for d in 0..DEPTHS { row[d] = row[d] / over } } else { over = 1.0 }
+            let steps = if t == 0 { [] } else { keep_steps(row) }
+            // Every tone of the picture: how much of the paper is as deep as that or deeper.
+            let left: Vec<f32> = Vec.filled(257, 1.0)
+            let was: f32 = 1.0
+            for s in steps {
+                let at: u64 = 256
+                let n: u64 = 0
+                let want = s.0 * two.len().to_f32()
+                while at > 1 && n.to_f32() < want {
+                    at -= 1
+                    n += count[at]
+                }
+                // A tie takes the nearer share.
+                if at < 255 && n.to_f32() - want > want - (n - count[at]).to_f32() {
+                    n -= count[at]
+                    at += 1
+                }
+                if n == 0 || s.1 >= was { continue }
+                for q in at..257 { left[q] = s.1 }
+                let r = borders(over_tone(more, pw, ph, at.to_f32()), more, Shot { w: pw, h: ph }, Tinted {}, least)
+                let bit = AiBit { op: 1.0 - s.1 / was }
+                was = s.1
+                let from: u64 = 0
+                for e in r.ends {
+                    let ring: Vec<P> = []
+                    for i in from..e { ring.push(r.p[i]) }
+                    from = e
+                    let q = poly_path(thin_ring(ring, 0.35))
+                    if q.a.len() < 3 { continue }
+                    mine += q.a.len()
+                    q.map(Mat { a: z.3, d: z.3, e: 0.0 - rim.to_f32() * z.3, f: 0.0 - rim.to_f32() * z.3 })
+                    bit.q.push(move q)
+                }
+                if bit.q.len() > 0 {
+                    k.bits.push(move bit)
+                    greys.push(s.1)
+                }
+            }
+            if steps.len() > 0 {
+                k.mean = 0.0
+                for q in 0..256u64 { k.mean += left[q] * count[q].to_f32() / two.len().to_f32() }
+            }
+            k.keep_true(greys, w.to_f32() * z.3, h.to_f32() * z.3, z.3)
+            if over < 1.0 {
+                // Under all the others, as every shade is laid over the one before and hides it. A little over its edges, so that no line shows between one
+                // piece and the next.
+                let e = 1.0
+                let all: Vec<AiBit> = [AiBit { op: 1.0 - over, q: [poly_path([pt(0.0 - e, 0.0 - e), pt(w.to_f32() * z.3 + e, 0.0 - e), pt(w.to_f32() * z.3 + e, h.to_f32() * z.3 + e), pt(0.0 - e, h.to_f32() * z.3 + e)])] }]
+                for b in k.bits { all.push(b.clone()) }
+                k.bits = move all
+                k.mean *= over
+                for q in 0..left.len() { left[q] *= over }
+            }
+            points = if mine > points { mine } else { points }
+            out.tile.left.push(move left)
+            out.tile.means.push(k.mean)
+            out.kinds.push(move k)
+            out.tile.words.push(out.word_used(t))
+        }
+        out.w = w.to_f32() * z.3
+        out.h = h.to_f32() * z.3
+        let limit = if q.deep { DEEP_POINTS } else { PAPER_POINTS }
+        if points <= limit { return out }
+        // A smaller piece of paper rather than a coarser one, as far as that goes; then without its smallest specks.
+        let small = if q.deep { DEEP_SIDE } else { PAPER_LEAST }
+        if side > small { side = fmax(fmin(side, fmax(w.to_f32(), h.to_f32())) * std.f32.sqrt(limit.to_f32() / points.to_f32()) * 0.97, small) } else { least = least * 1.6 }
+    }
+    out
+}
+/// Takes the grain out of a sample of the brush, along the line, so that its bristles are left, as strong as they are between the grain.
+pub fn bare_bristles(m: Vec<u8>, w: u64, h: u64, k: f32, p: AiPaper, mean: f32, half: f32) -> Vec<u8> {
+    let far = fmax(fmin(fmax(p.fine * 10.0, half * 0.7), half) * k, 1.0).to_u64()
+    let o: Vec<u8> = Vec.filled(w * h, 0)
+    for y in 0..h {
+        // Never past the ends of the paint, or those would fade.
+        let a: u64 = 0
+        while a < w && m[y * w + a] < 8 { a += 1 }
+        let b = w
+        while b > a && m[y * w + b - 1] < 8 { b -= 1 }
+        if b == a { continue }
+        let sum: Vec<f32> = [0.0]
+        for x in a..b { sum.push(sum[x - a] + m[y * w + x].to_f32()) }
+        for x in a..b {
+            let lo = if x > a + far { x - far } else { a }
+            let hi = if x + far + 1 < b { x + far + 1 } else { b }
+            o[y * w + x] = clampf((sum[hi - a] - sum[lo - a]) / (hi - lo).to_f32() / mean + 0.5, 0.0, 255.0).to_u8()
+        }
+    }
+    o
+}
+/// Bristles of a light stroke as if they had all the paint there is: the darkest lines are full, and what lies between them stays as much paler as it was.
+fn as_dark_as_can_be(mut m: Vec<u8>) {
+    let count: Vec<u64> = Vec.filled(256, 0)
+    let all: u64 = 0
+    for e in m { if e > 7 {
+        count[e.to_u64()] += 1
+        all += 1
+    } }
+    if all == 0 { return }
+    let top: u64 = 255
+    let seen: u64 = 0
+    while top > 8 && (seen + count[top]) * 20 < all {
+        seen += count[top]
+        top -= 1
+    }
+    for i in 0..m.len() { m[i] = clampf(m[i].to_f32() * 250.0 / top.to_f32(), 0.0, 255.0).to_u8() }
+}
+/// From the piece of paper to where it lies under a stroke.
+pub fn AiPaper.under(p: AiPaper, s: Shape) -> Mat {
+    let g = grain_unit(s.brush, s.lie) / fmax(p.unit, 0.00001)
+    if s.lie.len() < 7 { return Mat { a: g, d: g } }
+    let l = s.lie.clone()
+    let det = l[0] * l[3] - l[1] * l[2]
+    if std.f32.abs(det) < 1.0e-9 { return Mat { a: g, d: g } }
+    Mat { a: l[3] / det * g, b: 0.0 - l[1] / det * g, c: 0.0 - l[2] / det * g, d: l[0] / det * g, e: (l[2] * l[5] - l[3] * l[4]) / det, f: (l[1] * l[4] - l[0] * l[5]) / det }
+}
+/// The swatch, for the Swatches panel.
+/// from: the same paper with its outlines.
+fn AiFile.put_paper(mut w: AiFile, p: AiPaper, from: AiPaper, i: u64) {
+    if from.kinds[i].bits.len() == 0 { return }
+    let v: Vec<(f64, Vec<Path>)> = []
+    let left: f64 = 1.0
+    for b in from.kinds[i].bits {
+        // Nested outlines, each darker than the one around it: plain greys, so nothing in it is see-through.
+        left = left * (1.0 - b.op.to_f64())
+        v.push((left, b.q.clone()))
+    }
+    w.put_swatch(p.word(i), p.w, p.h, 1.0, v)
+}
+/// A swatch that repeats: a ground in one grey, and on it outlines in others. They may reach past its borders, which cut them off.
+fn AiFile.put_swatch(mut w: AiFile, name: str, wide: f32, high: f32, ground: f64, v: Vec<(f64, Vec<Path>)>) {
+    let f = AiFile { k: w.k }
+    let s = AiWay { pre: "%_" }
+    f.box_on(mut s, -0.5, -0.5, wide.to_f64() + 1.0, high.to_f64() + 1.0)
+    f.put_way(mut s, (ground, ground, ground), 1.0, false)
+    for b in v {
+        for q in b.1 { f.path_on(mut s, q) }
+        f.put_way(mut s, (b.0, b.0, b.0), 1.0, false)
+    }
+    let o = std.mem.replace(mut w.pats, std.bytes.Bytes.new())
+    let n = ai_text_of(name)
+    o.push_str("%AI3_BeginPattern: ($n)\n($n) ")
+    let x = wide.to_f64() * w.k
+    let y = 0.0 - high.to_f64() * w.k
+    let box: Vec<f64> = [0.0, y, x, 0.0]
+    for v in box { put_fine(mut o, v) }
+    o.push_str("\n%_0 A\n%_0 Xw\n%_0 Ae\n%_u\n%_4 As\n%_0 1 0 0 0 Xy\n%_0 J 0 j 1 w 10 M []0 d\n%_0 XR\n")
+    let ring: Vec<(f64, f64, str)> = [(0.0, 0.0, "m"), (x, 0.0, "L"), (x, y, "L"), (0.0, y, "L"), (0.0, 0.0, "L")]
+    for e in ring {
+        o.push_str("%_")
+        put_n(mut o, e.0)
+        put_n(mut o, e.1)
+        o.push_str("${e.2}\n")
+    }
+    o.push_str("%_n\n")
+    o.push_bytes(f.o.view_of())
+    o.push_str("%_U\nE\n%AI3_EndPattern\n%AI5_End_NonPrinting--\n%AI5_Begin_NonPrinting\nNp\n")
+    w.pats = move o
+}
+/// A part of a stroke that shows its paper in one way: which of the swatches, and the outline of that part. The first is the whole sheet.
+/// areas: the same, place by place, see ai_weave.blood.
+pub struct AiSheet { m: Mat = Mat {}, whole: str = "", parts: Vec<(str, Vec<P>)> = [], areas: Vec<(str, Vec<Path>)> = [] }
+/// How the grain lies under one stroke, that goes along `r`; and how much paint is left through it.
+/// `much`: how strong it is on the whole; `shown`: the share of bare paper that was seen on it.
+pub fn AiPaper.sheet(p: AiPaper, s: Shape, r: Vec<R>, much: f32, shown: Option<f32>) -> (AiSheet, f32) {
+    let o = AiSheet { m: p.under(s) }
+    let n = r.len()
+    if n == 0 || p.kinds.len() == 0 { return (o, 1.0) }
+    // A stroke that goes to and fro over itself is as closed as its firmest passes; pieces laid along it one after another would bare what lies
+    // under every light one.
+    // A tap is thin paint, whatever the pen pressed: it shows as much paper as that.
+    if one_sheet(r) {
+        if shown is .Some(e) {
+            let i = p.nearest(e)
+            if p.kinds[i].drawn() { o.whole = p.word(i) }
+            return (o, fmax(p.kinds[i].mean, 0.05))
+        }
+        // How closed that is shows in how strong it came out: as bare as makes it that strong with solid paint.
+        let want = clampf(much / fmax(s.sc.a * s.brush.opacity, 0.01), 0.0, 1.0)
+        let t: u64 = 0
+        // Never barer than the lightest touch leaves it: a stroke is weak for other reasons too, like the gaps between its bristles.
+        let most: f32 = 0.0
+        for e in p.touches { most = fmax(most, e) }
+        let end = p.nearest(most)
+        for i in 1..=end { if i < p.kinds.len() && std.f32.abs(p.kinds[i].mean - want) < std.f32.abs(p.kinds[t].mean - want) { t = i } }
+        if p.kinds[t].drawn() { o.whole = p.word(t) }
+        return (o, clampf(p.kinds[t].mean, 0.05, 1.0))
+    }
+    // Which touch where, without flicker: a part is at least about as long as the stroke is wide.
+    let v: Vec<(u64, u64)> = []
+    let sum: f32 = 0.0
+    let len: f32 = 0.0
+    let share: Vec<f32> = Vec.filled(p.kinds.len(), 0.0)
+    let force = r[0].f
+    for i in 0..n {
+        let l = if i > 0 { r[i].s - r[i - 1].s } else { 0.01 }
+        force = mixf(force, r[i].f, clampf(l / fmax(r[i].h * 0.5, 0.01), 0.0, 1.0))
+        let t = p.at(force)
+        sum += p.kinds[t].mean * l * r[i].h
+        len += l * r[i].h
+        share[t] += l * r[i].h
+        if v.len() == 0 || v[v.len() - 1].1 != t && r[i].s - r[v[v.len() - 1].0].s > r[i].h { v.push((i, t)) }
+    }
+    let lead: u64 = 0
+    for t in 1..share.len() { if share[t] > share[lead] { lead = t } }
+    let word = p.kinds[lead].drawn()
+    o.whole = if word { p.word(lead) } else { "" }
+    let firm: Vec<f32> = []
+    for i in 0..v.len() {
+        if v[i].1 == lead { continue }
+        let a = v[i].0
+        let b = if i + 1 < v.len() { v[i + 1].0 } else { n - 1 }
+        if b <= a { continue }
+        let left: Vec<P> = []
+        let right: Vec<P> = []
+        let last = r[a].s - 1.0e6
+        for k in a..=b {
+            let e = r[k]
+            if k > a && k < b && e.s - last < e.h * 0.5 { continue }
+            last = e.s
+            let d = if e.d.len() > 0.5 { e.d } else { pt(1.0, 0.0) }
+            // A little past both ends of the stroke, and over the part before.
+            let c = e.p.add(d.mul(if k == a { if a == 0 { 0.0 - e.h * 1.5 } else { -0.2 } } else { if k == n - 1 { e.h * 1.5 } else { 0.0 } }))
+            let side = d.perp().mul(e.h * 1.4 + 1.0)
+            left.push(c.add(side))
+            right.push(c.sub(side))
+        }
+        while (try right.pop()).ok() is .Some(q) { left.push(q) }
+        o.parts.push((if p.kinds[v[i].1].drawn() { p.word(v[i].1) } else { "" }, move left))
+        firm.push(0.0 - p.kinds[v[i].1].share)
+    }
+    // Where two of them meet the firmer one shows.
+    let order: Vec<u64> = []
+    for i in 0..o.parts.len() { order.push(i) }
+    order.sort_by { x, y => if firm[x] < firm[y] { Ordering.Less } else { if firm[x] > firm[y] { Ordering.Greater } else { Ordering.Equal } } }
+    let sorted: Vec<(str, Vec<P>)> = []
+    for i in order { sorted.push(o.parts[i].clone()) }
+    o.parts = move sorted
+    (o, clampf(sum / fmax(len, 0.0001), 0.05, 1.0))
+}
+fn AiSheet.on(o: AiSheet) -> bool {
+    if !o.whole.is_empty() || o.areas.len() > 0 { return true }
+    for q in o.parts { if !q.0.is_empty() { return true } }
+    false
+}
+/// The mask of one stroke, among what is written about it: a sheet as large as the canvas and more. Past it paint is whole.
+fn AiFile.put_sheet(mut w: AiFile, o: AiSheet, z: Zone) {
+    w.o.push_str("%_/Mask :\n%_0 /Bool (Inverted) ,\n%_0 /Bool (Clipping) ,\n%_0 /Bool (Disabled) ,\n%_X=\n%_0 Ae\n%_u\n%_4 As\n")
+    let more = fmax(z.w, z.h) * 0.25
+    let all: Vec<P> = [pt(z.x - more, z.y - more), pt(z.x + z.w + more, z.y - more), pt(z.x + z.w + more, z.y + z.h + more), pt(z.x - more, z.y + z.h + more)]
+    w.put_piece(o.whole, o.m, all)
+    for q in o.parts { w.put_piece(q.0, o.m, q.1) }
+    for q in o.areas { w.put_areas(q.0, o.m, q.1) }
+    w.o.push_str("%_U\n%_9 () XW\n%_X+\n%_ (Art) ,\n%_0 /Bool (Linked) ,\n%_; (AI9_Mask) ,\n")
+}
+fn AiFile.put_piece(mut w: AiFile, name: str, m: Mat, v: Vec<P>) { if v.len() > 2 { w.put_areas(name, m, [poly_path(v)]) } }
+/// Several outlines as one, with holes where one lies in another, filled with a swatch; or white without one.
+fn AiFile.put_areas(mut w: AiFile, name: str, m: Mat, v: Vec<Path>) {
+    let s = AiWay { pre: "%_" }
+    for q in v { w.path_on(mut s, q) }
+    if name.is_empty() { return w.put_way(mut s, (1.0, 1.0, 1.0), 1.0, false) }
+    if even_tone(name) is .Some(g) { return w.put_way(mut s, (g.to_f64(), g.to_f64(), g.to_f64()), 1.0, name == SHOWS_NOTHING) }
+    if !w.seen.contains(name) { w.seen.push(name.clone()) }
+    w.shut(mut s)
+    if s.n == 0 { return }
+    if s.n > 1 { w.o.push_str("%_*u\n") }
+    w.o.push_str("%_0 O\n%_(${ai_text_of(name)}) 0 0 1 1 0 0 0 0 0 [")
+    for v in [m.a, 0.0 - m.b, 0.0 - m.c, m.d] { put_fine(mut w.o, v.to_f64()) }
+    put_n(mut w.o, (m.e.to_f64() - w.x) * w.k)
+    put_n(mut w.o, w.top - m.f.to_f64() * w.k)
+    w.o.push_str("] p\n%_0 1 0 0 0 Xy\n%_${if s.n > 1 { "1" } else { "0" }} XR\n")
+    w.o.push_bytes(s.o.view_of())
+    if s.n > 1 { w.o.push_str("%_*U\n") }
+}

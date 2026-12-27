@@ -1,0 +1,38 @@
+/// How much paint a tap gets in Illustrator.
+namespace drawslop
+
+priv fn tap_square(half: f32) -> Path { poly_path([pt(0.0 - half, 0.0 - half), pt(half, 0.0 - half), pt(half, half), pt(0.0 - half, half)]) }
+test "the paint of artwork counts what lies in each other once" {
+    assert std.f32.abs(art_ink([AiBit { op: 0.5, q: [tap_square(10.0)] }]) - 200.0) < 0.5
+    // The same twice over is three quarters, not a whole.
+    assert std.f32.abs(art_ink([AiBit { op: 0.5, q: [tap_square(10.0)] }, AiBit { op: 0.5, q: [tap_square(10.0)] }]) - 300.0) < 0.5
+    let hole = tap_square(5.0)
+    hole.a.reverse()
+    assert std.f32.abs(art_ink([AiBit { op: 1.0, q: [tap_square(10.0), hole] }]) - 300.0) < 0.5
+}
+test "a light tap is as light as it was, one stronger than the print makes the print stronger" {
+    provide { Host, std.sys.Host } {
+        let a = App {}
+        let b = Brush { size: 20.0, min_size: 1.0, mode: MODE_DAB }
+        let ids: Vec<u64> = []
+        for x in [0.0f32, 100.0] { ids.push(a.alloc(Shape { paths: [Path { a: [corner_at(pt(x, 0.0))] }], brush: b })) }
+        let h: f32 = 0.0
+        for e in paint_run(a.pool[ids[0]].sh.paths[0], b) { h = fmax(h, e.h) }
+        for much in [0.05f32, 2.0] {
+            let j = StrokeJob { kinds: [AiKind { name: "Pencil, tap", how: LIVE_SCATTER, dot: true, b: b, half: h, bits: [AiBit { op: 0.2, q: [tap_square(h)] }] }] }
+            let one = art_ink(j.kinds[0].bits)
+            for i in 0..2u64 {
+                j.of.insert(ids[i], 0)
+                j.mixed.push((0, ids[i]))
+                j.ink.insert(ids[i], one * much * (if i == 0 { 0.5 } else { 1.0 }))
+            }
+            a.settle_taps(mut j)
+            // What they get is what they had.
+            for i in 0..2u64 {
+                let got = art_ink(j.kinds[0].bits) * (j.strong.lookup(ids[i]) ?? 9.0)
+                let want = one * much * (if i == 0 { 0.5 } else { 1.0 })
+                assert std.f32.abs(got - want) < want * 0.12
+            }
+        }
+    }
+}

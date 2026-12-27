@@ -1,0 +1,175 @@
+namespace drawslop
+
+/// A pen line as it comes out of the hand: a wavy path with a shaky width, thin at both ends.
+priv fn hand_line(n: u64, closed: bool) -> Path {
+    let s: Vec<S> = []
+    for i in 0..n {
+        let t = i.to_f32() / (n - 1).to_f32()
+        let body = fmin(1.0, fmin(t, 1.0 - t) * 12.0)
+        let f = body * (0.65 + 0.2 * std.f32.sin(t * 9.0) + 0.03 * std.f32.sin(t * 170.0))
+        let g = t * 6.2831853
+        let p = if closed { pt(std.f32.cos(g) * 300.0, std.f32.sin(g) * 200.0 + 30.0 * std.f32.sin(g * 5.0)) } else { pt(t * 900.0, 90.0 * std.f32.sin(t * 11.0) + 6.0 * std.f32.sin(t * 60.0)) }
+        s.push(S { p: p, w: 0.08 + 0.92 * f, f: f })
+    }
+    fit(s, closed, 0.4, 0.04)
+}
+/// Largest difference in width between two paths, at the same shares of their length.
+priv fn width_gap(a: Path, b: Path) -> f32 {
+    let worst: f32 = 0.0
+    for i in 0..=400u64 {
+        let u = i.to_f32() / 400.0
+        worst = fmax(worst, std.f32.abs(path_at_share(a, u).w - path_at_share(b, u).w))
+    }
+    worst
+}
+priv fn path_gap(a: Path, b: Path) -> f32 {
+    let f = flatten(b, 0.01, 4)
+    let worst: f32 = 0.0
+    for s in flatten(a, 0.05, 4) {
+        let d: f32 = 1.0e9
+        for k in 1..f.len() { d = fmin(d, seg_dist(s.p, f[k - 1].p, f[k].p)) }
+        worst = fmax(worst, d)
+    }
+    worst
+}
+priv const PLAIN: Brush = Brush { size: 30.0, min_size: 0.08 }
+
+test "only width points that matter are shown, and they keep the width" {
+    for closed in [false, true] {
+        let q = hand_line(400, closed)
+        let v = width_points(q, PLAIN)
+        assert v.len() < 32
+        let w = Path { ws: v.clone(), ..q.clone() }
+        assert width_gap(q, w) < 0.045
+        assert width_points(w, PLAIN).len() == v.len()
+    }
+    // A line of one width needs its two ends only.
+    let r = Path { a: [corner_at(pt(0.0, 0.0)), corner_at(pt(50.0, 0.0)), corner_at(pt(100.0, 20.0))] }
+    assert width_points(r, PLAIN).len() == 2
+}
+test "simplifying stays within its error, for path and width apart" {
+    for closed in [false, true] {
+        let q = hand_line(500, closed)
+        let z = peel_path(q, PLAIN, true)
+        let was_n = q.a.len()
+        let was_w = z.ws.len()
+        for i in 1..=10u64 {
+            let s = i.to_f32() / 10.0
+            let a = z.at(s, 0.0)
+            assert a.a.len() <= was_n && path_gap(a, q) <= z.node_tol(s) * 1.25 + 0.05
+            // The path got simpler; the width did not notice.
+            assert a.ws.len() == z.ws.len() && (s > 0.5 || width_gap(a, q) < 0.09)
+            was_n = a.a.len()
+            let b = z.at(0.0, s)
+            assert b.ws.len() <= was_w && width_gap(b, q) <= z.width_tol(s) * 1.3 + 0.03
+            assert b.a.len() == q.a.len() && path_gap(b, q) < 0.03
+            was_w = b.ws.len()
+        }
+        assert was_n <= 6 && was_w <= 5
+        let same = z.at(0.0, 0.0)
+        assert same.a.len() == q.a.len() && same.ws.len() == 0
+    }
+}
+test "corners stay corners however simple it gets" {
+    let q = Path {}
+    let hs = [pt(0.0, 0.0), pt(200.0, 10.0), pt(190.0, 160.0), pt(20.0, 150.0)]
+    // Four sides with a bump in the middle of each and nodes every little way.
+    for k in 0..3u64 { for j in 0..12u64 {
+        let t = j.to_f32() / 12.0
+        let d = hs[k + 1].sub(hs[k])
+        let p = hs[k].add(d.mul(t)).add(d.unit().perp().mul(std.f32.sin(t * 3.1415927) * 2.0))
+        q.a.push(Anchor { p: p, i: p.sub(d.mul(0.02)), o: p.add(d.mul(0.02)), smooth: j > 0 })
+    } }
+    q.a.push(corner_at(hs[3]))
+    for k in 1..3u64 { q.a[k * 12].i = q.a[k * 12].p.sub(hs[k].sub(hs[k - 1]).mul(0.02)) }
+    for s in [0.3f32, 0.6, 1.0] {
+        let a = peel_path(q, PLAIN, true).at(s, 0.0)
+        for c in hs {
+            let on = false
+            for e in a.a { if e.p.dist(c) < 0.001 { on = true } }
+            assert on
+        }
+        assert path_gap(a, q) < 2.5
+    }
+    assert peel_path(q, PLAIN, true).at(1.0, 0.0).a.len() == 4
+}
+test "tapers at the start and the end stay" {
+    let q = hand_line(500, false)
+    for s in [0.3f32, 0.7, 1.0] {
+        let a = peel_path(q, PLAIN, true).at(s, s)
+        assert path_at_share(a, 0.0).w < 0.2 && path_at_share(a, 1.0).w < 0.2
+        // Full width again soon after the start, and until shortly before the end.
+        assert path_at_share(a, 0.14).w > 0.35 && path_at_share(a, 0.86).w > 0.3
+    }
+}
+test "pressure survives when nodes go" {
+    let q = hand_line(500, false)
+    let a = peel_path(q, PLAIN, true).at(0.8, 0.0)
+    assert a.a.len() < q.a.len() / 2
+    for i in 0..=50u64 {
+        let u = i.to_f32() / 50.0
+        assert std.f32.abs(path_at_share(a, u).f - path_at_share(q, u).f) < 0.09
+    }
+}
+test "fewer nodes than the old way for the same closeness" {
+    let q = hand_line(600, false)
+    let z = peel_path(q, PLAIN, true)
+    for s in [0.35f32, 0.5, 0.65] {
+        let a = z.at(s, 0.0)
+        let far = path_gap(q, a)
+        let b = fit(flatten(q, 0.05, 6), false, far, 9.0)
+        assert a.a.len() <= b.a.len() + 1
+    }
+}
+test "a pull on the width lands exactly under the pen and leaves the rest alone" {
+    let v: Vec<Wp> = [Wp { at: 0.0, w: 0.1 }, Wp { at: 0.2, w: 1.0 }, Wp { at: 0.5, w: 0.6 }, Wp { at: 0.8, w: 0.9 }, Wp { at: 1.0, w: 0.1 }]
+    for closed in [false, true] { for i in 0..20u64 { for to in [0.0f32, 0.3, 0.75, 2.0, 6.0] {
+        // Round a closed path the last point is the first one again.
+        if closed && v.len() == 5 { v.truncate(4) }
+        let u = i.to_f32() / 20.0
+        let r = pull_width(v, closed, u, .None, to, 8.0, 0.0)
+        assert r.len() == v.len() && std.f32.abs(width_in(r, closed, u) - to) < 0.002
+        let kept: u64 = 0
+        for k in 0..v.len() { if r[k].w == v[k].w { kept += 1 } }
+        assert kept + 2 >= v.len()
+    } } }
+    let r = pull_width(v, false, 0.51, .Some(2), 1.4, 8.0, 0.02)
+    assert r[1].w == 1.0 && r[3].w == 0.9 && std.f32.abs(width_in(r, false, 0.51) - 1.4) < 0.002
+}
+test "cutting, joining, turning round and closing carry the width points along" {
+    let q = peel_path(hand_line(400, false), PLAIN, true).at(0.5, 0.3)
+    for at in [0.3f64, 1.5, 2.2] {
+        let v = split_path(q, at)
+        assert v.len() == 2 && v[0].ws.len() > 1 && v[1].ws.len() > 1
+        let u = ruler(v[0]).len / ruler(q).len
+        for i in 1..20u64 {
+            let x = i.to_f32() / 20.0
+            let s = if x < u { path_at_share(v[0], x / u) } else { path_at_share(v[1], (x - u) / (1.0 - u)) }
+            assert std.f32.abs(s.w - path_at_share(q, x).w) < 0.08
+        }
+        let j = join_paths(v)
+        assert j.len() == 1 && width_gap(j[0], q) < 0.08
+    }
+    let f = q.clone()
+    flip_path(mut f)
+    assert std.f32.abs(path_at_share(f, 0.3).w - path_at_share(q, 0.7).w) < 0.002
+    let n = with_node(q, 1, 0.4)
+    assert width_gap(n, q) < 0.01 && n.ws.len() == q.ws.len()
+    let gone: Vec<bool> = Vec.filled(n.a.len(), false)
+    gone[2] = true
+    assert width_gap(without_nodes(n, gone), q) < 0.03
+}
+test "a very long stroke simplifies in a moment" {
+    let q = Path {}
+    for i in 0..4000u64 {
+        let g = i.to_f32() * 0.11
+        let r = 60.0 + 0.3 * i.to_f32()
+        let p = pt(std.f32.cos(g) * r, std.f32.sin(g) * r)
+        let d = pt(0.0 - std.f32.sin(g), std.f32.cos(g)).mul(r * 0.0367)
+        q.a.push(Anchor { p: p, i: p.sub(d), o: p.add(d), w: 0.5 + 0.3 * std.f32.sin(g * 0.7) + 0.02 * rand01(i), f: 0.5 })
+    }
+    let o = peel_path(q, PLAIN, true)
+    let a = o.at(0.3, 0.3)
+    // No further off than what this slider position allows.
+    assert a.a.len() < 1500 && a.ws.len() < 400 && path_gap(Path { a: a.a.slice(0, 5) }, q) <= o.node_tol(0.3)
+}

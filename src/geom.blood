@@ -1,0 +1,548 @@
+/// Points, cubic curves, least-squares curve fitting and polygons (booleans: see plane.blood).
+namespace drawslop
+
+@derive(Copy, std.Json)
+pub struct P { x: f32 = 0.0, y: f32 = 0.0 }
+
+@inline pub fn pt(x: f32, y: f32) -> P { P { x: x, y: y } }
+@inline pub fn P.add(a: P, b: P) -> P { pt(a.x + b.x, a.y + b.y) }
+@inline pub fn P.sub(a: P, b: P) -> P { pt(a.x - b.x, a.y - b.y) }
+@inline pub fn P.mul(a: P, k: f32) -> P { pt(a.x * k, a.y * k) }
+@inline pub fn P.dot(a: P, b: P) -> f32 { a.x * b.x + a.y * b.y }
+@inline pub fn P.cross(a: P, b: P) -> f32 { a.x * b.y - a.y * b.x }
+@inline pub fn P.len(a: P) -> f32 { std.f32.sqrt(a.x * a.x + a.y * a.y) }
+@inline pub fn P.dist(a: P, b: P) -> f32 { a.sub(b).len() }
+@inline pub fn P.perp(a: P) -> P { pt(0.0 - a.y, a.x) }
+@inline pub fn P.mix(a: P, b: P, t: f32) -> P { pt(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t) }
+pub fn P.unit(a: P) -> P {
+    let l = a.len()
+    if l > 0.000001 { a.mul(1.0 / l) } else { pt(0.0, 0.0) }
+}
+@inline pub fn fmin(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline pub fn fmax(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline pub fn clampf(x: f32, lo: f32, hi: f32) -> f32 { if x < lo { lo } else { if x > hi { hi } else { x } } }
+@inline pub fn mixf(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+/// Affine transform: x' = a x + c y + e, y' = b x + d y + f.
+@derive(Copy)
+pub struct Mat { a: f32 = 1.0, b: f32 = 0.0, c: f32 = 0.0, d: f32 = 1.0, e: f32 = 0.0, f: f32 = 0.0 }
+pub fn Mat.apply(m: Mat, p: P) -> P { pt(m.a * p.x + m.c * p.y + m.e, m.b * p.x + m.d * p.y + m.f) }
+/// `m.then(n)`: apply m, then n.
+pub fn Mat.then(m: Mat, n: Mat) -> Mat {
+    Mat {
+        a: n.a * m.a + n.c * m.b, b: n.b * m.a + n.d * m.b
+        c: n.a * m.c + n.c * m.d, d: n.b * m.c + n.d * m.d
+        e: n.a * m.e + n.c * m.f + n.e, f: n.b * m.e + n.d * m.f + n.f
+    }
+}
+pub fn Mat.shift(x: f32, y: f32) -> Mat { Mat { e: x, f: y } }
+pub fn Mat.scale_at(c: P, sx: f32, sy: f32) -> Mat { Mat { a: sx, d: sy, e: c.x - c.x * sx, f: c.y - c.y * sy } }
+pub fn Mat.turn_at(c: P, ang: f32) -> Mat {
+    let s = std.f32.sin(ang)
+    let k = std.f32.cos(ang)
+    Mat { a: k, b: s, c: 0.0 - s, d: k, e: c.x - c.x * k + c.y * s, f: c.y - c.x * s - c.y * k }
+}
+
+/// A node on a path: position, absolute in/out handles and a width factor, so every stroke keeps an
+/// editable width profile.
+@derive(Copy, std.Json)
+pub struct Anchor { p: P = P {}, i: P = P {}, o: P = P {}, w: f32 = 1.0, smooth: bool = true, f: f32 = -1.0, t: P = P {}, v: f32 = 0.0 }
+@derive(std.Json)
+/// ws and fs, when there are any, say how wide the stroke is and how the pen was held, instead of the nodes (see widths.blood).
+/// `whole` holds the line a cut piece came from (see pieces.blood).
+pub struct Path { a: Vec<Anchor> = [], closed: bool = false, ws: Vec<Wp> = [], fs: Vec<Fp> = [], @std.Json(omit_empty) whole: Vec<Whole> = [] }
+
+pub fn corner_at(p: P) -> Anchor { Anchor { p: p, i: p, o: p, smooth: false } }
+pub fn Path.segs(q: Path) -> u64 {
+    let n = q.a.len()
+    if n < 2 { 0 } else { if q.closed { n } else { n - 1 } }
+}
+/// A direction moved along with the drawing: turned and mirrored, but as long as it was.
+pub fn Mat.aim(m: Mat, t: P) -> P {
+    let l = t.len()
+    if l < 0.001 { return t }
+    pt(m.a * t.x + m.c * t.y, m.b * t.x + m.d * t.y).unit().mul(l)
+}
+pub fn Path.map(mut q: Path, m: Mat) {
+    let n = q.a.len()
+    for e in mut q.fs { e.t = m.aim(e.t) }
+    for k in 0..n {
+        let c = q.a[k]
+        q.a[k] = Anchor { p: m.apply(c.p), i: m.apply(c.i), o: m.apply(c.o), t: m.aim(c.t), ..c }
+    }
+    for w in mut q.whole { w.map(m) }
+}
+pub fn cubic(a: P, b: P, c: P, d: P, t: f32) -> P {
+    let m = 1.0 - t
+    let k0 = m * m * m
+    let k1 = 3.0 * m * m * t
+    let k2 = 3.0 * m * t * t
+    let k3 = t * t * t
+    pt(a.x * k0 + b.x * k1 + c.x * k2 + d.x * k3, a.y * k0 + b.y * k1 + c.y * k2 + d.y * k3)
+}
+
+/// A flattened point: position, width factor, pen force, tilt and speed. A force below zero means it was never
+/// recorded. Tilt points the way the pen leans, 0 upright .. 1 flat; speed runs 0 .. 1.
+@derive(Copy)
+/// `g` is the place on the path, segment number plus part.
+pub struct S { p: P = P {}, w: f32 = 1.0, f: f32 = -1.0, t: P = P {}, v: f32 = 0.0, g: f32 = 0.0 }
+pub fn mix_force(a: f32, b: f32, t: f32) -> f32 { if a < 0.0 || b < 0.0 { fmax(a, b) } else { mixf(a, b, t) } }
+
+pub fn flat_steps(a: P, b: P, c: P, d: P, tol: f32) -> u64 {
+    let d1 = a.sub(b.mul(2.0)).add(c).len()
+    let d2 = b.sub(c.mul(2.0)).add(d).len()
+    let n = std.f32.ceil(std.f32.sqrt(fmax(d1, d2) * 0.75 / tol)).to_u64()
+    if n < 1 { 1 } else { if n > 320 { 320 } else { n } }
+}
+priv fn width_slope(v: [Anchor], closed: bool, k: u64) -> f32 {
+    let n = v.len()
+    if n < 2 { return 0.0 }
+    if !closed && k == 0 { return v[1].w - v[0].w }
+    if !closed && k == n - 1 { return v[k].w - v[k - 1].w }
+    let l = v[k].w - v[if k > 0 { k - 1 } else { n - 1 }].w
+    let r = v[if k + 1 < n { k + 1 } else { 0 }].w - v[k].w
+    if l * r <= 0.0 { 0.0 } else { 2.0 * l * r / (l + r) }
+}
+/// Monotone Hermite: widths ease between nodes and never overshoot.
+@inline priv fn eased_width(a: f32, b: f32, s0: f32, s1: f32, t: f32) -> f32 {
+    let r = 1.0 - t
+    fmax(a * (1.0 + 2.0 * t) * r * r + b * (3.0 - 2.0 * t) * t * t + s0 * t * r * r - s1 * t * t * r, 0.0)
+}
+/// The path at part `t` of segment `k`, with the width, force, tilt and speed that are drawn there.
+pub fn path_at(q: Path, k: u64, t: f32) -> S { path_in(q, if q.marked() { ruler(q) } else { Ruler {} }, k, t) }
+/// The same with the path's ruler already at hand, for many places in a row.
+pub fn path_in(q: Path, r: Ruler, k: u64, t: f32) -> S { line_in(q.a, q.closed, q.ws, q.fs, r, k, t) }
+/// The same for a line that is only looked at: its nodes, width points and force points.
+pub fn line_in(v: [Anchor], closed: bool, ws: [Wp], fs: [Fp], r: Ruler, k: u64, t: f32) -> S {
+    let z = if k + 1 < v.len() { k + 1 } else { 0 }
+    let a = v[k]
+    let b = v[z]
+    let s = S { p: cubic(a.p, a.o, b.i, b.p, t), w: eased_width(a.w, b.w, width_slope(v, closed, k), width_slope(v, closed, z), t), f: mix_force(a.f, b.f, t * t * (3.0 - 2.0 * t)), t: a.t.mix(b.t, t), v: mixf(a.v, b.v, t) }
+    if r.s.len() == 0 { s } else { dressed(ws, fs, closed, r.at(k, t), s) }
+}
+/// The stretch between two places on a path, each a segment number plus a part. Past the last segment of a closed path it goes round.
+pub fn sub_path(q: Path, from: f64, to: f64) -> Path {
+    let out = bare_sub_path(q, from, to)
+    if out.a.len() < 2 { return out }
+    let o = origin(q, from, to)
+    // Cut from the old line itself: a piece of a piece must not wear.
+    if q.whole.len() > 0 && o.len() > 0 { out = cut_line(o[0].a, o[0].closed, o[0].ws, o[0].fs, o[0].from, o[0].to) }
+    out.whole = move o
+    out
+}
+/// The same, without remembering where it came from.
+pub fn bare_sub_path(q: Path, from: f64, to: f64) -> Path { cut_line(q.a, q.closed, q.ws, q.fs, from, to) }
+/// The same for a line that is only looked at.
+pub fn cut_line(v: [Anchor], closed: bool, ws: [Wp], fs: [Fp], from: f64, to: f64) -> Path {
+    let out = Path {}
+    let n = v.len()
+    let m = if n < 2 { 0 } else { if closed { n } else { n - 1 } }
+    if m == 0 || to <= from { return out }
+    let g = from
+    let r = if ws.len() + fs.len() > 0 { rule_line(v, closed) } else { Ruler {} }
+    while g < to - 0.0000001 {
+        let k = std.f64.floor(g + 0.0000001)
+        let t0 = clampf((g - k).to_f32(), 0.0, 1.0)
+        let t1 = if to < k + 1.0 { (to - k).to_f32() } else { 1.0 }
+        let i = k.to_u64() % m
+        let a = v[i]
+        let b = v[(i + 1) % n]
+        let c = piece(a.p, a.o, b.i, b.p, t0, t1)
+        if out.a.len() == 0 { out.a.push(if t0 == 0.0 { Anchor { i: a.p, ..a } } else { node_from(line_in(v, closed, ws, fs, r, i, t0)) }) }
+        let l = out.a.len() - 1
+        out.a[l].o = if t0 == 0.0 && t1 == 1.0 { a.o } else { c.1 }
+        let e = if t1 == 1.0 { b } else { node_from(line_in(v, closed, ws, fs, r, i, t1)) }
+        out.a.push(Anchor { i: if t0 == 0.0 && t1 == 1.0 { b.i } else { c.2 }, o: e.p, ..e })
+        g = k + 1.0
+    }
+    // Loose ends have no partner to stay smooth with.
+    let l = out.a.len()
+    if l > 0 {
+        out.a[0].smooth = false
+        out.a[l - 1].smooth = false
+    }
+    if ws.len() + fs.len() > 0 {
+        let z = marks_in(ws, fs, closed, share_at(r, m, from), share_at(r, m, to))
+        out.ws = z.0.clone()
+        out.fs = z.1.clone()
+    }
+    out
+}
+/// A place, segment number plus part, as a share of the length; past the seam of a closed path it is more than 1.
+pub fn share_at(r: Ruler, m: u64, at: f64) -> f32 {
+    let k = std.f64.floor(at)
+    let i = k.to_u64()
+    if i > 0 && i % m == 0 && at - k < 0.0000001 { return (i / m).to_f32() }
+    (i / m).to_f32() + r.at(i % m, (at - k).to_f32())
+}
+priv fn node_from(s: S) -> Anchor { Anchor { p: s.p, i: s.p, o: s.p, w: s.w, f: s.f, t: s.t, v: s.v } }
+pub fn flatten(q: Path, tol: f32, min_steps: u64) -> Vec<S> { flatten_line(q.a, q.closed, q.ws, q.fs, tol, min_steps) }
+/// The same for a line that is only looked at.
+pub fn flatten_line(v: [Anchor], closed: bool, ws: [Wp], fs: [Fp], tol: f32, min_steps: u64) -> Vec<S> {
+    let n = v.len()
+    if n == 0 { return [] }
+    if ws.len() + fs.len() > 0 { return flatten_marked(v, closed, ws, fs, tol, min_steps) }
+    let segs = if n < 2 { 0 } else { if closed { n } else { n - 1 } }
+    let out: Vec<S> = Vec.with_capacity(segs * (if min_steps > 4 { min_steps } else { 4 }) + 1)
+    out.push(S { p: v[0].p, w: v[0].w, f: v[0].f, t: v[0].t, v: v[0].v })
+    for k in 0..segs { flatten_part(v, closed, k, tol, min_steps, mut out) }
+    out
+}
+/// Where segment `k` begins.
+pub fn seg_start(q: Path, k: u64) -> S { S { p: q.a[k].p, w: q.a[k].w, f: q.a[k].f, t: q.a[k].t, v: q.a[k].v, g: k.to_f32() } }
+/// The points of one segment, all but its first, of a path without width points of its own.
+pub fn flatten_seg(q: Path, k: u64, tol: f32, min_steps: u64, mut out: Vec<S>) { flatten_part(q.a, q.closed, k, tol, min_steps, mut out) }
+priv fn flatten_part(v: [Anchor], closed: bool, k: u64, tol: f32, min_steps: u64, mut out: Vec<S>) {
+    let z = if k + 1 < v.len() { k + 1 } else { 0 }
+    let a = v[k]
+    let b = v[z]
+    let steps = flat_steps(a.p, a.o, b.i, b.p, tol)
+    let varies = std.f32.abs(a.w - b.w) > 0.02 || std.f32.abs(a.f - b.f) > 0.02
+    let m = if varies && steps < min_steps { min_steps } else { steps }
+    let s0 = width_slope(v, closed, k)
+    let s1 = width_slope(v, closed, z)
+    for j in 1..=m {
+        let t = j.to_f32() / m.to_f32()
+        out.push(S { p: cubic(a.p, a.o, b.i, b.p, t), w: eased_width(a.w, b.w, s0, s1, t), f: mix_force(a.f, b.f, t * t * (3.0 - 2.0 * t)), t: a.t.mix(b.t, t), v: mixf(a.v, b.v, t), g: k.to_f32() + t })
+    }
+}
+/// Flattens a path with width or force points of its own, with enough steps wherever those change.
+priv fn flatten_marked(v: [Anchor], closed: bool, ws: [Wp], fs: [Fp], tol: f32, min_steps: u64) -> Vec<S> {
+    let out: Vec<S> = []
+    let n = v.len()
+    let segs = if n < 2 { 0 } else { if closed { n } else { n - 1 } }
+    let r = rule_line(v, closed)
+    // Stretches where something changes, each with the step it needs.
+    let busy: Vec<(f32, f32, f32)> = []
+    if min_steps > 1 {
+        let least = min_steps.to_f32()
+        let c = ws.len()
+        for i in 1..c { if std.f32.abs(ws[i].w - ws[i - 1].w) > 0.02 { busy.push((ws[i - 1].at, ws[i].at, (ws[i].at - ws[i - 1].at) / least)) } }
+        if closed && c > 1 && std.f32.abs(ws[0].w - ws[c - 1].w) > 0.02 {
+            let h = (ws[0].at + 1.0 - ws[c - 1].at) / least
+            busy.push((-1.0, ws[0].at, h))
+            busy.push((ws[c - 1].at, 2.0, h))
+        }
+        for i in 1..fs.len() { if std.f32.abs(fs[i].f - fs[i - 1].f) > 0.02 { busy.push((fs[i - 1].at, fs[i].at, (fs[i].at - fs[i - 1].at) / least)) } }
+        busy.sort_by { x, y => if x.0 < y.0 { Ordering.Less } else { if x.0 > y.0 { Ordering.Greater } else { Ordering.Equal } } }
+    }
+    out.push(dressed(ws, fs, closed, 0.0, S { p: v[0].p, w: v[0].w, f: v[0].f, t: v[0].t, v: v[0].v }))
+    let first: u64 = 0
+    for k in 0..segs {
+        let a = v[k]
+        let b = v[(k + 1) % n]
+        let m = flat_steps(a.p, a.o, b.i, b.p, tol)
+        let u0 = r.at(k, 0.0)
+        for j in 1..=m {
+            let t0 = (j - 1).to_f32() / m.to_f32()
+            let t1 = j.to_f32() / m.to_f32()
+            let u1 = r.at(k, t1)
+            let step: f32 = 9.0
+            while first < busy.len() && busy[first].1 <= u0 && busy[first].0 >= 0.0 { first += 1 }
+            let i = first
+            while i < busy.len() && busy[i].0 < u1 {
+                if busy[i].1 > u0 { step = fmin(step, busy[i].2) }
+                i += 1
+            }
+            let c = clampf(std.f32.ceil((u1 - u0) / fmax(step, 0.000001)), 1.0, 600.0).to_u64()
+            for z in 1..=c {
+                let t = mixf(t0, t1, z.to_f32() / c.to_f32())
+                let e = t * t * (3.0 - 2.0 * t)
+                out.push(dressed(ws, fs, closed, r.at(k, t), S { p: cubic(a.p, a.o, b.i, b.p, t), w: mixf(a.w, b.w, e), f: mix_force(a.f, b.f, e), t: a.t.mix(b.t, t), v: mixf(a.v, b.v, t), g: k.to_f32() + t }))
+            }
+            u0 = u1
+        }
+    }
+    out
+}
+
+// ---- Least-squares cubic fitting (Schneider), splitting on shape error and on width error.
+/// Direction at `at`, from a least-squares parabola through its neighbours within [lo, hi].
+fn tangent(s: [S], at: u64, lo: u64, hi: u64, reach: f32) -> P {
+    let i = at
+    let run: f32 = 0.0
+    while i > lo && (run < reach || at - i < 3) {
+        run += s[i].p.dist(s[i - 1].p)
+        i -= 1
+    }
+    let first = 0.0 - run
+    let s1: f32 = 0.0
+    let s2: f32 = 0.0
+    let s3: f32 = 0.0
+    let s4: f32 = 0.0
+    let n: f32 = 0.0
+    let y0 = pt(0.0, 0.0)
+    let y1 = pt(0.0, 0.0)
+    let y2 = pt(0.0, 0.0)
+    let x = first
+    let k = i
+    while true {
+        let q = s[k].p.sub(s[at].p)
+        n += 1.0
+        s1 += x
+        s2 += x * x
+        s3 += x * x * x
+        s4 += x * x * x * x
+        y0 = y0.add(q)
+        y1 = y1.add(q.mul(x))
+        y2 = y2.add(q.mul(x * x))
+        if k >= hi || (k >= at + 3 && x > reach) { break }
+        k += 1
+        x += s[k].p.dist(s[k - 1].p)
+    }
+    let flat = s[k].p.sub(s[i].p).unit()
+    if n < 3.5 { return flat }
+    // Cramer's rule for the linear term of a + b x + c x^2.
+    let det = n * (s2 * s4 - s3 * s3) - s1 * (s1 * s4 - s3 * s2) + s2 * (s1 * s3 - s2 * s2)
+    if std.f32.abs(det) < 0.0000001 { return flat }
+    let u = y1.mul(n * s4 - s2 * s2).sub(y0.mul(s1 * s4 - s2 * s3)).sub(y2.mul(n * s3 - s1 * s2))
+    let r = (if det < 0.0 { u.mul(-1.0) } else { u }).unit()
+    if r.dot(flat) > 0.3 { r } else { flat }
+}
+fn fit_span(s: [S], from: u64, to: u64, t0: P, t1: P, tol: f32, wtol: f32, ltol: f32, depth: u64, mut out: Vec<Anchor>) {
+    let v = fit_try(s, from, to, t0, t1, tol, wtol, ltol, depth, mut out)
+    if v.0 == 0 { return }
+    fit_span(s, from, v.0, t0, v.1, tol, wtol, ltol, depth + 1, mut out)
+    fit_span(s, v.0, to, v.1.mul(-1.0), t1, tol, wtol, ltol, depth + 1, mut out)
+}
+/// One curve for a stretch. When that is not close enough: where to split it (0 when it is), and which way the first half ends there.
+fn fit_try(s: [S], from: u64, to: u64, t0: P, t1: P, tol: f32, wtol: f32, ltol: f32, depth: u64, mut out: Vec<Anchor>) -> (u64, P) {
+    let a = s[from].p
+    let d = s[to].p
+    let chord = a.dist(d)
+    if to - from < 2 {
+        let h = chord / 3.0
+        let last = out.len() - 1
+        out[last].o = a.add(t0.mul(h))
+        out.push(Anchor { p: d, i: d.add(t1.mul(h)), o: d, w: s[to].w, f: s[to].f, t: s[to].t, v: s[to].v })
+        return (0, pt(0.0, 0.0))
+    }
+    let u: Vec<f32> = [0.0]
+    let acc: f32 = 0.0
+    for k in from + 1..=to {
+        acc += s[k].p.dist(s[k - 1].p)
+        u.push(acc)
+    }
+    if acc < 0.000001 { acc = 1.0 }
+    for k in 0..u.len() { u[k] = u[k] / acc }
+    let b = a
+    let c = d
+    let worst: f32 = 0.0
+    let split = (from + to) / 2
+    let fits = false
+    for pass in 0..10u64 {
+        let c00: f32 = 0.0
+        let c01: f32 = 0.0
+        let c11: f32 = 0.0
+        let x0: f32 = 0.0
+        let x1: f32 = 0.0
+        for k in 0..u.len() {
+            let t = u[k]
+            let m = 1.0 - t
+            let b1 = 3.0 * m * m * t
+            let b2 = 3.0 * m * t * t
+            let b01 = m * m * m + b1
+            let b23 = t * t * t + b2
+            let v0 = t0.mul(b1)
+            let v1 = t1.mul(b2)
+            c00 += v0.dot(v0)
+            c01 += v0.dot(v1)
+            c11 += v1.dot(v1)
+            let r = s[from + k].p.sub(a).sub(d.sub(a).mul(b23))
+            // b01 + b23 == 1, so the fixed ends reduce to an offset from `a`.
+            x0 += v0.dot(r)
+            x1 += v1.dot(r)
+            let _ = b01
+        }
+        let det = c00 * c11 - c01 * c01
+        let l0 = chord / 3.0
+        let l1 = chord / 3.0
+        if std.f32.abs(det) > 0.0000001 {
+            l0 = (x0 * c11 - x1 * c01) / det
+            l1 = (c00 * x1 - c01 * x0) / det
+        }
+        let lim = acc * 1.2
+        if l0 < chord * 0.01 || l1 < chord * 0.01 || l0 > lim || l1 > lim {
+            l0 = acc / 3.0
+            l1 = acc / 3.0
+        }
+        b = a.add(t0.mul(l0))
+        c = d.add(t1.mul(l1))
+        worst = 0.0
+        let wworst: f32 = 0.0
+        let wat = split
+        for k in 1..u.len() - 1 {
+            let q = cubic(a, b, c, d, u[k])
+            let e = q.dist(s[from + k].p)
+            if e > worst {
+                worst = e
+                split = from + k
+            }
+            let we = fmax(std.f32.abs(mixf(s[from].w, s[to].w, u[k]) - s[from + k].w), std.f32.abs(mixf(s[from].f, s[to].f, u[k]) - s[from + k].f) * 0.7)
+            if ltol < 1.0 { we = fmax(we, s[from].t.mix(s[to].t, u[k]).dist(s[from + k].t) * wtol / ltol) }
+            if we > wworst {
+                wworst = we
+                wat = from + k
+            }
+        }
+        if worst <= tol {
+            fits = wworst <= wtol
+            if !fits { split = wat }
+            break
+        }
+        if worst > tol * 30.0 || pass == 9 { break }
+        for k in 1..u.len() - 1 {
+            // One Newton step moves each sample to its nearest curve parameter.
+            let t = u[k]
+            let m = 1.0 - t
+            let q = cubic(a, b, c, d, t).sub(s[from + k].p)
+            let q1 = b.sub(a).mul(3.0 * m * m).add(c.sub(b).mul(6.0 * m * t)).add(d.sub(c).mul(3.0 * t * t))
+            let q2 = c.sub(b.mul(2.0)).add(a).mul(6.0 * m).add(d.sub(c.mul(2.0)).add(b).mul(6.0 * t))
+            let den = q1.dot(q1) + q.dot(q2)
+            if std.f32.abs(den) > 0.000001 { u[k] = clampf(t - q.dot(q1) / den, 0.0, 1.0) }
+        }
+    }
+    if fits || depth > 24 {
+        let last = out.len() - 1
+        out[last].o = b
+        out.push(Anchor { p: d, i: c, o: d, w: s[to].w, f: s[to].f, t: s[to].t, v: s[to].v })
+        return (0, pt(0.0, 0.0))
+    }
+    if split <= from { split = from + 1 }
+    if split >= to { split = to - 1 }
+    (split, tangent(s, split, from, to, tol * 22.0).mul(-1.0))
+}
+/// Fits smooth cubics through samples, keeping corners sharper than about 50 degrees.
+pub fn fit(s: [S], closed: bool, tol: f32, wtol: f32) -> Path { fit_lean(s, closed, tol, wtol, 9.0) }
+/// Is there a corner at sample k, for a stretch that began at `from`?
+fn corner_at_k(s: [S], from: u64, k: u64, reach: f32) -> bool {
+    let n = s.len()
+    // Measure the turn over a real distance on both sides, not between noisy neighbours.
+    let i = k
+    while i > from && s[i].p.dist(s[k].p) < reach { i -= 1 }
+    let j = k
+    while j < n - 1 && s[j].p.dist(s[k].p) < reach { j += 1 }
+    let v0 = s[k].p.sub(s[i].p).unit()
+    let v1 = s[j].p.sub(s[k].p).unit()
+    if !(v0.dot(v1) < 0.45 && s[i].p.dist(s[k].p) >= reach && s[j].p.dist(s[k].p) >= reach) { return false }
+    // Only the sharpest sample of a bend becomes the corner.
+    let va = s[k - 1].p.sub(s[i].p).unit()
+    let vb = s[j].p.sub(s[k + 1].p).unit()
+    v0.dot(v1) <= va.dot(vb) + 0.2
+}
+/// `ltol`: how closely the lean of the pen is followed.
+pub fn fit_lean(s: [S], closed: bool, tol: f32, wtol: f32, ltol: f32) -> Path {
+    let out: Vec<Anchor> = []
+    let n = s.len()
+    if n == 0 { return Path { a: out, closed: closed } }
+    out.push(Anchor { p: s[0].p, i: s[0].p, o: s[0].p, w: s[0].w, f: s[0].f, t: s[0].t, v: s[0].v })
+    if n == 1 { return Path { a: out, closed: false } }
+    let from: u64 = 0
+    // Small drawings have small corners.
+    let lo = s[0].p
+    let hi = s[0].p
+    for q in s {
+        lo = pt(fmin(lo.x, q.p.x), fmin(lo.y, q.p.y))
+        hi = pt(fmax(hi.x, q.p.x), fmax(hi.y, q.p.y))
+    }
+    let reach = fmax(tol * 5.0, clampf(fmax(hi.x - lo.x, hi.y - lo.y) * 0.02, 0.01, 1.0))
+    for k in 1..n {
+        let cut = k == n - 1
+        if !cut && k > from {
+            cut = corner_at_k(s, from, k, reach)
+        }
+        if cut {
+            let corner = k < n - 1
+            fit_span(s, from, k, tangent(s, from, from, k, tol * 22.0), tangent(s, k, from, k, tol * 22.0).mul(-1.0), tol, wtol, ltol, 0, mut out)
+            if corner {
+                let last = out.len() - 1
+                out[last].smooth = false
+            }
+            from = k
+        }
+    }
+    if closed && out.len() > 2 {
+        let last = out.len() - 1
+        let e = out[last]
+        out[0].i = e.i.add(s[0].p.sub(e.p))
+        out[0].smooth = false
+        out.truncate(last)
+    }
+    Path { a: out, closed: closed }
+}
+
+pub fn seg_dist(p: P, a: P, b: P) -> f32 {
+    let d = b.sub(a)
+    let l = d.dot(d)
+    if l < 0.0000001 { return p.dist(a) }
+    p.dist(a.add(d.mul(clampf(p.sub(a).dot(d) / l, 0.0, 1.0))))
+}
+
+// ---- Polygons
+pub fn inside(r: [P], p: P) -> bool {
+    let odd = false
+    let n = r.len()
+    if n < 3 { return false }
+    let j = n - 1
+    for i in 0..n {
+        let a = r[i]
+        let b = r[j]
+        if (a.y > p.y) != (b.y > p.y) {
+            if p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x { odd = !odd }
+        }
+        j = i
+    }
+    odd
+}
+pub fn inside_all(rs: Vec<Vec<P>>, p: P) -> bool {
+    let odd = false
+    for r in rs { if inside(r, p) { odd = !odd } }
+    odd
+}
+pub fn area(r: [P]) -> f32 {
+    let s: f32 = 0.0
+    let n = r.len()
+    for i in 0..n { s += r[i].cross(r[(i + 1) % n]) }
+    s * 0.5
+}
+@derive(Copy, Eq)
+pub enum BoolOp { Unite, Subtract, Intersect, Exclude }
+/// Ear clipping for simple rings: brush tips and art brushes need real triangles, not stencil fills.
+pub fn triangulate(r: [P]) -> Vec<P> {
+    let out: Vec<P> = []
+    let ix: Vec<u64> = []
+    let n = r.len()
+    if n < 3 { return out }
+    if area(r) > 0.0 { for i in 0..n { ix.push(i) } } else { for i in 0..n { ix.push(n - 1 - i) } }
+    let guard: u64 = 0
+    let i: u64 = 0
+    while ix.len() > 2 && guard < ix.len() * 2 + 8 {
+        let m = ix.len()
+        let a = r[ix[(i + m - 1) % m]]
+        let b = r[ix[i % m]]
+        let c = r[ix[(i + 1) % m]]
+        let ear = b.sub(a).cross(c.sub(b)) > 0.0
+        if ear {
+            for k in 0..m {
+                let q = r[ix[k]]
+                if q.dist(a) < 0.00001 || q.dist(b) < 0.00001 || q.dist(c) < 0.00001 { continue }
+                if b.sub(a).cross(q.sub(a)) >= 0.0 && c.sub(b).cross(q.sub(b)) >= 0.0 && a.sub(c).cross(q.sub(c)) >= 0.0 {
+                    ear = false
+                    break
+                }
+            }
+        }
+        if ear {
+            out.push(a)
+            out.push(b)
+            out.push(c)
+            let _ = ix.remove_copy(i % m) ?? 0
+            guard = 0
+        } else {
+            i += 1
+            guard += 1
+        }
+        i = i % ix.len()
+    }
+    out
+}

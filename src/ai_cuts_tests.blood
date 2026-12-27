@@ -1,0 +1,59 @@
+/// Which cuts are clipping paths and which are masks. See ai_cuts.blood for why.
+namespace drawslop
+
+const A_SWATCH: str = "%_(Grain of Pencil) 0 0 1 1 0 0 0 0 0 [1 0 0 1 5 5 ] p\n"
+priv fn cut_box(x: f32, w: f32) -> Path { poly_path([pt(x, 0.0), pt(x + w, 0.0), pt(x + w, 20.0), pt(x, 20.0)]) }
+priv fn cut_said(w: AiFile) -> str { std.text.from_utf8(w.o.view_of().to_vec()) ?? "" }
+priv fn cut_times(s: str, q: str) -> u64 { s.split(q).len() - 1 }
+
+test "a cut without grain stays a clipping path, one with grain is a mask" {
+    let w = AiFile {}
+    w.cut_open()
+    w.o.push_str("u\nU\n")
+    w.cut_shut([cut_box(0.0, 20.0)], false, "Area")
+    let s = cut_said(w)
+    assert s.starts_with("q\n") && cut_times(s, "\nW\n") == 1 && cut_times(s, "/Mask :") == 0
+    let z = AiFile {}
+    z.cut_open()
+    z.o.push_str("u\nU\n$A_SWATCH")
+    z.cut_shut([cut_box(0.0, 20.0)], false, "Area")
+    let t = cut_said(z)
+    assert t.starts_with("u\n") && cut_times(t, "\nW\n") == 0 && cut_times(t, "/Mask :") == 1 && cut_times(t, "%_1 /Bool (Clipping)") == 1
+    assert cuts_with_swatches(t) == 0 && t.contains("(Area) ; (AI10_ArtUID)")
+}
+test "grain counts at any depth, and only for the cuts it lies in" {
+    let w = AiFile {}
+    w.cut_open()
+    w.o.push_str("u\n")
+    w.cut_open()
+    w.o.push_str(A_SWATCH)
+    w.cut_shut([cut_box(0.0, 20.0)], false, "Inner")
+    w.cut_open()
+    w.o.push_str("u\nU\n")
+    w.cut_shut([cut_box(30.0, 5.0)], false, "Bare")
+    w.o.push_str("U\n")
+    w.cut_shut([cut_box(0.0, 90.0)], false, "Outer")
+    let s = cut_said(w)
+    // Two masks, and the one without grain is a clipping path still.
+    assert cut_times(s, "/Mask :") == 2 && cut_times(s, "\nW\n") == 1 && cuts_with_swatches(s) == 0
+    assert w.marks.len() == 0
+}
+test "a mask in place of a cut is only closed off where nothing mixes with what lies below" {
+    for mixes in [false, true] {
+        let w = AiFile {}
+        w.cut_open()
+        w.o.push_str(if mixes { "3 0.5 0 0 0 Xy\n" } else { "0 0.5 0 0 0 Xy\n%_3 0.5 0 0 0 Xy\n" })
+        w.o.push_str(A_SWATCH)
+        w.cut_shut([cut_box(0.0, 20.0)], false, "Area")
+        assert cut_said(w).ends_with(if mixes { "0 1 0 0 0 Xy\n0 0 Xd\n6 () XW\n" } else { "0 1 1 0 0 Xy\n0 0 Xd\n6 () XW\n" })
+    }
+}
+test "holes stay holes in a mask, and the walk finds what it looks for" {
+    let w = AiFile {}
+    w.cut_open()
+    w.o.push_str(A_SWATCH)
+    w.cut_shut([cut_box(0.0, 20.0), cut_box(5.0, 5.0)], true, "Area")
+    let s = cut_said(w)
+    assert cut_times(s, "%_*u\n") == 1 && cut_times(s, "%_1 XR\n") == 1 && cut_times(s, "%_f\n") == 2
+    assert cuts_with_swatches("q\nu\n%_X=\n${A_SWATCH}U\nQ\n") == 1 && cuts_with_swatches("q\nu\nU\nQ\n$A_SWATCH") == 0
+}

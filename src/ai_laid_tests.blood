@@ -1,0 +1,308 @@
+namespace drawslop
+priv fn laid_line() -> Path {
+    let q = Path {}
+    for i in 0..121u64 { q.a.push(corner_at(pt(100.0 + i.to_f32() * 3.0, 200.0 + std.f32.sin(i.to_f32() * 0.06) * 60.0))) }
+    q
+}
+priv fn square_tip() -> Vec<AiBit> { [AiBit { op: 0.8, q: [poly_path([pt(-1.0, -0.3), pt(1.0, -0.3), pt(1.0, 0.3), pt(-1.0, 0.3)])] }] }
+test "every print comes back where the app laid it, as strong and in its colour" {
+    let l = own_line(laid_line(), Brush { size: 20.0, min_size: 1.0 }, false)
+    let v: Vec<Mark> = []
+    for i in 0..30u64 { v.push(Mark { p: pt(95.0 + i.to_f32() * 12.0, 200.0 + std.f32.sin(i.to_f32() * 1.7) * 40.0), g: i.to_f32() * 0.9, w: 4.0, op: 0.3 + (i % 5).to_f32() * 0.1, c: Col { r: (i % 7).to_f32() / 7.0 } }) }
+    let need: Vec<u64> = Vec.filled(30, 0)
+    let bits = laid_bits(v, [square_tip()], need, l.1, false, true) ?? []
+    assert bits.len() == 30
+    let len = l.1[l.1.len() - 1].s
+    let worst: f32 = 0.0
+    for i in 0..30u64 {
+        let one: Vec<AiBit> = []
+        put_mark(mut one, square_tip(), v[i], P {}, false, true)
+        assert std.f32.abs(bits[i].op - 0.8 * v[i].op) < 0.001 && bits[i].c.r == v[i].c.r
+        let back = bent_art(AiKind { bits: [AiBit { q: bits[i].q.clone() }], long: len, half: 1.0, ends: fmin(l.2, len * 0.3) }, l.1)
+        for a in one[0].q[0].a {
+            let near: f32 = 1.0e9
+            for e in back[0].a { near = fmin(near, e.p.dist(a.p)) }
+            worst = fmax(worst, near)
+        }
+    }
+    assert worst < 0.25
+}
+test "too many prints keep the brush they share" {
+    let l = own_line(laid_line(), Brush { size: 20.0, min_size: 1.0 }, false)
+    let v: Vec<Mark> = Vec.filled(1200, Mark { p: pt(200.0, 200.0), w: 3.0 })
+    assert laid_bits(v, [square_tip()], Vec.filled(1200, 0), l.1, false, false).is_none()
+}
+test "small prints and hairs take few points, large leaves more" {
+    assert laid_need(true, 30.0) == 0 && laid_need(false, 1.0) == 0 && laid_need(false, 5.0) == 2 && laid_need(false, 30.0) == 4
+}
+test "a spot is told along the line and beside it, at a corner and past the ends too" {
+    let l = own_line(Path { a: [corner_at(pt(0.0, 0.0)), corner_at(pt(100.0, 0.0)), corner_at(pt(100.0, 100.0))] }, Brush { size: 10.0, min_size: 1.0 }, false)
+    for p in [pt(50.0, 8.0), pt(-6.0, 3.0), pt(108.0, -7.0), pt(92.0, 9.0), pt(97.0, 60.0), pt(104.0, 109.0)] {
+        let e = laid_at(l.1, p, laid_near(l.1, p))
+        let len = l.1[l.1.len() - 1].s
+        let c = clampf(e.0.x, 0.0, len)
+        let k = place_on(l.1, c)
+        let g = along(l.1, c, mut k)
+        assert g.p.add(g.d.mul(e.0.x - c)).add(g.d.perp().mul(e.0.y)).dist(p) < 0.2
+    }
+}
+test "a print has the colour the graphics chip gives it" {
+    assert std.f32.abs(chip_hash(12.5, 1.7) - 0.05090332) < 0.002
+    assert std.f32.abs(chip_hash(2047.5, 5.3) - 0.08935547) < 0.02
+    assert std.f32.abs(chip_hash(0.5, 9.1) - 0.040283203) < 0.002
+    // A third of a turn takes red to green.
+    let c = chip_hue(Col { r: 1.0, g: 0.0, b: 0.0 }, 2.0943951)
+    assert c.g > 0.98 && c.r < 0.02 && std.f32.abs(c.b) < 0.02
+}
+priv fn laid_square(x: f32, y: f32, c: Col, op: f32) -> AiBit { AiBit { op: op, c: c, q: [poly_path([pt(x, y), pt(x + 10.0, y), pt(x + 10.0, y + 10.0), pt(x, y + 10.0)])] } }
+test "prints of one colour share a path, and what lay on top still does" {
+    let red = Col { r: 1.0, g: 0.0, b: 0.0 }
+    let blue = Col { r: 0.0, g: 0.0, b: 1.0 }
+    let v: Vec<AiBit> = []
+    for i in 0..40u64 { v.push(laid_square(i.to_f32() * 20.0, 0.0, if i % 2 == 0 { red } else { blue }, 1.0)) }
+    let apart = laid_pieces(v, 56)
+    assert apart.len() == 2 && apart[0].q.len() == 20 && apart[1].q.len() == 20
+    // One red over a blue: it gets a path above that.
+    v.push(laid_square(25.0, 0.0, red, 1.0))
+    let over = laid_pieces(v, 56)
+    assert over.len() == 3 && over[2].c.r > 0.9 && over[2].q.len() == 1
+    // Never more than there may be, and none is lost.
+    for i in 0..60u64 { v.push(laid_square(5.0, 0.0, if i % 2 == 0 { red } else { blue }, 1.0)) }
+    let few = laid_pieces(v, 6)
+    let n: u64 = 0
+    for b in few { n += b.q.len() }
+    assert few.len() <= 6 && n == 101
+}
+test "all outlines of one path run the same way, holes stay holes" {
+    let up = [poly_path([pt(0.0, 0.0), pt(9.0, 0.0), pt(9.0, 9.0), pt(0.0, 9.0)]), poly_path([pt(3.0, 3.0), pt(3.0, 6.0), pt(6.0, 6.0), pt(6.0, 3.0)])]
+    let down = [poly_path([pt(0.0, 0.0), pt(0.0, 9.0), pt(9.0, 9.0), pt(9.0, 0.0)]), poly_path([pt(3.0, 3.0), pt(6.0, 3.0), pt(6.0, 6.0), pt(3.0, 6.0)])]
+    for v in [up.to_vec(), down.to_vec()] {
+        let o = laid_run(v)
+        assert runs_up([o[0].clone()]) && !runs_up([o[1].clone()])
+    }
+}
+test "a long hair on a sharp turn is not wound up" {
+    let q = Path {}
+    // There and back again, a turn as narrow as a pen makes it.
+    for i in 0..=10u64 { q.a.push(corner_at(pt(i.to_f32() * 20.0, 0.0))) }
+    for i in 0..=6u64 {
+        let g = i.to_f32() / 6.0 * 3.1415927 - 1.5707963
+        q.a.push(corner_at(pt(200.0 + std.f32.cos(g) * 3.0, 3.0 + std.f32.sin(g) * 3.0)))
+    }
+    for i in 0..=10u64 { q.a.push(corner_at(pt(200.0 - i.to_f32() * 20.0, 6.0))) }
+    let l = own_line(q, Brush { size: 40.0, min_size: 1.0 }, false)
+    let len = l.1[l.1.len() - 1].s
+    let hair: Vec<AiBit> = [AiBit { op: 1.0, q: [poly_path([pt(-1.0, -0.04), pt(1.0, -0.04), pt(1.0, 0.04), pt(-1.0, 0.04)])] }]
+    for g in [0.0f32, 0.6, 1.2, 1.9] { for x in [196.0f32, 203.0, 212.0] {
+        let bits = laid_bits([Mark { p: pt(x, 4.0), g: g, w: 24.0 }], [hair.clone()], [0], l.1, false, false) ?? []
+        assert bits.len() == 1
+        let back = bent_art(AiKind { bits: bits.clone(), long: len, half: 1.0, ends: fmin(l.2, len * 0.3) }, l.1)
+        // It covers as much as a hair does, and is still as long.
+        let ring: Vec<P> = []
+        let far: f32 = 0.0
+        for e in back[0].a { ring.push(e.p) }
+        for a in ring { for b in ring { far = fmax(far, a.dist(b)) } }
+        assert far > 42.0 && far < 54.0 && std.f32.abs(area(ring)) < 48.0 * 1.92 * 1.5
+        // And not further from where it was than its length: straight and a little further on looks better than wound up in its place.
+        let mid = P {}
+        for a in ring { mid = mid.add(a.mul(1.0 / ring.len().to_f32())) }
+        assert mid.dist(pt(x, 4.0)) < 48.0
+    } }
+}
+test "a print over a gentle bend is told node by node, over a hairpin it is not" {
+    let bend = Path {}
+    for i in 0..=30u64 { bend.a.push(corner_at(pt(std.f32.sin(i.to_f32() * 0.05) * 200.0, 200.0 - std.f32.cos(i.to_f32() * 0.05) * 200.0))) }
+    let l = own_line(bend, Brush { size: 20.0, min_size: 1.0 }, false)
+    let k = place_on(l.1, 120.0)
+    let mid = along(l.1, 120.0, mut k).p
+    let leaf = [poly_path([mid.add(pt(-6.0, -4.0)), mid.add(pt(6.0, -4.0)), mid.add(pt(6.0, 4.0)), mid.add(pt(-6.0, 4.0))])]
+    let told = laid_print(l.1, leaf.to_vec(), mid)
+    for i in 0..4u64 { assert told[0].a.len() == 4 && laid_back(l.1, told[0].a[i].p).dist(leaf[0].a[i].p) < 0.01 }
+}
+test "a hair as a bar is as long, as wide and lies the same way" {
+    let hair: Vec<AiBit> = [AiBit { op: 0.9, q: [poly_path([pt(-10.0, 1.0), pt(0.0, 0.6), pt(10.0, 1.0), pt(10.0, 2.0), pt(0.0, 1.6), pt(-10.0, 2.0)])] }]
+    let bar = laid_bar(hair)
+    let ring: Vec<P> = []
+    let mid = P {}
+    for a in bar[0].q[0].a {
+        ring.push(a.p)
+        mid = mid.add(a.p.mul(0.25))
+    }
+    assert ring.len() == 4 && std.f32.abs(std.f32.abs(area(ring)) - 20.0) < 1.0 && mid.dist(pt(0.0, 1.37)) < 0.4
+}
+test "a trembling line is calmed for long hairs, a calm one stays as it was drawn" {
+    let calm = Path {}
+    let shaky = Path {}
+    for i in 0..121u64 {
+        let p = pt(i.to_f32() * 4.0, 100.0 + std.f32.sin(i.to_f32() * 0.03) * 30.0)
+        calm.a.push(corner_at(p))
+        shaky.a.push(corner_at(p.add(pt(0.0, if i % 2 == 0 { 0.6 } else { -0.6 }))))
+    }
+    let v: Vec<Mark> = []
+    for i in 0..60u64 { v.push(Mark { p: pt(i.to_f32() * 8.0, 100.0), g: 1.2, w: 24.0 }) }
+    let b = Brush { size: 48.0, min_size: 1.0 }
+    let own = own_line(calm, b, false)
+    assert laid_line_for(calm, b, v).0.a.len() == own.0.a.len()
+    let was = laid_restless(laid_curve(own_line(shaky, b, false).0), 24.0, 40.0)
+    let now = laid_restless(laid_line_for(shaky, b, v).1, 24.0, 40.0)
+    // Above the measure from which a line is calmed, and then well below what it was.
+    assert was.0 > 0.12 && now.0 < was.0 * 0.6
+}
+test "prints that were rubbed out are known by the layer that is left" {
+    let z = Shot { px: Vec.filled(100 * 100 * 4, 0), w: 100, h: 100, k: 1.0 }
+    for y in 0..100u64 { for x in 50..100u64 { z.px[(y * 100 + x) * 4 + 3] = 255 } }
+    let v = [Mark { p: pt(20.0, 50.0), w: 8.0 }, Mark { p: pt(80.0, 50.0), w: 8.0 }, Mark { p: pt(46.0, 50.0), w: 8.0 }]
+    let left = laid_left(v.to_vec(), z)
+    assert left.len() == 2 && left[0].p.x == 80.0
+}
+test "the direction of a line is that of its curve" {
+    // A quarter of a circle of 100, as one curve.
+    let k: f32 = 55.22847
+    let q = Path { a: [Anchor { p: pt(100.0, 0.0), i: pt(100.0, 0.0), o: pt(100.0, k) }, Anchor { p: pt(0.0, 100.0), i: pt(k, 100.0), o: pt(0.0, 100.0) }] }
+    let r = laid_curve(q)
+    assert std.f32.abs(r[r.len() - 1].s - 157.08) < 0.1
+    for e in r { assert std.f32.abs(e.d.dot(e.p.unit())) < 0.01 && std.f32.abs(e.p.len() - 100.0) < 0.05 }
+}
+test "prints taken together have as much paint as before" {
+    let v: Vec<AiBit> = []
+    for i in 0..60u64 { v.push(laid_square((i % 12).to_f32() * 6.0, (i / 12).to_f32() * 6.0, Col { r: (i % 3).to_f32() * 0.5, g: 0.0, b: 0.0 }, 0.2 + (i % 4).to_f32() * 0.15)) }
+    let o = laid_joined(v, 8)
+    assert o.len() <= 8 && std.f32.abs(laid_ink(o) / laid_ink(v) - 1.0) < 0.04
+    let one = [laid_square(0.0, 0.0, Col {}, 0.5)]
+    assert std.f32.abs(laid_ink(one.to_vec()) - 50.0) < 2.0
+}
+test "artwork gets as strong as the stroke is" {
+    let l = laid_curve(Path { a: [corner_at(pt(0.0, 50.0)), corner_at(pt(200.0, 50.0))] })
+    // The app has paint of half strength there, the artwork is a bar at full strength.
+    let z = Shot { px: Vec.filled(200 * 100 * 4, 0), w: 200, h: 100, k: 1.0 }
+    for y in 40..60u64 { for x in 20..180u64 { z.px[(y * 200 + x) * 4 + 3] = 128 } }
+    let v: Vec<AiBit> = [AiBit { op: 1.0, q: [poly_path([pt(20.0, -10.0), pt(180.0, -10.0), pt(180.0, 10.0), pt(20.0, 10.0)])] }]
+    let f = laid_even(mut v, z, l, 10.0, 1.0)
+    assert std.f32.abs(v[0].op - 0.5) < 0.04 && f < 0.6
+}
+test "the paint of a row is told exactly, of hairs too" {
+    // A hair of 20 by 0.3 across the row, one every 5: 1.2 for every unit. Bars of 10 by 10 every 5 lie over each other half.
+    let hair: Vec<AiBit> = [AiBit { op: 1.0, q: [poly_path([pt(0.0, -10.0), pt(0.3, -10.0), pt(0.3, 10.0), pt(0.0, 10.0)])] }]
+    assert std.f32.abs(row_ink(hair, pt(1.0, 0.0), 5.0) - 1.2) < 0.12
+    let bar: Vec<AiBit> = [laid_square(0.0, 0.0, Col {}, 0.5)]
+    assert std.f32.abs(row_ink(bar, pt(1.0, 0.0), 5.0) - 7.5) < 0.3
+}
+test "outlines with nothing to fill are left out, whatever their length" {
+    let thin = poly_path([pt(0.0, 0.0), pt(10.0, 0.03), pt(20.0, 0.031), pt(10.0, 0.031)])
+    let hair = poly_path([pt(0.0, 0.0), pt(20.0, 0.0), pt(20.0, 0.3), pt(0.0, 0.3)])
+    assert laid_sound([thin, hair].to_vec()).len() == 1
+    assert OWN_MOST <= 3900.0 && BRUSH_POINTS <= 3900 && LAID_MOST <= 3900
+}
+test "every colour has its share of the paint, whatever leaf it is on" {
+    let c: Vec<Col> = []
+    let room: Vec<f32> = []
+    for i in 0..16u64 {
+        c.push(Col { r: 1.0, g: i.to_f32() / 15.0, b: 0.2 })
+        // The first ones, all of one end, are the large ones.
+        room.push(if i < 5 { 9.0 } else { 1.0 })
+    }
+    let half: f32 = 0.0
+    let all: f32 = 0.0
+    for i in 0..16u64 { if c[i].g < 0.5 { half += room[i] } }
+    for e in room { all += e }
+    assert half / all > 0.8
+    let was: f32 = 0.0
+    for e in c { was += e.g }
+    share_paint(mut c, room)
+    half = 0.0
+    let now: f32 = 0.0
+    for i in 0..16u64 {
+        if c[i].g < 0.5 { half += room[i] }
+        now += c[i].g
+    }
+    // The same colours, dealt out better.
+    assert half / all > 0.38 && half / all < 0.62 && std.f32.abs(now - was) < 0.001
+}
+test "a leaf in few points keeps its points and is as large" {
+    // A star of five points in a picture of 200 by 200.
+    let m: Vec<u8> = Vec.filled(200 * 200, 0)
+    let star: Vec<P> = []
+    for i in 0..10u64 {
+        let g = i.to_f32() * 0.62831853
+        let far = if i % 2 == 0 { 90.0f32 } else { 32.0 }
+        star.push(pt(100.0 + std.f32.cos(g) * far, 100.0 + std.f32.sin(g) * far))
+    }
+    for y in 0..200u64 { for x in 0..200u64 { if inside(star, pt(x.to_f32() + 0.5, y.to_f32() + 0.5)) { m[y * 200 + x] = 255 } } }
+    let v = crisp_tip(m, 200, 200, 1.0, pt(0.0, 0.0), 12)
+    let ring: Vec<P> = []
+    for a in v[0].q[0].a { ring.push(a.p) }
+    assert ring.len() <= 12 && std.f32.abs(std.f32.abs(area(ring)) / std.f32.abs(area(star)) - 1.0) < 0.05
+    // All five are there.
+    for i in 0..5u64 {
+        let near: f32 = 1.0e9
+        for p in ring { near = fmin(near, p.dist(star[i * 2])) }
+        assert near < 9.0
+    }
+}
+test "a print beside a line that comes by twice is told from the piece that has room" {
+    // A sharp turn right beside the print, and further on the same line runs straight past it.
+    let q = Path { a: [corner_at(pt(0.0, 0.0)), corner_at(pt(40.0, 0.0)), corner_at(pt(40.0, 4.0)), corner_at(pt(90.0, 4.0)), corner_at(pt(90.0, 26.0)), corner_at(pt(-20.0, 26.0))] }
+    let r = laid_curve(q)
+    let mid = pt(40.0, 14.0)
+    let leaf: Vec<Path> = [poly_path([pt(35.0, 11.0), pt(45.0, 11.0), pt(45.0, 17.0), pt(35.0, 17.0)])]
+    let feet = laid_feet(r, mid)
+    assert feet.len() >= 2
+    let told = laid_print(r, leaf, mid)
+    assert told.len() == 1
+    let back = told[0].clone()
+    for e in mut back.a { e.p = laid_back(r, e.p) }
+    assert laid_mean([back]).dist(laid_mean(leaf)) < 0.3
+}
+test "a hair in few points still runs out in a point" {
+    // Widest in the middle, 180 long and 12 wide, in a picture of 200 by 40; thinner than two pixels at both ends.
+    let m: Vec<u8> = Vec.filled(200 * 40, 0)
+    for x in 10..190u64 {
+        let t = (x.to_f32() - 100.0) / 90.0
+        let half = 6.0 * (1.0 - t * t) + 0.5
+        for y in 0..40u64 { if std.f32.abs(y.to_f32() + 0.5 - 20.0) < half { m[y * 200 + x] = 255 } }
+    }
+    let v = crisp_tip(m, 200, 40, 1.0, pt(0.0, 0.0), 8)
+    let ring: Vec<P> = []
+    for a in v[0].q[0].a { ring.push(a.p) }
+    assert ring.len() <= 8
+    let lo: f32 = 1.0e9
+    let hi: f32 = -1.0e9
+    for p in ring {
+        lo = fmin(lo, p.x)
+        hi = fmax(hi, p.x)
+    }
+    assert lo < 13.0 && hi > 187.0
+    // Close to an end it is far thinner than in the middle.
+    let wide = [0.0f32, 0.0]
+    for i in 0..2u64 {
+        let x = if i == 0 { lo + 8.0 } else { 100.0f32 }
+        let up: f32 = -1.0e9
+        let low: f32 = 1.0e9
+        for k in 0..ring.len() {
+            let a = ring[k]
+            let b = ring[(k + 1) % ring.len()]
+            if (a.x - x) * (b.x - x) <= 0.0 && std.f32.abs(a.x - b.x) > 0.0001 {
+                let y = mixf(a.y, b.y, (x - a.x) / (b.x - a.x))
+                up = fmax(up, y)
+                low = fmin(low, y)
+            }
+        }
+        wide[i] = up - low
+    }
+    assert wide[0] < wide[1] * 0.5
+}
+test "a hair at a sharp turn is told past the end of its line, and does not curl" {
+    // To and fro, and the hair lies right across a turn; the line ends lower down, on its way to the left.
+    let q = Path { a: [corner_at(pt(0.0, 0.0)), corner_at(pt(60.0, 0.0)), corner_at(pt(0.0, 5.0)), corner_at(pt(60.0, 10.0)), corner_at(pt(90.0, 40.0)), corner_at(pt(80.0, 60.0))] }
+    let r = laid_curve(q)
+    let hair: Vec<Path> = [poly_path([pt(-24.0, 70.0), pt(20.0, 72.0), pt(20.0, 73.5), pt(-24.0, 71.5)])]
+    let .Some(told) = laid_beyond(r, hair) else {
+        assert false
+        return
+    }
+    for i in 0..4u64 { assert laid_back(r, told[0].a[i].p).dist(hair[0].a[i].p) < 0.01 }
+    // And halfway along an edge: a straight line stays one.
+    assert laid_back(r, told[0].a[0].p.mix(told[0].a[1].p, 0.5)).dist(pt(-2.0, 71.0)) < 0.01
+    // What lies between both ends is not beyond either.
+    assert laid_beyond(r, [poly_path([pt(10.0, 20.0), pt(100.0, 20.0), pt(100.0, 90.0), pt(10.0, 90.0)])].to_vec()).is_none()
+}

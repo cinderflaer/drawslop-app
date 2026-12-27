@@ -1,0 +1,127 @@
+/// Which shapes lie over each other, found without comparing every one with every other: a net is laid over them all, and only what
+/// comes through the same meshes is compared. And room on the graphics card, by size.
+namespace drawslop
+
+/// The places of shapes in a list, by the meshes their boxes go through. `seen` and `turn` see to it that each is found once.
+struct Net { n: u64 = 0, lo: P = P {}, k: P = P {}, side: u64 = 1, box: Vec<(P, P)> = [], from: Vec<u32> = [], of: Vec<u32> = [], seen: Vec<u32> = [], turn: u32 = 0 }
+fn meets_box(a: (P, P), b: (P, P)) -> bool { a.0.x < b.1.x && a.1.x > b.0.x && a.0.y < b.1.y && a.1.y > b.0.y }
+fn Net.span(n: Net, b: (P, P)) -> [u64; 4] {
+    let most = n.side.to_f32() - 1.0
+    [clampf((b.0.x - n.lo.x) * n.k.x, 0.0, most).to_u64(), clampf((b.0.y - n.lo.y) * n.k.y, 0.0, most).to_u64(), clampf((b.1.x - n.lo.x) * n.k.x, 0.0, most).to_u64(), clampf((b.1.y - n.lo.y) * n.k.y, 0.0, most).to_u64()]
+}
+fn App.net_of(a: App, ids: [u64]) -> Net {
+    let n = Net { n: ids.len(), seen: Vec.filled(ids.len(), 0u32) }
+    let lo = pt(1.0e30, 1.0e30)
+    let hi = pt(-1.0e30, -1.0e30)
+    for i in ids {
+        let e = (a.pool[i].lo, a.pool[i].hi)
+        n.box.push(e)
+        // Nothing meets what has no size.
+        if e.1.x < e.0.x || e.1.y < e.0.y { continue }
+        lo = pt(fmin(lo.x, e.0.x), fmin(lo.y, e.0.y))
+        hi = pt(fmax(hi.x, e.1.x), fmax(hi.y, e.1.y))
+    }
+    if hi.x < lo.x { lo = P {} }
+    n.lo = lo
+    n.side = clampf(std.f32.sqrt(ids.len().to_f32()) * 0.7, 1.0, 64.0).to_u64()
+    while true {
+        n.k = pt(n.side.to_f32() / fmax(hi.x - lo.x, 0.001), n.side.to_f32() / fmax(hi.y - lo.y, 0.001))
+        n.from = Vec.filled(n.side * n.side + 1, 0u32)
+        let all: u64 = 0
+        for e in n.box { if e.1.x >= e.0.x && e.1.y >= e.0.y {
+            let q = n.span(e)
+            all += (q[2] - q[0] + 1) * (q[3] - q[1] + 1)
+            for y in q[1]..=q[3] { for x in q[0]..=q[2] { n.from[y * n.side + x + 1] += 1 } }
+        } }
+        // Large shapes go through many meshes: then wider ones.
+        if n.side == 1 || all <= ids.len() * 12 { break }
+        n.side = n.side / 2
+    }
+    for k in 0..n.side * n.side { n.from[k + 1] += n.from[k] }
+    let at = n.from.clone()
+    n.of = Vec.filled(n.from[n.side * n.side].to_u64(), 0u32)
+    for i in 0..n.box.len() {
+        let e = n.box[i]
+        if e.1.x < e.0.x || e.1.y < e.0.y { continue }
+        let q = n.span(e)
+        for y in q[1]..=q[3] { for x in q[0]..=q[2] {
+            let c = y * n.side + x
+            n.of[at[c].to_u64()] = i.to_u32()
+            at[c] += 1
+        } }
+    }
+    n
+}
+/// The places from `first` on whose boxes meet the one at place `i`, in no order.
+fn Net.around(mut n: Net, i: u64, first: u64, mut out: Vec<u64>) {
+    out.clear()
+    let e = n.box[i]
+    if e.1.x < e.0.x || e.1.y < e.0.y { return }
+    n.turn += 1
+    let q = n.span(e)
+    for y in q[1]..=q[3] { for x in q[0]..=q[2] {
+        let c = y * n.side + x
+        for k in n.from[c].to_u64()..n.from[c + 1].to_u64() {
+            let j = n.of[k].to_u64()
+            if j < first || j == i || !meets_box(e, n.box[j]) || n.seen[j] == n.turn { continue }
+            n.seen[j] = n.turn
+            out.push(j)
+        }
+    } }
+}
+
+// ---- Room on the graphics card
+/// Places that were given back, in drawers by size: each holds those up to a fifth larger than the one before it.
+pub struct Rooms { bins: Vec<Vec<(u64, u64)>> = [] }
+/// The drawer for a size: four for every doubling.
+fn drawer(n: u64) -> u64 {
+    if n < 4 { return n }
+    let top: u64 = 2
+    while n >> (top + 1) > 0 { top += 1 }
+    top * 4 - 4 + ((n >> (top - 2)) & 3)
+}
+pub fn Rooms.give(mut r: Rooms, from: u64, n: u64) {
+    if n == 0 { return }
+    let d = drawer(n)
+    while r.bins.len() <= d { r.bins.push([]) }
+    r.bins[d].push((from, n))
+}
+/// A place for `n`, close to that size. Of a larger one the rest is kept, unless that is next to nothing.
+pub fn Rooms.take(mut r: Rooms, n: u64, want: u64) -> Option<(u64, u64)> {
+    let d = drawer(n)
+    for b in d..r.bins.len() {
+        let m = r.bins[b].len()
+        if m == 0 { continue }
+        let at = m
+        // In the first drawer some are too small. The newest few are looked at, the closest of them is taken.
+        let few = if m > 24 { m - 24 } else { 0 }
+        for k in few..m { if r.bins[b][k].1 >= n && (at == m || r.bins[b][k].1 < r.bins[b][at].1) { at = k } }
+        if at == m { continue }
+        let q = r.bins[b][at]
+        r.bins[b][at] = r.bins[b][m - 1]
+        r.bins[b].truncate(m - 1)
+        if q.1 > want + 64 {
+            r.give(q.0 + want, q.1 - want)
+            return .Some((q.0, want))
+        }
+        return .Some(q)
+    }
+    .None
+}
+/// All of them in the order they lie in, neighbours made one. What reaches `end` is no room any more: that is where `end` is now.
+pub fn Rooms.tidy_up(mut r: Rooms, mut end: u64) {
+    let all: Vec<(u64, u64)> = []
+    for b in r.bins { all.append_copy(b) }
+    all.sort_by { p, q => if p.0 < q.0 { Ordering.Less } else { if p.0 > q.0 { Ordering.Greater } else { Ordering.Equal } } }
+    let v: Vec<(u64, u64)> = []
+    for q in all {
+        let n = v.len()
+        if n > 0 && v[n - 1].0 + v[n - 1].1 == q.0 { v[n - 1] = (v[n - 1].0, v[n - 1].1 + q.1) } else { v.push(q) }
+    }
+    if v.len() > 0 && v[v.len() - 1].0 + v[v.len() - 1].1 == end {
+        end = v[v.len() - 1].0
+        v.truncate(v.len() - 1)
+    }
+    r.bins.clear()
+    for q in v { r.give(q.0, q.1) }
+}

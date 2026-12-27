@@ -1,0 +1,187 @@
+namespace drawslop
+
+priv fn sq(x: f32, y: f32, s: f32) -> Vec<Vec<P>> { [[pt(x, y), pt(x + s, y), pt(x + s, y + s), pt(x, y + s)]] }
+priv fn total(rs: Vec<Vec<P>>) -> f32 {
+    let s: f32 = 0.0
+    for r in rs { s += area(r) }
+    std.f32.abs(s)
+}
+priv fn near(a: f32, b: f32, e: f32) -> bool { std.f32.abs(a - b) < e }
+
+test "booleans keep the right area" {
+    assert near(total(combine(sq(0.0, 0.0, 10.0), sq(5.0, 5.0, 10.0), .Unite)), 175.0, 0.2)
+    assert near(total(combine(sq(0.0, 0.0, 10.0), sq(5.0, 5.0, 10.0), .Intersect)), 25.0, 0.2)
+    assert near(total(combine(sq(0.0, 0.0, 10.0), sq(5.0, 5.0, 10.0), .Subtract)), 75.0, 0.2)
+}
+test "subtracting an inner square leaves a hole" {
+    let r = combine(sq(0.0, 0.0, 10.0), sq(3.0, 3.0, 4.0), .Subtract)
+    assert r.len() == 2
+    assert !inside_all(r, pt(5.0, 5.0))
+    assert inside_all(r, pt(1.0, 1.0))
+}
+test "united squares that share an edge become one ring" {
+    let r = combine(sq(0.0, 0.0, 10.0), sq(10.0, 0.0, 10.0), .Unite)
+    assert near(total(r), 200.0, 0.5)
+}
+test "a noisy wave fits in a few nodes and stays close" {
+    let s: Vec<S> = []
+    for i in 0..300u64 {
+        let x = i.to_f32()
+        s.push(S { p: pt(x, std.f32.sin(x * 0.03) * 40.0), w: 0.5 + 0.4 * std.f32.sin(x * 0.01) })
+    }
+    let q = fit(s, false, 0.4, 0.06)
+    assert q.a.len() < 20
+    let worst: f32 = 0.0
+    let f = flatten(q, 0.03, 4)
+    for a in s {
+        let d: f32 = 99.0
+        for i in 0..f.len() - 1 { d = fmin(d, seg_dist(a.p, f[i].p, f[i + 1].p)) }
+        worst = fmax(worst, d)
+    }
+    assert worst < 0.6
+}
+test "a right angle stays a corner" {
+    let s: Vec<S> = []
+    for i in 0..50u64 { s.push(S { p: pt(i.to_f32() * 2.0, 0.0) }) }
+    for i in 0..50u64 { s.push(S { p: pt(100.0, i.to_f32() * 2.0) }) }
+    let q = fit(s, false, 0.4, 0.1)
+    let sharp = false
+    for a in q.a { if a.p.dist(pt(100.0, 0.0)) < 3.0 && !a.smooth { sharp = true } }
+    assert sharp
+}
+test "ear clipping covers a concave ring" {
+    let r: Vec<P> = [pt(0.0, 0.0), pt(10.0, 0.0), pt(10.0, 10.0), pt(5.0, 4.0), pt(0.0, 10.0)]
+    let t = triangulate(r)
+    let s: f32 = 0.0
+    for i in 0..t.len() / 3 { s += std.f32.abs(area([t[i * 3], t[i * 3 + 1], t[i * 3 + 2]])) }
+    assert near(s, std.f32.abs(area(r)), 0.01)
+}
+test "a self-crossing outline resolves without holes in the overlap" {
+    // A plus sign drawn as two crossing bars.
+    let bars: Vec<Vec<P>> = [[pt(0.0, 4.0), pt(10.0, 4.0), pt(10.0, 6.0), pt(0.0, 6.0)], [pt(4.0, 0.0), pt(6.0, 0.0), pt(6.0, 10.0), pt(4.0, 10.0)]]
+    let r = resolve(bars)
+    assert near(total(r), 36.0, 0.1)
+    assert inside_all(r, pt(5.0, 5.0))
+}
+test "icon and svg path data parse" {
+    let q = parse_path("M2 2h10v10H2zM5 5a3 3 0 1 0 6 0a3 3 0 1 0-6 0Z")
+    assert q.len() == 2
+    assert q[0].closed && q[0].a.len() == 4
+    assert near(total(rings(Shape { paths: q.clone() }, 0.02)), 100.0 + 28.27, 0.6) || q[1].a.len() >= 4
+}
+test "svg import reads groups, colours and transforms" {
+    let v = import_svg("<svg><g transform=\"translate(10 20)\" fill=\"#ff0000\"><rect x=\"0\" y=\"0\" width=\"5\" height=\"5\"/><path d=\"M0 0L4 4\" fill=\"none\" stroke=\"#00f\" stroke-width=\"2\"/></g></svg>")
+    assert v.len() == 2
+    assert v[0].fill && near(v[0].fc.r, 1.0, 0.01) && near(v[0].paths[0].a[0].p.x, 10.0, 0.01)
+    assert v[1].stroke && !v[1].fill && near(v[1].brush.size, 2.0, 0.01)
+}
+
+priv fn loop_at(t: f32) -> P {
+    let a = t * 31.0
+    pt(560.0 + t * 1040.0 + std.f32.sin(a) * 117.0, 380.0 - std.f32.cos(a) * 156.0)
+}
+test "loops from a whole-pixel pen stay free of kinks" {
+    for snap in [1.0f32, 100.0f32] {
+    let b = presets()[0].b
+    let ink = Ink {}
+    let ms: f32 = 0.0
+    for i in 0..420u64 {
+        let q = loop_at(i.to_f32() / 420.0)
+        // Drivers deliver in bursts with whole-millisecond stamps.
+        ms += [5.0f32, 4.0, 0.0, 11.0, 5.0, 6.0, 4.0, 5.0][i % 8]
+        let r = Raw { p: pt(std.f32.round(q.x * snap) / snap, std.f32.round(q.y * snap) / snap), w: 0.12 + 0.85 * std.f32.pow(0.5 + 0.5 * std.f32.sin(i.to_f32() / 420.0 * 31.0 + 0.6), 1.3), t: ms }
+        if i == 0 { ink.begin(r, b, true) } else { ink.add(r, b, true, 0.0, 1.0) }
+    }
+    ink.finish(b)
+    let s = ink.pts.clone()
+    let q = fit(s, false, 0.6, 0.08)
+    let f = flatten(q, 0.02, 1)
+    let worst: f32 = 0.0
+    let sum: f32 = 0.0
+    let at: u64 = 0
+    for k in 1..f.len() {
+        let m = f[k].p.mix(f[k - 1].p, 0.5)
+        let best: f32 = 1.0e9
+        let from = if at > 60 { at - 60 } else { 0 }
+        let hit = at
+        for i in from..=fmin((at + 300).to_f32(), 20999.0).to_u64() {
+            let e = loop_at(i.to_f32() / 21000.0).dist(m)
+            if e < best {
+                best = e
+                hit = i
+            }
+        }
+        at = hit
+        let t = loop_at((at + 1).to_f32() / 21000.0).sub(loop_at(at.to_f32() / 21000.0)).unit()
+        let d = f[k].p.sub(f[k - 1].p).unit()
+        let e = std.f32.abs(d.x * t.y - d.y * t.x) * 57.3
+        // The lift-off tail lives inside the taper, so judge the body of the stroke.
+        if k < f.len() * 97 / 100 { worst = fmax(worst, e) }
+        sum += e
+    }
+    assert worst < 4.5 && q.a.len() < 50 && sum / f.len().to_f32() < 0.8
+    }
+}
+/// The ink of a pen going at 1.5 px/ms, straight and then round a corner of 90 degrees at 200 px.
+priv fn elbow(ms: f32) -> P { if ms < 133.0 { pt(ms * 1.5, 0.0) } else { pt(199.5, (ms - 133.0) * 1.5) } }
+test "ink keeps up with the pen, rounds a corner little even at full speed, and ends where the pen lifted" {
+    let b = presets()[0].b
+    let k = Ink {}
+    k.begin(Raw { p: elbow(0.0), w: 0.2, t: 0.0 }, b, true)
+    for i in 1..=50u64 {
+        let t = i.to_f32() * 5.0
+        k.add(Raw { p: elbow(t), w: 0.6, t: t }, b, true, 0.0, 1.0)
+        let s = k.so_far(b)
+        // Exactly under the nib on a straight run, within a few pixels right after the corner.
+        assert s[s.len() - 1].p.dist(elbow(t)) < (if t < 130.0 { 0.05 } else { 5.0 })
+        let l = k.shown(b, t)
+        assert l[l.len() - 1].p.dist(elbow(t)) < 15.0
+    }
+    let near: f32 = 99.0
+    k.lift(Raw { p: elbow(254.0), w: 0.0, t: 254.0 }, b, 1.0)
+    for s in k.pts { near = fmin(near, s.p.dist(pt(199.5, 0.0))) }
+    assert near < 7.0 && k.pts[k.pts.len() - 1].p.dist(elbow(254.0)) < 0.5 && k.pts[k.pts.len() - 1].w > 0.3
+}
+test "resting without a word in the middle of a stroke moves no ink" {
+    for soft in [0.0f32, 0.45, 1.0] { for rest in [30.0f32, 100.0, 400.0, 2000.0] {
+        // Full smoothing is asked for: it reaches over a short gap.
+        if soft > 0.9 && rest < 60.0 { continue }
+        let b = Brush { smooth: soft, ..presets()[0].b }
+        let k = Ink {}
+        k.begin(Raw { p: elbow(0.0), w: 0.6, t: 0.0 }, b, true)
+        // The pen waits at the corner, 133 ms on its way.
+        for i in 1..=34u64 {
+            let t = i.to_f32() * 7.0
+            k.add(Raw { p: elbow(t), w: 0.6, t: if i > 19 { t + rest } else { t } }, b, true, 0.0, 1.0)
+        }
+        k.lift(Raw { p: elbow(245.0), w: 0.0, t: 245.0 + rest }, b, 1.0)
+        let near: f32 = 99.0
+        for s in k.pts {
+            near = fmin(near, s.p.dist(pt(199.5, 0.0)))
+            assert fmin(seg_dist(s.p, pt(0.0, 0.0), pt(199.5, 0.0)), seg_dist(s.p, pt(199.5, 0.0), pt(199.5, 200.0))) < (if rest > 60.0 { 0.5 } else { 2.5 })
+        }
+        assert near < (if rest > 60.0 { 0.5 } else { 2.5 })
+    } }
+}
+test "a tap is a dot" {
+    let b = Brush { taper_in: 1.2, taper_out: 2.4 }
+    for r in spine([S { p: pt(0.0, 0.0) }, S { p: pt(1.0, 0.5) }, S { p: pt(2.0, 1.0) }], b, false) { assert r.h > b.size * 0.49 }
+    let l = spine([S { p: pt(0.0, 0.0) }, S { p: pt(200.0, 0.0) }], b, false)
+    assert l[0].h < 0.1 && l[l.len() - 1].h < 0.1
+}
+test "a dense ring of discs melts into one band with its hole" {
+    // More than enough corners to be merged in halves.
+    let v: Vec<Vec<P>> = []
+    for i in 0..400 {
+        let a = i.to_f32() * 0.0157079633
+        let m = pt(100.0 * std.f32.cos(a), 100.0 * std.f32.sin(a))
+        let r: Vec<P> = []
+        for k in 0..32 { let b = k.to_f32() * 0.19634954; r.push(pt(m.x + 20.0 * std.f32.cos(b), m.y + 20.0 * std.f32.sin(b))) }
+        v.push(move r)
+    }
+    let r = resolve(v)
+    assert r.len() == 2
+    assert near(total(r), 25132.0, 250.0)
+    assert inside_all(r, pt(100.0, 0.0)) && inside_all(r, pt(0.0, -85.0))
+    assert !inside_all(r, pt(0.0, 0.0)) && !inside_all(r, pt(0.0, 75.0))
+}

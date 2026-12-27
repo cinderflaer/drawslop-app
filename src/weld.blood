@@ -1,0 +1,483 @@
+/// Many overlapping outlines made into one, exactly: every crossing is worked out, and only the borders between
+/// paint and nothing stay. Works on a grid, so thousands of strokes are no trouble, and in steps, so nothing waits.
+namespace drawslop
+
+/// An edge of an outline. `cut` belongs to something that clears instead of paints.
+@derive(Copy)
+struct Rim { a: P = P {}, b: P = P {}, cut: bool = false }
+/// Where an edge is crossed; `next` is the edge's following crossing.
+@derive(Copy)
+struct Nick { t: f64 = 0.0, p: P = P {}, next: u32 = 0 }
+const NONE: u32 = 4294967295
+
+pub struct Weld {
+    e: Vec<Rim> = [], phase: u64 = 0, at: u64 = 0
+    // Cells of `cell` units; the edges of cell c are list[from[c]..from[c + 1]]
+    x: f64 = 0.0, y: f64 = 0.0, cell: f64 = 1.0, w: u64 = 0, h: u64 = 0, from: Vec<u32> = [], list: Vec<u32> = []
+    // How often paint and clearing wind around the corner of each cell where x and y are smallest
+    turn: Vec<(i32, i32)> = []
+    head: Vec<u32> = [], nick: Vec<Nick> = []
+    // Kept borders, paint on their left, and which start at the same point
+    s: Vec<(P, P)> = [], used: Vec<bool> = [], first: Map<u64, u32> = Map.new(), after: Vec<u32> = []
+    out: Vec<Vec<P>> = [], gap: f32 = 0.0
+    // Another number gives other shifts in `add`: for trying again when a border got lost
+    salt: u64 = 0
+}
+
+/// Takes in rings. They must turn one way around paint and the other way around holes, see `tidy`.
+pub fn Weld.add(mut w: Weld, rs: Vec<Vec<P>>, cut: bool) {
+    for r in rs {
+        let n = r.len()
+        if n < 3 { continue }
+        // A hair's breadth of shift, different for each ring, so that no two borders lie exactly on one another.
+        let k = w.e.len() * 3 + 1 + w.salt * 1000003
+        let d = pt((rand01(k) - 0.5) * 0.0021, (rand01(k + 1) - 0.5) * 0.0021)
+        for i in 0..n {
+            let a = r[i].add(d)
+            let b = r[if i + 1 < n { i + 1 } else { 0 }].add(d)
+            if a.x != b.x || a.y != b.y { w.e.push(Rim { a: a, b: b, cut: cut }) }
+        }
+    }
+}
+@inline fn cell_of(v: f64, n: u64) -> u64 {
+    if v <= 0.0 { return 0 }
+    let k = v.to_u64()
+    if k >= n { n - 1 } else { k }
+}
+/// Calls for every cell an edge runs through: fills `list`, or only counts when `count` is set.
+fn Weld.enter(mut w: Weld, i: u64, count: bool) {
+    let e = w.e[i]
+    let ax = (e.a.x.to_f64() - w.x) / w.cell
+    let ay = (e.a.y.to_f64() - w.y) / w.cell
+    let bx = (e.b.x.to_f64() - w.x) / w.cell
+    let by = (e.b.y.to_f64() - w.y) / w.cell
+    let pad = 0.001
+    let lo = if ay < by { ay } else { by }
+    let hi = if ay < by { by } else { ay }
+    let lx = if ax < bx { ax } else { bx }
+    let hx = if ax < bx { bx } else { ax }
+    for j in cell_of(lo - pad, w.h)..=cell_of(hi + pad, w.h) {
+        let u = lx
+        let v = hx
+        if hi - lo > 0.5 {
+            // The stretch of the edge inside this row.
+            let t0 = (j.to_f64() - pad - ay) / (by - ay)
+            let t1 = (j.to_f64() + 1.0 + pad - ay) / (by - ay)
+            let x0 = ax + (bx - ax) * t0
+            let x1 = ax + (bx - ax) * t1
+            u = std.f64.max(lx, if x0 < x1 { x0 } else { x1 })
+            v = std.f64.min(hx, if x0 < x1 { x1 } else { x0 })
+        }
+        for c in cell_of(u - pad, w.w)..=cell_of(v + pad, w.w) {
+            let q = j * w.w + c
+            if count { w.from[q + 1] += 1 } else {
+                w.list[w.from[q].to_u64()] = i.to_u32()
+                w.from[q] += 1
+            }
+        }
+    }
+}
+fn Weld.lay_grid(mut w: Weld) {
+    let lx: f64 = 1.0e30
+    let ly: f64 = 1.0e30
+    let hx: f64 = -1.0e30
+    let hy: f64 = -1.0e30
+    let long: f64 = 0.0
+    for e in w.e {
+        lx = std.f64.min(lx, std.f64.min(e.a.x.to_f64(), e.b.x.to_f64()))
+        ly = std.f64.min(ly, std.f64.min(e.a.y.to_f64(), e.b.y.to_f64()))
+        hx = std.f64.max(hx, std.f64.max(e.a.x.to_f64(), e.b.x.to_f64()))
+        hy = std.f64.max(hy, std.f64.max(e.a.y.to_f64(), e.b.y.to_f64()))
+        long += e.a.dist(e.b).to_f64()
+    }
+    let n = w.e.len().to_f64()
+    let mean = long / n
+    w.x = lx - 0.01
+    w.y = ly - 0.01
+    let ww = hx - lx + 0.02
+    let hh = hy - ly + 0.02
+    // Cells about as large as an edge is long, but never many more cells than edges.
+    w.cell = std.f64.max(mean * 1.5, std.f64.sqrt(ww * hh / (n * 2.0 + 16.0)))
+    w.w = std.f64.ceil(ww / w.cell).to_u64() + 1
+    w.h = std.f64.ceil(hh / w.cell).to_u64() + 1
+    w.from = Vec.filled(w.w * w.h + 2, 0)
+    for i in 0..w.e.len() { w.enter(i, true) }
+    let sum: u32 = 0
+    for c in 0..w.from.len() {
+        sum += w.from[c]
+        w.from[c] = sum
+    }
+    w.list = Vec.filled(sum.to_u64(), 0)
+    for i in 0..w.e.len() { w.enter(i, false) }
+    // Filling moved every start to its end, which is the next one's start.
+    let c = w.from.len() - 1
+    while c > 0 {
+        w.from[c] = w.from[c - 1]
+        c -= 1
+    }
+    w.from[0] = 0
+    w.lay_turns()
+    w.head = Vec.filled(w.e.len(), NONE)
+}
+/// Finds where the edges of one cell cross.
+fn Weld.cross_cell(mut w: Weld, c: u64) {
+    let lo = w.from[c].to_u64()
+    let hi = w.from[c + 1].to_u64()
+    for i in lo..hi {
+        let m = w.list[i].to_u64()
+        let e = w.e[m]
+        let ax = e.a.x.to_f64()
+        let ay = e.a.y.to_f64()
+        let dx = e.b.x.to_f64() - ax
+        let dy = e.b.y.to_f64() - ay
+        let ex = fmin(e.a.x, e.b.x)
+        let fx = fmax(e.a.x, e.b.x)
+        let ey = fmin(e.a.y, e.b.y)
+        let fy = fmax(e.a.y, e.b.y)
+        for j in i + 1..hi {
+            let n = w.list[j].to_u64()
+            let g = w.e[n]
+            if (g.a.x > fx && g.b.x > fx) || (g.a.x < ex && g.b.x < ex) || (g.a.y > fy && g.b.y > fy) || (g.a.y < ey && g.b.y < ey) { continue }
+            let cx = g.a.x.to_f64()
+            let cy = g.a.y.to_f64()
+            let gx = g.b.x.to_f64() - cx
+            let gy = g.b.y.to_f64() - cy
+            let den = dx * gy - dy * gx
+            if den == 0.0 { continue }
+            let t = ((cx - ax) * gy - (cy - ay) * gx) / den
+            let u = ((cx - ax) * dy - (cy - ay) * dx) / den
+            if t <= 0.0 || t >= 1.0 || u <= 0.0 || u >= 1.0 { continue }
+            let x = ax + dx * t
+            let y = ay + dy * t
+            // Edges that share several cells meet in only one of them.
+            if cell_of((y - w.y) / w.cell, w.h) * w.w + cell_of((x - w.x) / w.cell, w.w) != c { continue }
+            let p = pt(x.to_f32(), y.to_f32())
+            w.nick.push(Nick { t: t, p: p, next: w.head[m] })
+            w.head[m] = (w.nick.len() - 1).to_u32()
+            w.nick.push(Nick { t: u, p: p, next: w.head[n] })
+            w.head[n] = (w.nick.len() - 1).to_u32()
+        }
+    }
+}
+/// Which way an edge passes under or over: 1 or -1 where it crosses the level line at y left of x, and where. 0 when it does not cross it.
+@inline fn over_level(e: Rim, y: f64) -> (i64, f64) {
+    let u = e.a.y.to_f64() <= y
+    if u == (e.b.y.to_f64() <= y) { return (0, 0.0) }
+    (if u { 1 } else { -1 }, e.a.x.to_f64() + (e.b.x.to_f64() - e.a.x.to_f64()) * (y - e.a.y.to_f64()) / (e.b.y.to_f64() - e.a.y.to_f64()))
+}
+/// The same for the upright line at x.
+@inline fn over_upright(e: Rim, x: f64) -> (i64, f64) {
+    let u = e.a.x.to_f64() <= x
+    if u == (e.b.x.to_f64() <= x) { return (0, 0.0) }
+    (if u { -1 } else { 1 }, e.a.y.to_f64() + (e.b.y.to_f64() - e.a.y.to_f64()) * (x - e.a.x.to_f64()) / (e.b.x.to_f64() - e.a.x.to_f64()))
+}
+/// Fills `turn`, a row at a time from the left, where there is nothing yet.
+fn Weld.lay_turns(mut w: Weld) {
+    w.turn = Vec.filled(w.w * w.h, (0, 0))
+    for j in 0..w.h {
+        let y = w.y + j.to_f64() * w.cell
+        let a: i64 = 0
+        let b: i64 = 0
+        for i in 0..w.w {
+            let c = j * w.w + i
+            w.turn[c] = (a.to_i32(), b.to_i32())
+            let lo = w.x + i.to_f64() * w.cell
+            let hi = w.x + (i + 1).to_f64() * w.cell
+            for z in w.from[c].to_u64()..w.from[c + 1].to_u64() {
+                let e = w.e[w.list[z].to_u64()]
+                let q = over_level(e, y)
+                if q.0 == 0 || q.1 < lo || q.1 >= hi { continue }
+                if e.cut { b += q.0 } else { a += q.0 }
+            }
+        }
+    }
+}
+/// How often paint and clearing wind around a point just beside edge `own`, on its side with the smaller x (or y).
+/// Counted from the corner of the cell it is in: along two sides of a box only the few edges of that cell are met.
+fn Weld.around(w: Weld, x: f64, y: f64, own: u64, up: bool) -> (i64, i64) {
+    if x <= w.x || y <= w.y { return (0, 0) }
+    let ci = cell_of((x - w.x) / w.cell, w.w)
+    let cj = cell_of((y - w.y) / w.cell, w.h)
+    let cx = w.x + ci.to_f64() * w.cell
+    let cy = w.y + cj.to_f64() * w.cell
+    if cx > x && ci > 0 {
+        ci -= 1
+        cx = w.x + ci.to_f64() * w.cell
+    }
+    if cy > y && cj > 0 {
+        cj -= 1
+        cy = w.y + cj.to_f64() * w.cell
+    }
+    let c = cj * w.w + ci
+    let a = w.turn[c].0.to_i64()
+    let b = w.turn[c].1.to_i64()
+    for z in w.from[c].to_u64()..w.from[c + 1].to_u64() {
+        let i = w.list[z].to_u64()
+        let e = w.e[i]
+        let s: i64 = 0
+        if up {
+            // Along the bottom first, then straight up to the point.
+            let q = over_level(e, cy)
+            if q.0 != 0 && q.1 >= cx && q.1 < x { s += q.0 }
+            if i != own {
+                let v = over_upright(e, x)
+                if v.0 != 0 && v.1 >= cy && v.1 < y { s += v.0 }
+            }
+        } else {
+            let q = over_upright(e, cx)
+            if q.0 != 0 && q.1 >= cy && q.1 < y { s += q.0 }
+            if i != own {
+                let v = over_level(e, y)
+                if v.0 != 0 && v.1 >= cx && v.1 < x { s += v.0 }
+            }
+        }
+        if e.cut { b += s } else { a += s }
+    }
+    (a, b)
+}
+@inline fn spot(p: P) -> u64 { std.f32.to_bits(p.x + 0.0).to_u64() * 4294967296 + std.f32.to_bits(p.y + 0.0).to_u64() }
+/// Splits one edge at its crossings and keeps the parts with paint on one side only.
+fn Weld.keep(mut w: Weld, i: u64, mut v: Vec<Nick>) {
+    let e = w.e[i]
+    v.clear()
+    v.push(Nick { t: 0.0, p: e.a })
+    let k = w.head[i]
+    while k != NONE {
+        v.push(w.nick[k.to_u64()])
+        k = w.nick[k.to_u64()].next
+    }
+    v.push(Nick { t: 1.0, p: e.b })
+    if v.len() > 3 { v.sort_by { p, q => if p.t < q.t { Ordering.Less } else { if p.t > q.t { Ordering.Greater } else { Ordering.Equal } } } }
+    let ax = e.a.x.to_f64()
+    let ay = e.a.y.to_f64()
+    let dx = e.b.x.to_f64() - ax
+    let dy = e.b.y.to_f64() - ay
+    let up = std.f64.abs(dx) > std.f64.abs(dy)
+    for j in 1..v.len() {
+        let p = v[j - 1].p
+        let q = v[j].p
+        if p.x == q.x && p.y == q.y { continue }
+        let t = (v[j - 1].t + v[j].t) * 0.5
+        let n = w.around(ax + dx * t, ay + dy * t, i, up)
+        // Which way the edge itself turns, seen from the other side of it.
+        let s: i64 = if up { if dx > 0.0 { -1 } else { 1 } } else { if dy > 0.0 { 1 } else { -1 } }
+        let lo = n.0 != 0 && n.1 == 0
+        let hi = if e.cut { n.0 != 0 && n.1 + s == 0 } else { n.0 + s != 0 && n.1 == 0 }
+        if lo == hi { continue }
+        let left = if up { if dx > 0.0 { hi } else { lo } } else { if dy > 0.0 { lo } else { hi } }
+        w.s.push(if left { (p, q) } else { (q, p) })
+    }
+}
+/// Follows the kept borders into rings, starting from border `i`.
+fn Weld.follow(mut w: Weld, i: u64) {
+    if w.used[i] { return }
+    let r: Vec<P> = []
+    let k = i
+    while true {
+        w.used[k] = true
+        let a = w.s[k].0
+        let b = w.s[k].1
+        r.push(a)
+        let d = b.sub(a).unit()
+        let best = NONE
+        let turn: f32 = -9.0
+        let z = w.first.lookup(spot(b)) ?? NONE
+        while z != NONE {
+            let q = z.to_u64()
+            if !w.used[q] {
+                let f = w.s[q].1.sub(b).unit()
+                // Where borders touch, keep closest to the paint so rings come apart there.
+                let g = std.f32.atan2(d.cross(f), d.dot(f))
+                if g > turn {
+                    turn = g
+                    best = z
+                }
+            }
+            z = w.after[q]
+        }
+        if best == NONE {
+            // Back at the start, or a border got lost in rounding; the ring then closes straight.
+            if spot(b) != spot(r[0]) {
+                w.gap = fmax(w.gap, b.dist(r[0]))
+                r.push(b)
+            }
+            break
+        }
+        k = best.to_u64()
+    }
+    if r.len() > 2 && std.f32.abs(area(r)) > 0.004 { w.out.push(move r) }
+}
+/// Works for about `most` units; true when `out` is complete.
+pub fn Weld.step(mut w: Weld, most: u64) -> bool {
+    let left = most.to_i64()
+    if w.phase == 0 {
+        if w.e.len() < 3 {
+            w.phase = 5
+            return true
+        }
+        w.lay_grid()
+        w.phase = 1
+        w.at = 0
+        left -= w.e.len().to_i64() / 2
+    }
+    if w.phase == 1 {
+        while w.at < w.w * w.h && left > 0 {
+            let n = (w.from[w.at + 1] - w.from[w.at]).to_i64()
+            w.cross_cell(w.at)
+            left -= 1 + n * n / 8
+            w.at += 1
+        }
+        if w.at < w.w * w.h { return false }
+        w.phase = 2
+        w.at = 0
+    }
+    if w.phase == 2 {
+        let v: Vec<Nick> = []
+        while w.at < w.e.len() && left > 0 {
+            w.keep(w.at, mut v)
+            left -= 20
+            w.at += 1
+        }
+        if w.at < w.e.len() { return false }
+        w.phase = 3
+        w.at = 0
+        w.after = Vec.filled(w.s.len(), NONE)
+        w.used = Vec.filled(w.s.len(), false)
+        for i in 0..w.s.len() {
+            let k = spot(w.s[i].0)
+            if w.first.lookup(k) is .Some(z) { w.after[i] = z }
+            w.first.insert(k, i.to_u32())
+        }
+        left -= w.s.len().to_i64()
+    }
+    if w.phase == 3 {
+        while w.at < w.s.len() && left > 0 {
+            let was = w.out.len()
+            w.follow(w.at)
+            if w.out.len() > was { left -= w.out[was].len().to_i64() } else { left -= 1 }
+            w.at += 1
+        }
+        if w.at < w.s.len() { return false }
+        w.phase = 5
+    }
+    true
+}
+/// Paint minus what is cleared, at once. Second is the widest gap that had to be closed by force.
+pub fn weld_rings(paint: Vec<Vec<P>>, cut: Vec<Vec<P>>) -> (Vec<Vec<P>>, f32) {
+    let w = Weld {}
+    w.add(paint, false)
+    w.add(cut, true)
+    while !w.step(100000000) {}
+    let g = w.gap
+    (std.mem.replace(mut w.out, []), g)
+}
+fn disc(c: P, r: f32, one: f32) -> Vec<P> {
+    let n = clampf(std.f32.ceil(3.1415927 / std.f32.acos(clampf(1.0 - 0.02 / fmax(r, 0.03), 0.0, 0.9999))), 8.0, 96.0).to_u64()
+    let v: Vec<P> = []
+    for i in 0..n {
+        let g = i.to_f32() / n.to_f32() * 6.2831853 * one
+        v.push(c.add(pt(std.f32.cos(g), std.f32.sin(g)).mul(r)))
+    }
+    v
+}
+/// How wide a brush made of dabs paints here, as a share of the stroke's own width: most get thinner with less pressure.
+pub fn dab_share(b: Brush, e: R) -> f32 {
+    let d = b.dab
+    let w = d.main.size
+    let f = if e.f < 0.0 { 1.0 } else { clampf(e.f, 0.0, 1.0) }
+    let .Some(p) = d.ps else { return fmax(w * (1.0 + d.t_size * clampf((e.t.len() - 0.3) / 0.6, 0.0, 1.0) * 3.0), 0.02) }
+    let ctl = match p.size.c {
+        0 => 1.0
+        2 | 3 => if p.own { 1.0 } else { mixf(p.size.min, 1.0, f) }
+        _ => 1.0
+    }
+    fmax(w * mixf(p.thin, p.press, f) * ctl, 0.02)
+}
+/// The outline of a plain stroke as it is drawn: round ends, and round joints where it turns sharply. Paint lies to the left.
+pub fn ink_rings(s: Shape) -> Vec<Vec<P>> { ink_rings_wide(s, 0.0) }
+/// The same, `more` wider on each side.
+pub fn ink_rings_wide(s: Shape, more: f32) -> Vec<Vec<P>> { ink_rings_by(s, more, 0.03, 8) }
+/// The same, as coarse as is asked for.
+pub fn ink_rings_by(s: Shape, more: f32, tol: f32, steps: u64) -> Vec<Vec<P>> {
+    let all = Weld {}
+    let flat = s.brush.round < 0.6
+    for q in s.paths {
+        let b = drawn_brush(s.brush, q)
+        let r = drawn_run(q, s.brush, tol, steps)
+        if b.mode == MODE_DAB {
+            for k in 0..r.len() { r[k].h = r[k].h * dab_share(b, r[k]) }
+            lead_over(mut r, b)
+        }
+        if more > 0.0 { for k in 0..r.len() { r[k].h += more } }
+        let n = r.len()
+        if n == 0 { continue }
+        if n == 1 {
+            all.add([disc(r[0].p, b.size * 0.5 * (if q.a.len() > 0 { q.a[0].w } else { 1.0 }), 1.0)], false)
+            continue
+        }
+        let l: Vec<P> = []
+        let e: Vec<P> = []
+        let joints: Vec<Vec<P>> = []
+        for k in 0..n {
+            let o = r[k].d.perp().mul(r[k].h)
+            let back = if k > 0 { r[k].p.sub(r[k - 1].p).unit() } else { if q.closed { r[0].p.sub(r[n - 1].p).unit() } else { r[k].d } }
+            let on = if k + 1 < n { r[k + 1].p.sub(r[k].p).unit() } else { if q.closed { r[0].p.sub(r[k].p).unit() } else { r[k].d } }
+            if r[k].d.dot(on) < 0.86 || r[k].d.dot(back) < 0.86 {
+                // Each side of a sharp turn keeps its own square end.
+                let u = back.perp().mul(r[k].h)
+                let v = on.perp().mul(r[k].h)
+                l.push(r[k].p.add(u))
+                l.push(r[k].p.add(v))
+                e.push(r[k].p.sub(u))
+                e.push(r[k].p.sub(v))
+                if !flat { joints.push(disc(r[k].p, r[k].h, 1.0)) }
+                continue
+            }
+            l.push(r[k].p.add(o))
+            e.push(r[k].p.sub(o))
+        }
+        let one: Vec<Vec<P>> = []
+        if q.closed {
+            e.reverse()
+            one.push(move l)
+            one.push(move e)
+        } else {
+            if !flat {
+                let m = disc(r[n - 1].p, r[n - 1].h, 1.0).len() / 2 + 1
+                for j in 1..m {
+                    let g = j.to_f32() / m.to_f32() * 3.1415927
+                    l.push(r[n - 1].p.add(r[n - 1].d.perp().mul(std.f32.cos(g) * r[n - 1].h)).add(r[n - 1].d.mul(std.f32.sin(g) * r[n - 1].h)))
+                }
+            }
+            e.reverse()
+            for p in e { l.push(p) }
+            if !flat {
+                let m = disc(r[0].p, r[0].h, 1.0).len() / 2 + 1
+                for j in 1..m {
+                    let g = j.to_f32() / m.to_f32() * 3.1415927
+                    l.push(r[0].p.sub(r[0].d.perp().mul(std.f32.cos(g) * r[0].h)).sub(r[0].d.mul(std.f32.sin(g) * r[0].h)))
+                }
+            }
+            one.push(move l)
+        }
+        // By itself first: a stroke that folds over itself winds both ways, and that must not make holes in others.
+        all.add(weld_rings(one, []).0, false)
+        all.add(joints, false)
+    }
+    while !all.step(100000000) {}
+    std.mem.replace(mut all.out, [])
+}
+/// Rings that say what is inside by crossing them, turned so that paint lies to the left.
+pub fn tidy(rs: Vec<Vec<P>>) -> Vec<Vec<P>> {
+    let out: Vec<Vec<P>> = []
+    for i in 0..rs.len() {
+        if rs[i].len() < 3 { continue }
+        let r = rs[i].clone()
+        let probe = r[0].mix(r[1], 0.5)
+        let odd = false
+        for j in 0..rs.len() { if j != i && inside(rs[j], probe) { odd = !odd } }
+        if (area(r) > 0.0) == odd { r.reverse() }
+        out.push(move r)
+    }
+    out
+}

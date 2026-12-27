@@ -1,0 +1,64 @@
+/// The app was closed unexpectedly: said once at the next start, when the drawing is back. What was going on meanwhile is told to the host, which keeps it
+/// where a crash can not take it away (native/ios/crash.h) and writes the note.
+namespace drawslop
+
+/// back: the app was closed unexpectedly, and nobody has been told yet. said: what the host heard last.
+pub struct Mishap { back: bool = false, said: str = "" }
+const MISHAP: str = "Drawslop closed unexpectedly. Your drawing is back."
+/// At the start: did the host find that the last time ended badly?
+pub fn App.mishap_read(mut a: App) needs { std.sys.Fs } {
+    let p = "${a.data}/crashed.txt"
+    if !((try std.sys.Fs.exists(p)).ok() ?? false) { return }
+    let _ = try std.sys.Fs.remove(p)
+    a.mishap.back = true
+}
+/// Once the drawing is there, so that nothing else is said over it.
+pub fn App.mishap_tell(mut a: App) {
+    if !a.mishap.back || a.opening || a.arrive.on { return }
+    a.mishap.back = false
+    a.say(MISHAP)
+    a.toast_t += 6000.0
+}
+fn tool_word(t: Tool) -> str {
+    match t {
+        .Brush => "brush"
+        .Eraser => "eraser"
+        .Pen => "pen"
+        .Select => "select"
+        .Node => "points"
+        .Width => "width"
+        .Fill => "fill"
+        .Shape => "shape"
+        .Cut => "cut"
+        .Pick => "colour picker"
+    }
+}
+fn drag_word(d: Drag) -> str {
+    match d {
+        .None => ""
+        .Ink => ", drawing"
+        .Erase => ", erasing"
+        .Lasso => ", selecting"
+        .Move => ", moving"
+        .Scale => ", resizing"
+        .Turn => ", turning"
+        .Bend => ", bending"
+        .Pan => ", moving the page"
+        .Ui => ", in a panel"
+        .Grad => ", a gradient"
+        _ => ", dragging"
+    }
+}
+/// What somebody is doing, without names: no title, no words of the drawing.
+pub fn App.doing_words(a: App) -> str {
+    let out = if a.job.on { ", exporting" } else { "" }
+    let open = if a.opening || a.arrive.on { ", opening a drawing" } else { "" }
+    let sel = if a.sel.len() > 0 { ", ${a.sel.len()} selected" } else { "" }
+    "${tool_word(a.tool)}${drag_word(a.drag)}$sel$out$open, ${a.pool.len()} strokes, ${a.doc.layers.len()} layers"
+}
+pub fn App.doing_tell(mut a: App) needs { Host } {
+    let s = a.doing_words()
+    if s == a.mishap.said { return }
+    Host.doing(s)
+    a.mishap.said = s
+}

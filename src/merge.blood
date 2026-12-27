@@ -1,0 +1,128 @@
+/// Unite for many shapes or long strokes: a bit of the work per frame, with a percentage and a way out.
+namespace drawslop
+
+pub struct Merge {
+    on: bool = false, ids: Vec<u64> = [], at: u64 = 0, weld: Weld = Weld {}, cutting: bool = false, phase: u64 = 0
+    rings: Vec<Vec<P>> = [], paths: Vec<Path> = [], stop: Zone = Zone {}
+}
+fn erases(s: Shape) -> bool { s.wipe || !s.fill && s.brush.mode == MODE_DAB && s.brush.dab.tool == 3 }
+/// Smudging moves paint about and has no shape of its own.
+fn smears(s: Shape) -> bool { !s.fill && s.brush.mode == MODE_DAB && (s.brush.dab.tool == 1 || s.brush.dab.tool == 2 && s.brush.dab.load <= 0.0) }
+/// Too much to do while everything waits, or something the quick way gets wrong.
+pub fn App.big_merge(a: App) -> bool {
+    let n: u64 = 0
+    for i in a.sel {
+        if erases(a.pool[i].sh) || smears(a.pool[i].sh) { return true }
+        for q in a.pool[i].sh.paths { n += if a.pool[i].sh.fill { q.a.len() } else { q.a.len() * 10 } }
+    }
+    n > 1500
+}
+/// Whether uniting would lose something you can see: other colours, texture, wet or smudged paint.
+pub fn App.merge_loses(a: App) -> bool {
+    let first = Col {}
+    let any = false
+    for i in a.sel {
+        let s = a.pool[i].sh.clone()
+        if erases(s) { continue }
+        if s.fill && s.stroke || smears(s) { return true }
+        if !s.fill && (s.brush.mode != MODE_RIBBON || s.brush.look.mat > 1 || s.brush.opacity < 0.99) { return true }
+        if s.fill && s.flook.mat > 1 { return true }
+        let c = if s.fill { s.fc } else { s.sc }
+        if any && std.f32.abs(c.r - first.r) + std.f32.abs(c.g - first.g) + std.f32.abs(c.b - first.b) + std.f32.abs(c.a - first.a) > 0.02 { return true }
+        first = c
+        any = true
+    }
+    false
+}
+pub fn App.merge_begin(mut a: App) {
+    let ids: Vec<u64> = []
+    let on = a.ticked(a.sel)
+    for l in a.doc.layers { for i in l.items { if on[i] { ids.push(i) } } }
+    a.merge = Merge { on: true, ids: move ids }
+}
+pub fn App.merge_part(a: App) -> f32 {
+    let n = fmax(a.merge.ids.len().to_f32(), 1.0)
+    if a.merge.phase == 0 { return a.merge.at.to_f32() / n * 0.5 }
+    if a.merge.phase == 1 { return 0.5 + 0.1 * a.merge.weld.phase.to_f32() }
+    0.95
+}
+/// Works for about 12 ms, then lets the screen go on.
+pub fn App.merge_step(mut a: App) needs { Host } {
+    if !a.merge.on { return }
+    a.frames = 3
+    let info = GInfo {}
+    Host.info(mut info)
+    let until = info.ms + 12.0
+    while info.ms < until && a.merge.on {
+        a.merge_bit()
+        Host.info(mut info)
+    }
+}
+pub fn App.merge_bit(mut a: App) needs { Host } {
+    if a.merge.phase == 0 {
+        if a.merge.at >= a.merge.ids.len() {
+            a.merge.phase = 1
+            return
+        }
+        let s = a.pool[a.merge.ids[a.merge.at]].sh.clone()
+        let rub = erases(s)
+        // Rubbing out clears what lies below it, not what was painted later.
+        if a.merge.cutting && !rub {
+            if !a.merge.weld.step(20000) { return }
+            let r = std.mem.replace(mut a.merge.weld.out, [])
+            a.merge.weld = Weld {}
+            a.merge.weld.add(r, false)
+            a.merge.cutting = false
+        }
+        a.merge.at += 1
+        if smears(s) { return }
+        if rub {
+            if a.merge.weld.e.len() == 0 { return }
+            a.merge.cutting = true
+        }
+        let r: Vec<Vec<P>> = []
+        if s.fill { r = tidy(rings(s, 0.03)) }
+        if s.stroke { for q in ink_rings(s) { r.push(q.clone()) } }
+        if s.area.len() > 0 { r = tidy(combine(combine(r, [], .Unite), s.area, .Intersect)) }
+        a.merge.weld.add(r, rub)
+        return
+    }
+    if a.merge.phase == 1 {
+        if a.merge.weld.step(20000) {
+            a.merge.rings = std.mem.replace(mut a.merge.weld.out, [])
+            a.merge.at = 0
+            a.merge.phase = 2
+        }
+        return
+    }
+    if a.merge.at < a.merge.rings.len() {
+        let q = ring_path(a.merge.rings[a.merge.at], 0.06)
+        if q.a.len() > 1 { a.merge.paths.push(move q) }
+        a.merge.at += 1
+        return
+    }
+    let ids = a.merge.ids.clone()
+    let paths = a.merge.paths.clone()
+    a.merge = Merge {}
+    if paths.len() == 0 { return a.say("Nothing to unite") }
+    let k: u64 = 0
+    while k + 1 < ids.len() && (erases(a.pool[ids[k]].sh) || smears(a.pool[ids[k]].sh)) { k += 1 }
+    let was = a.pool[ids[k]].sh.clone()
+    let c = if was.fill { was.fc } else { was.sc }
+    a.mark()
+    let n = a.alloc(Shape { paths: move paths, fill: true, fc: c, fc2: was.sc2, stroke: false, seed: was.seed })
+    let by: Vec<Vec<u64>> = Vec.filled(ids.len(), [])
+    by[k] = [n]
+    a.swap_all(ids, by)
+    a.sel = [n]
+    a.say("${ids.len()} shapes are one now")
+}
+/// While it works everything else waits, except Cancel.
+pub fn App.merge_event(mut a: App, e: Ev) -> bool {
+    if !a.merge.on || e.kind == 8 || e.kind == 9 || e.kind == 12 || (e.kind == 3 || e.kind == 11) && a.touches.len() > 0 { return false }
+    if e.kind == 1 && e.x >= a.merge.stop.x && e.y >= a.merge.stop.y && e.x < a.merge.stop.x + a.merge.stop.w && e.y < a.merge.stop.y + a.merge.stop.h || e.kind == 5 && e.key == 27 {
+        a.merge = Merge {}
+        a.say("Not united")
+    }
+    true
+}

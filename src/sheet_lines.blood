@@ -1,0 +1,198 @@
+/// Paper on top as shapes, for the vector exports: one sheet, outlined tone by tone like a map with height lines, laid down as often as
+/// the page needs. Every tone is painted over the lighter or darker ones before it, so nothing is ever open.
+namespace drawslop
+
+/// One tone of the sheet: its colour, 0 to 255, and its outlines in hundredths of a canvas unit, packed. The first one is all of the sheet.
+pub struct PaperTone { c: Col = Col {}, d: Vec<u8> = [] }
+/// A sheet being outlined, a bit at a time.
+pub struct PaperTrace { on: bool = false, mill: Mill = Mill {}, a: Vec<u8> = [], cuts: Vec<f32> = [], at: u64 = 0, tones: Vec<PaperTone> = [], wide: f32 = 0.0 }
+/// Sheets go on a little under each other, over the same marks, so no line shows where they meet.
+const SHEET_LAP: u64 = 6
+/// Steps between two tones, of 255: less than an eye can tell apart.
+const TONE_STEP: f32 = 1.6
+/// How long all outlines of a sheet may be together, in its pixels: a woven paper would make the file too heavy for any viewer.
+const SHEET_LINES: f64 = 1600000.0
+
+pub fn paper_trace(s: Sheet) -> PaperTrace {
+    if s.kind == 0 || s.kind > PAPERS.len() || s.op <= 0.0 { return PaperTrace {} }
+    PaperTrace { on: true, mill: mill(s.kind, SHEET), wide: SHEET_WIDE * s.size }
+}
+/// How far along it is, 0 to 1.
+pub fn PaperTrace.part(t: PaperTrace) -> f32 {
+    if !t.on { return 1.0 }
+    if t.cuts.len() == 0 { t.mill.at.to_f32() / (SHEET * 2).to_f32() * 0.4 } else { 0.4 + 0.6 * t.at.to_f32() / t.cuts.len().to_f32() }
+}
+pub fn PaperTrace.step(mut t: PaperTrace, s: Sheet) {
+    if !t.on { return }
+    let n = SHEET
+    let w = n + SHEET_LAP * 2
+    if t.cuts.len() == 0 {
+        if !t.mill.turn(96) { return }
+        t.a = Vec.filled(w * w, 0)
+        let many: Vec<u64> = Vec.filled(256, 0)
+        for y in 0..w { for x in 0..w {
+            let i = ((y + n - SHEET_LAP) % n * n + (x + n - SHEET_LAP) % n) * 4
+            let v = (t.mill.px[i].to_u64() * 54 + t.mill.px[i + 1].to_u64() * 183 + t.mill.px[i + 2].to_u64() * 19 + 128) / 256
+            t.a[y * w + x] = v.to_u8()
+            many[v] += 1
+        } }
+        let lo: u64 = 0
+        let hi: u64 = 255
+        let few = w * w / 400
+        let q = many[0]
+        while q < few && lo < 255 {
+            lo += 1
+            q += many[lo]
+        }
+        q = many[255]
+        while q < few && hi > lo {
+            hi -= 1
+            q += many[hi]
+        }
+        let k = clampf(std.f32.ceil((hi - lo).to_f32() * s.op / TONE_STEP), 1.0, 40.0)
+        let run: f64 = 0.0
+        for y in 0..n { for x in 0..n {
+            let i = y * w + x
+            for z in [t.a[i + 1], t.a[i + w]] { run += std.f64.abs(z.to_f64() - t.a[i].to_f64()) * 0.78 }
+        } }
+        // Two tones apart by this much make that much line.
+        let far = (hi - lo).to_f64() / k.to_f64()
+        if run / far > SHEET_LINES { k = fmax(std.f32.floor(((hi - lo).to_f64() * SHEET_LINES / run).to_f32()), 8.0) }
+        for i in 0..k.to_u64() { t.cuts.push(lo.to_f32() + (hi - lo).to_f32() * (i.to_f32() + 0.5) / k) }
+        // What is multiplied over the drawing for each tone: the mean colour of its spots.
+        for i in 0..=t.cuts.len() {
+            let from = if i == 0 { -1.0 } else { t.cuts[i - 1] }
+            let to = if i == t.cuts.len() { 256.0 } else { t.cuts[i] }
+            let r: f64 = 0.0
+            let g: f64 = 0.0
+            let b: f64 = 0.0
+            let m: f64 = 0.0
+            for j in 0..n * n {
+                let v = t.a[(j / n + SHEET_LAP) * w + j % n + SHEET_LAP].to_f32()
+                if v < from || v >= to { continue }
+                r += t.mill.px[j * 4].to_f64()
+                g += t.mill.px[j * 4 + 1].to_f64()
+                b += t.mill.px[j * 4 + 2].to_f64()
+                m += 1.0
+            }
+            let c = Col { r: (r / (if m < 1.0 { 1.0 } else { m })).to_f32(), g: (g / (if m < 1.0 { 1.0 } else { m })).to_f32(), b: (b / (if m < 1.0 { 1.0 } else { m })).to_f32() }
+            if s.grey {
+                let l = fmin(255.0, (c.r * 0.299 + c.g * 0.587 + c.b * 0.114) * 1.03)
+                c = Col { r: l, g: l, b: l }
+            }
+            t.tones.push(PaperTone { c: Col { r: mixf(255.0, c.r, s.op), g: mixf(255.0, c.g, s.op), b: mixf(255.0, c.b, s.op) } })
+        }
+        t.mill = Mill {}
+        return
+    }
+    if t.at < t.cuts.len() {
+        let f = over_tone(t.a, w, w, t.cuts[t.at])
+        let r = borders(f, t.a, Shot { w: w, h: w }, Tinted {}, 1.5)
+        // All tones end on one and the same line, or a dark one would peep out from under a light one there.
+        let far = w.to_f32() - 0.25
+        for q in mut r.p { q = pt(if q.x < 0.6 { 0.25 } else { if q.x > far - 0.35 { far } else { q.x } }, if q.y < 0.6 { 0.25 } else { if q.y > far - 0.35 { far } else { q.y } }) }
+        let k = t.wide / n.to_f32() * 100.0
+        let o = std.bytes.Bytes.new()
+        put_outline(mut o, r, k, 0.3, (0.0 - (SHEET_LAP.to_f32() * k).to_f64(), 0.0 - (SHEET_LAP.to_f32() * k).to_f64()))
+        t.tones[t.at + 1].d = std.compress.deflate.deflate_zlib(std.bytes.Bytes.into_vec(move o))
+        t.at += 1
+        return
+    }
+    t.a = []
+    t.on = false
+}
+
+/// Where sheets have to lie to cover a part of the canvas.
+pub fn sheets_over(wide: f32, x: f32, y: f32, w: f32, h: f32) -> Vec<P> {
+    let v: Vec<P> = []
+    if wide <= 0.0 { return v }
+    let j = std.f32.floor(y / wide)
+    while j * wide < y + h {
+        let i = std.f32.floor(x / wide)
+        while i * wide < x + w {
+            v.push(pt(i * wide, j * wide))
+            i += 1.0
+        }
+        j += 1.0
+    }
+    v
+}
+/// How far the ground of one sheet reaches past its own edge: less than its outlines do, or it would show there as a line.
+pub fn sheet_rim(wide: f32) -> f32 { wide / SHEET.to_f32() * (SHEET_LAP.to_f32() - 3.0) }
+fn inflated(d: Vec<u8>) -> Vec<u8> { if d.len() == 0 { return [] }
+    (try std.compress.deflate.inflate_zlib(d, std.compress.deflate.Options { max_out: 400000000 })).ok() ?? [] }
+/// The next word of what a square or a tone is made of, with the numbers before it. 'r' a colour, 'e' a box, 'x' a scale, and 'm', 'l', 'c', 'h', 'f' as they are; 0 at the end.
+fn next_op(b: Vec<u8>, mut i: u64, mut n: Vec<f64>) -> u8 {
+    n.clear()
+    while i < b.len() {
+        let c = b[i]
+        if c == '-' || c == '.' || (c >= '0' && c <= '9') {
+            n.push(next_num(b, mut i, b.len()))
+            continue
+        }
+        if c <= ' ' {
+            i += 1
+            continue
+        }
+        let from = i
+        while i < b.len() && b[i] > ' ' { i += 1 }
+        if i - from < 2 || b[from + 1] == '*' { return c }
+        return if c == 'r' { if b[from + 1] == 'g' { 'r' } else { 'e' } } else { if c == 'c' { 'x' } else { c } }
+    }
+    0
+}
+/// The paper for an SVG, over everything.
+pub fn put_sheet_svg(mut o: std.bytes.Bytes, t: PaperTrace, x: f32, y: f32, w: f32, h: f32) {
+    if t.tones.len() == 0 { return }
+    let r = sheet_rim(t.wide)
+    o.push_str("<g id=\"Paper-on-top\" style=\"mix-blend-mode:multiply;isolation:isolate\">\n")
+    let first = true
+    for p in sheets_over(t.wide, x, y, w, h) {
+        if !first {
+            o.push_str("<use xlink:href=\"#Sheet\" x=\"")
+            put_n(mut o, p.x.to_f64())
+            o.push_str("\" y=\"")
+            put_n(mut o, p.y.to_f64())
+            o.push_str("\"/>\n")
+            continue
+        }
+        first = false
+        // The first one lies where the canvas begins; the others are the same, moved.
+        o.push_str("<g id=\"Sheet\">\n<path d=\"M")
+        for q in [pt(0.0 - r, 0.0 - r), pt(t.wide + r, 0.0 - r), pt(t.wide + r, t.wide + r), pt(0.0 - r, t.wide + r)] {
+            put_n(mut o, q.x.to_f64())
+            put_n(mut o, q.y.to_f64())
+        }
+        o.push_str("Z\" fill=\"")
+        put_hex(mut o, t.tones[0].c)
+        o.push_str("\"/>\n<g transform=\"scale(0.01)\">\n")
+        let n: Vec<f64> = []
+        for z in t.tones {
+            if z.d.len() == 0 { continue }
+            let b = inflated(z.d)
+            o.push_str("<path fill=\"")
+            put_hex(mut o, z.c)
+            o.push_str("\" d=\"")
+            let i: u64 = 0
+            while true {
+                let c = next_op(b, mut i, mut n)
+                if c == 0 { break }
+                if c == 'h' { o.push_byte('Z') } else {
+                    o.push_byte(c - 32)
+                    for v in n { put_n(mut o, v) }
+                }
+            }
+            o.push_str("\"/>\n")
+        }
+        o.push_str("</g>\n</g>\n")
+        if p.x != 0.0 || p.y != 0.0 {
+            // An area that starts further on: what was written lies at the corner of the canvas, and may be outside the picture.
+            o.push_str("<use xlink:href=\"#Sheet\" x=\"")
+            put_n(mut o, p.x.to_f64())
+            o.push_str("\" y=\"")
+            put_n(mut o, p.y.to_f64())
+            o.push_str("\"/>\n")
+        }
+    }
+    o.push_str("</g>\n")
+}

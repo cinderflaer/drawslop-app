@@ -1,0 +1,58 @@
+/// Save as shape: outlines come back the same size and with their holes, overlaps are one, and a tracing keeps the area.
+namespace drawslop
+
+fn sum_of(rs: Vec<Vec<P>>) -> f32 {
+    let s: f32 = 0.0
+    for r in rs { s += area(r) }
+    std.f32.abs(s)
+}
+test "a kept shape has the area of what was drawn" {
+    let ring = Shape { fill: true, stroke: false, paths: [ellipse_path(pt(50.0, 50.0), 50.0, 50.0), ellipse_path(pt(50.0, 50.0), 20.0, 20.0)] }
+    let bar = Shape { fill: true, stroke: false, paths: [poly_path([pt(50.0, 40.0), pt(200.0, 40.0), pt(200.0, 60.0), pt(50.0, 60.0)])] }
+    let one = boxed(joined([ring.clone()], 0.02)) ?? ("", 0.0)
+    assert std.f32.abs(one.1 - 1.0) < 0.01
+    let s = Shape { tex: one.0.clone(), t1: pt(100.0, 0.0), t2: pt(0.0, 100.0) }
+    assert std.f32.abs(sum_of(stamp_rings(s)) - 6597.3) < 30.0
+    // The bar covers part of the ring and its hole: counted once.
+    let two = boxed(joined([ring.clone(), bar.clone()], 0.02)) ?? ("", 0.0)
+    assert std.f32.abs(two.1 - 2.0) < 0.01
+    let q = Shape { tex: two.0.clone(), t1: pt(200.0, 0.0), t2: pt(0.0, 100.0) }
+    let all = sum_of(stamp_rings(q))
+    assert all > 6597.0 + 2000.0 && all < 6597.3 + 2500.0
+    assert (boxed([]) ?? ("none", 0.0)).0 == "none"
+}
+test "a tracing of many dots has as many rings and their area" {
+    let n: u64 = 600
+    let px: Vec<u8> = Vec.filled(n * n, 0)
+    let ink: u64 = 0
+    for y in 0..n { for x in 0..n {
+        let u = (x % 12).to_f32() - 5.5
+        let v = (y % 12).to_f32() - 5.5
+        if u * u + v * v < 12.0 {
+            px[y * n + x] = 255
+            ink += 1
+        }
+    } }
+    let s = Shape { tex: trace_px(px, n, n, 1.0), t1: pt(n.to_f32(), 0.0), t2: pt(0.0, n.to_f32()) }
+    let rs = stamp_rings(s)
+    assert rs.len() == 2500
+    assert std.f32.abs(sum_of(rs) / ink.to_f32() - 1.0) < 0.12
+}
+test "placing is one step back, also when the list of steps is full" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = App {}
+        a.reset()
+        for _ in 0..430u64 { a.mark() }
+        let full = a.undo.len()
+        a.place_ink(stamp_ink(21, 3), 1.0, 21)
+        for _ in 0..5u64 { a.map_sel(Mat.shift(3.0, 0.0)) }
+        assert a.doc.layers[0].items.len() == 1
+        a.settle_stamp()
+        assert a.placing.is_none()
+        assert a.undo.len() + 8 > full
+        a.do_undo()
+        assert a.doc.layers[0].items.len() == 0
+        a.do_redo()
+        assert a.doc.layers[0].items.len() == 1
+    }
+}

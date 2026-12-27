@@ -1,0 +1,389 @@
+/// Live ink: turns raw pen samples into a steady stroke that stays under the nib.
+/// Every sample is smoothed with the ones before and after it, so smoothing neither lags nor cuts corners the way a running
+/// average does. `pts` is ink that no later sample can change; `tail` works out the rest, up to the nib, anew for each frame.
+namespace drawslop
+
+@derive(Copy)
+pub struct Raw { p: P = P {}, w: f32 = 0.5, t: f32 = 0.0, lean: P = P {} }
+/// A pen sample as kept for smoothing: `gain` scales the width (speed and tilt), `s` is how far to smooth in milliseconds.
+@derive(Copy)
+struct Nib { p: P = P {}, w: f32 = 0.0, t: f32 = 0.0, lean: P = P {}, gain: f32 = 1.0, v: f32 = 0.0, s: f32 = 0.0 }
+
+pub struct Ink {
+    on: bool = false
+    pts: Vec<S> = []
+    nibs: Vec<Nib> = []
+    done: u64 = 0          // how many samples have become ink for good
+    way: P = P {}          // the ink's speed at its last point, in units per millisecond
+    way_t: f32 = 0.0       // and when it was there
+    tip: P = P {}          // where the pen is right now
+    anchor: P = P {}       // end of the stabiliser string
+    pr: f32 = 0.0          // pressure made up from speed, for a mouse or a finger
+    lean: P = P {}         // how the pen leans, freed of tremor; and the last way it leaned that could be told for sure
+    aim: P = P {}
+    t0: f32 = 0.0          // when the pen came down
+    top: f32 = 0.0         // recent pressure peak: well below it, the pen is on its way up
+    pace: f32 = 0.0        // slowly averaged speed, so the smoothing itself never jitters
+    px: f32 = 1.0
+    last: Raw = Raw {}
+    still: f32 = 0.0       // when the pen last really moved
+    still_at: P = P {}
+    snapped: bool = false
+}
+pub fn Ink.begin(mut k: Ink, r: Raw, b: Brush, real: bool) {
+    k.on = true
+    k.pts.clear()
+    k.nibs.clear()
+    k.done = 1
+    k.way = pt(0.0, 0.0)
+    k.way_t = r.t
+    k.tip = r.p
+    k.anchor = r.p
+    k.pr = if real { r.w * 0.6 } else { 0.35 }
+    k.top = r.w
+    k.pace = 0.0
+    k.lean = r.lean
+    k.aim = pt(0.0, 0.0)
+    k.t0 = r.t
+    k.last = r
+    k.still = r.t
+    k.still_at = r.p
+    k.snapped = false
+    k.nibs.push(Nib { p: r.p, w: k.pr, t: r.t, lean: r.lean, s: smooth_ms(b, 0.0) })
+    k.pts.push(S { p: r.p, w: b.width_at(k.pr), f: k.pr, t: r.lean })
+}
+/// The faster the pen, the less smoothing it needs.
+/// From the middle of the slider on, a part is added that speed does not take away: at the very top even a shaking hand draws a calm line.
+/// The line still ends under the nib and only settles behind it.
+pub fn smooth_ms(b: Brush, fast: f32) -> f32 {
+    let top = clampf((b.smooth - 0.5) * 2.0, 0.0, 1.0)
+    b.smooth * b.smooth * 62.0 / (1.0 + fast * 0.45) + top * top * 95.0
+}
+/// `px` is the size of one screen pixel in canvas units; `lean` is 0 upright .. 1 flat.
+pub fn Ink.add(mut k: Ink, r: Raw, b: Brush, real: bool, lean: f32, px: f32) {
+    k.px = px
+    let dt = fmax(r.t - k.last.t, 0.0)
+    if dt <= 0.0 {
+        // Same time stamp: remember where the nib is, and let the next sample cover the whole step.
+        k.tip = r.p
+        return
+    }
+    k.pace = mixf(k.pace, r.p.dist(k.last.p) / dt, 1.0 - std.f32.exp(0.0 - dt / 40.0))
+    if r.p.dist(k.still_at) > 3.0 * px {
+        k.still = r.t
+        k.still_at = r.p
+    }
+    k.tip = r.p
+    // Stabiliser: the pen drags the ink on a string of fixed length.
+    let rope = b.stab * 60.0 * px
+    let off = r.p.sub(k.anchor)
+    if off.len() > rope { k.anchor = r.p.sub(off.unit().mul(rope)) }
+    let fast = k.pace / px
+    // Pressure: the sensor when there is one, otherwise speed stands in for it.
+    k.pr = if real { r.w } else { mixf(k.pr, clampf(0.86 - fast * 0.13, 0.28, 0.86), 1.0 - std.f32.exp(0.0 - dt / 45.0)) }
+    k.top = fmax(r.w, mixf(k.top, r.w, 1.0 - std.f32.exp(0.0 - dt / 60.0)))
+    let gain = (1.0 - b.speed * clampf(fast * 0.18, 0.0, 0.85)) * (1.0 + b.tilt * lean * 3.0)
+    k.steady_lean(r, dt)
+    k.nibs.push(Nib { p: k.anchor, w: k.pr, t: r.t, lean: k.lean, gain: gain, v: clampf(fast * 0.14, 0.0, 1.0), s: smooth_ms(b, fast) })
+    k.last = r
+    // How the pen is held is only a guess at first: the start of the ink waits for it.
+    while (k.lean.len() < 0.02 || r.t - k.t0 >= LEARN_MS) && k.done < k.nibs.len() && r.t - k.nibs[k.done].t >= fmax(k.nibs[k.done].s, PRESS_MS) * 2.0 {
+        if k.done == 1 && k.pts.len() == 1 { k.pts[0].p = k.start(b) }
+        let e = eased(k.nibs, k.done, b)
+        k.way = lay_ink(mut k.pts, k.way, k.way_t, e.0, e.1, k.nibs[k.done].t, px)
+        k.way_t = k.nibs[k.done].t
+        k.done += 1
+    }
+}
+/// The first answers about the lean are guesses, and a stroke must not swing round at its start: what is known after this long holds from the beginning.
+const LEARN_MS: f32 = 45.0
+/// Below about 7 degrees from upright, which way a pen leans is mostly noise: the last sure way holds.
+const SURE: f32 = 0.1
+fn Ink.steady_lean(mut k: Ink, r: Raw, dt: f32) {
+    let l = r.lean.len()
+    if l >= SURE { k.aim = r.lean.mul(1.0 / l) }
+    let now = if l < SURE && k.aim.len() > 0.5 { k.aim.mul(l) } else { r.lean }
+    let known = r.t - k.t0
+    k.lean = k.lean.mix(now, dt / (dt + fmin(fmax(known - dt, 0.0), 30.0)))
+    if known < LEARN_MS {
+        for n in mut k.nibs { n.lean = k.lean }
+        if k.pts.len() == 1 { k.pts[0].t = k.lean }
+    }
+}
+/// Where the line begins. With much smoothing the line right after the first touch lies beside it, and setting off from the touch itself
+/// would leave a little hook; so then the start is smoothed like the rest. Up to half smoothing nothing moves.
+priv fn Ink.start(k: Ink, b: Brush) -> P { k.nibs[0].p.mix(eased(k.nibs, 0, b).0.p, clampf((b.smooth - 0.5) * 2.0, 0.0, 1.0)) }
+/// Pressure is noisier than position and is always smoothed a little.
+const PRESS_MS: f32 = 7.0
+/// Longer than this without a sample, and the pen was resting: a mouse or a finger says nothing while it is still.
+const REST_MS: f32 = 24.0
+/// Time from the sample before `i` to `i`, as far as smoothing is concerned. A rest counts as one slow step, so the ink before it and
+/// after it don't pull on each other, and the turn where the pen waited stays where it was.
+priv fn step_ms(n: [Nib], i: u64) -> f32 { fmin(n[i].t - n[i - 1].t, REST_MS) }
+/// Sample `i` smoothed with its neighbours in time: a straight line fitted through them, nearer ones counting more, so an even
+/// movement comes out exactly as it was, also at the very ends. Second: the speed there.
+priv fn eased(n: [Nib], i: u64, b: Brush) -> (S, P) {
+    let c = n[i]
+    let gap = fmax(if i > 0 { step_ms(n, i) } else { 0.0 }, if i + 1 < n.len() { step_ms(n, i + 1) } else { 0.0 })
+    let sp = fmax(c.s, gap * 0.45)
+    let sw = fmax(sp, PRESS_MS)
+    let lo = i
+    while lo > 0 && c.t - n[lo - 1].t <= sw * 2.5 && n[lo].t - n[lo - 1].t < REST_MS * 2.5 { lo -= 1 }
+    let hi = i
+    while hi + 1 < n.len() && n[hi + 1].t - c.t <= sw * 2.5 && n[hi + 1].t - n[hi].t < REST_MS * 2.5 { hi += 1 }
+    if lo == hi { return (S { p: c.p, w: b.width_at(c.w) * c.gain, f: c.w, t: c.lean, v: c.v }, pt(0.0, 0.0)) }
+    let a0: f32 = 0.0
+    let a1: f32 = 0.0
+    let a2: f32 = 0.0
+    let p0 = pt(0.0, 0.0)
+    let p1 = pt(0.0, 0.0)
+    let b0: f32 = 0.0
+    let b1: f32 = 0.0
+    let b2: f32 = 0.0
+    let w0: f32 = 0.0
+    let w1: f32 = 0.0
+    let g: f32 = 0.0
+    let v: f32 = 0.0
+    let l = pt(0.0, 0.0)
+    for j in lo..=hi {
+        // A sample speaks for the time around it, so uneven sampling leaves no bumps.
+        let span = step_ms(n, if j > 0 { j } else { 1 }) + step_ms(n, if j + 1 < n.len() { j + 1 } else { j })
+        let x = n[j].t - c.t
+        let q = span * std.f32.exp(-0.5 * x * x / (sp * sp))
+        let d = n[j].p.sub(c.p)
+        a0 += q
+        a1 += q * x
+        a2 += q * x * x
+        p0 = p0.add(d.mul(q))
+        p1 = p1.add(d.mul(q * x))
+        let u = span * std.f32.exp(-0.5 * x * x / (sw * sw))
+        b0 += u
+        b1 += u * x
+        b2 += u * x * x
+        w0 += u * n[j].w
+        w1 += u * n[j].w * x
+        g += u * n[j].gain
+        v += u * n[j].v
+        l = l.add(n[j].lean.mul(u))
+    }
+    let da = a0 * a2 - a1 * a1
+    let db = b0 * b2 - b1 * b1
+    let f = clampf((w0 * b2 - w1 * b1) / db, 0.0, 1.0)
+    let p = if da > a0 * a0 * 0.0001 { c.p.add(p0.mul(a2).sub(p1.mul(a1)).mul(1.0 / da)) } else { c.p }
+    let way = if da > a0 * a0 * 0.0001 { p1.mul(a0).sub(p0.mul(a1)).mul(1.0 / da) } else { pt(0.0, 0.0) }
+    (S { p: p, w: b.width_at(f) * g / b0, f: f, t: l.mul(1.0 / b0), v: v / b0 }, way)
+}
+/// Adds a point, with a curve of small steps towards it when the pen was fast. Gives back the speed at the last point laid.
+priv fn lay_ink(mut o: Vec<S>, way: P, way_t: f32, s: S, to: P, t: f32, px: f32) -> P {
+    let n = o.len()
+    let e = o[n - 1]
+    let d = e.p.dist(s.p)
+    if d <= 0.7 * px {
+        // The first press may still be building up.
+        if n == 1 && s.f > e.f { o[0] = S { p: e.p, ..s } }
+        return way
+    }
+    let m = clampf(std.f32.ceil(d / (5.0 * px)), 1.0, 12.0).to_u64()
+    if m > 1 {
+        // Reins on the curve: never longer than the step itself.
+        // After a rest the pen sets off anew.
+        let r0 = way.mul(if t - way_t < REST_MS * 2.5 { t - way_t } else { 0.0 })
+        let r1 = to.mul(t - way_t)
+        let h0 = r0.mul(fmin(1.0, d * 1.2 / fmax(r0.len(), 0.0001)) / 3.0)
+        let h1 = r1.mul(fmin(1.0, d * 1.2 / fmax(r1.len(), 0.0001)) / 3.0)
+        for j in 1..m {
+            let u = j.to_f32() / m.to_f32()
+            o.push(S { p: cubic(e.p, e.p.add(h0), s.p.sub(h1), s.p, u), w: mixf(e.w, s.w, u), f: mixf(e.f, s.f, u), t: e.t.mix(s.t, u), v: mixf(e.v, s.v, u) })
+        }
+    }
+    o.push(s)
+    to
+}
+/// The ink up to the last sample. Second: the speed there.
+priv fn Ink.tail(k: Ink, b: Brush) -> (Vec<S>, P) { k.tail_on(b, k.pts.clone()) }
+/// The same, set on to `out`, which has at least the last two points of the ink there is.
+priv fn Ink.tail_on(k: Ink, b: Brush, move out: Vec<S>) -> (Vec<S>, P) {
+    let way = k.way
+    let was = k.way_t
+    let at = pt(0.0, 0.0)
+    if k.done == 1 && out.len() == 1 && k.nibs.len() > 1 { out[0].p = k.start(b) }
+    for i in k.done..k.nibs.len() {
+        let e = eased(k.nibs, i, b)
+        way = lay_ink(mut out, way, was, e.0, e.1, k.nibs[i].t, k.px)
+        was = k.nibs[i].t
+        at = e.1
+    }
+    (out, at)
+}
+/// All the ink there is, without looking ahead.
+pub fn Ink.so_far(k: Ink, b: Brush) -> Vec<S> { if k.snapped { k.pts.clone() } else { k.tail(b).0 } }
+/// The stroke as shown this frame: the ink so far, then a few ms ahead to where the nib will be by the time the screen lights up.
+pub fn Ink.shown(k: Ink, b: Brush, now: f32) -> Vec<S> {
+    if k.snapped { return k.pts.clone() }
+    let r = k.tail(b)
+    k.ahead(b, now, move r.0, r.1)
+}
+/// Only what comes after `pts`, once there are two of those: all that is new in a frame.
+pub fn Ink.shown_past(k: Ink, b: Brush, now: f32) -> Vec<S> {
+    let n = k.pts.len()
+    let r = k.tail_on(b, [k.pts[n - 2], k.pts[n - 1]])
+    let v = k.ahead(b, now, move r.0, r.1)
+    let out: Vec<S> = []
+    for i in 2..v.len() { out.push(v[i]) }
+    out
+}
+priv fn Ink.ahead(k: Ink, b: Brush, now: f32, move out: Vec<S>, way: P) -> Vec<S> {
+    if !k.on { return out }
+    let speed = way.len()
+    if speed < 0.0001 { return out }
+    // Less so when the pen slows down, when it is lifting off, and in very fast strokes, where overshoot shows more than lag.
+    let easy = clampf(speed / fmax(k.pace, 0.0001), 0.0, 1.0)
+    let lifting = clampf(k.last.w / fmax(k.top, 0.0001) * 1.5 - 0.3, 0.0, 1.0)
+    let rest = clampf((45.0 - (now - k.last.t)) / 25.0, 0.0, 1.0)
+    let far = speed * 9.0 / k.px * easy * lifting * rest
+    let lead = way.unit().mul(far / std.f32.sqrt(1.0 + far * far / 576.0) * k.px)
+    if lead.len() < 0.3 * k.px { return out }
+    let e = out[out.len() - 1]
+    for j in 1..=3u64 { out.push(S { p: e.p.add(lead.mul(j.to_f32() / 3.0)), ..e }) }
+    out
+}
+/// The pen left the surface at `r`: often a good way past its last sample.
+pub fn Ink.lift(mut k: Ink, r: Raw, b: Brush, px: f32) {
+    let dt = r.t - k.last.t
+    let d = r.p.dist(k.last.p)
+    if !k.snapped && dt > 0.0 && dt < 40.0 && d > 0.7 * px && d < k.pace * dt * 3.0 + 4.0 * px {
+        // The pressure of a lifted pen says nothing: carry on as it was going.
+        let n = k.nibs.len()
+        let e = k.nibs[n - 1]
+        let w = if n > 1 { fmin(e.w, clampf(e.w + (e.w - k.nibs[n - 2].w) * dt / fmax(e.t - k.nibs[n - 2].t, 1.0), e.w * 0.3, 1.0)) } else { e.w }
+        let rope = b.stab * 60.0 * px
+        let off = r.p.sub(k.anchor)
+        if off.len() > rope { k.anchor = r.p.sub(off.unit().mul(rope)) }
+        k.nibs.push(Nib { p: k.anchor, w: w, t: r.t, ..e })
+    }
+    k.finish(b)
+}
+/// Turns everything up to the last sample into ink.
+pub fn Ink.finish(mut k: Ink, b: Brush) {
+    k.on = false
+    if k.snapped { return }
+    k.pts = k.tail(b).0
+    k.done = k.nibs.len()
+}
+/// Hold still at the end of a stroke to snap it: line, ellipse, triangle, rectangle or a clean curve.
+pub fn quick_shape(s: [S], px: f32) -> Option<Path> {
+    let n = s.len()
+    if n < 6 { return .None }
+    let len: f32 = 0.0
+    for k in 1..n { len += s[k].p.dist(s[k - 1].p) }
+    if len < 30.0 * px { return .None }
+    let a = s[0].p
+    let z = s[n - 1].p
+    let w: f32 = 0.0
+    let g: f32 = 0.0
+    for q in s {
+        w += q.w / n.to_f32()
+        g += q.f / n.to_f32()
+    }
+    let off: f32 = 0.0
+    for q in s { off = fmax(off, seg_dist(q.p, a, z)) }
+    if off < len * 0.055 {
+        return .Some(Path { a: [Anchor { w: w, f: g, ..corner_at(a) }, Anchor { w: w, f: g, ..corner_at(z) }] })
+    }
+    if a.dist(z) > len * 0.2 {
+        let f = fit(s, false, len * 0.02, 9.0)
+        for k in 0..f.a.len() {
+            f.a[k].w = w
+            f.a[k].f = g
+        }
+        return .Some(move f)
+    }
+    // Closed: fit a few nodes; corners decide between polygon and ellipse.
+    let c = pt(0.0, 0.0)
+    for q in s { c = c.add(q.p.mul(1.0 / n.to_f32())) }
+    let xx: f32 = 0.0
+    let yy: f32 = 0.0
+    let xy: f32 = 0.0
+    for q in s {
+        let d = q.p.sub(c)
+        xx += d.x * d.x
+        yy += d.y * d.y
+        xy += d.x * d.y
+    }
+    let ang = 0.5 * std.f32.atan2(2.0 * xy, xx - yy)
+    let ux = pt(std.f32.cos(ang), std.f32.sin(ang))
+    let uy = ux.perp()
+    let rx: f32 = 0.0
+    let ry: f32 = 0.0
+    for q in s {
+        rx = fmax(rx, std.f32.abs(q.p.sub(c).dot(ux)))
+        ry = fmax(ry, std.f32.abs(q.p.sub(c).dot(uy)))
+    }
+    let err: f32 = 0.0
+    for q in s {
+        let d = q.p.sub(c)
+        let e = pt(d.dot(ux) / fmax(rx, 0.01), d.dot(uy) / fmax(ry, 0.01)).len()
+        err += std.f32.abs(e - 1.0) / n.to_f32()
+    }
+    let poly = simplify(s, len * 0.045)
+    let m = poly.len()
+    if err > 0.085 && m >= 4 && m <= 9 {
+        let v: Vec<Anchor> = []
+        for k in 0..m - 1 { v.push(Anchor { w: w, f: g, ..corner_at(poly[k]) }) }
+        return .Some(Path { a: move v, closed: true })
+    }
+    if std.f32.abs(rx - ry) < 0.12 * fmax(rx, ry) {
+        rx = (rx + ry) * 0.5
+        ry = rx
+    }
+    let e = ellipse_path(c, rx, ry)
+    e.map(Mat.turn_at(c, ang))
+    for k in 0..e.a.len() {
+        e.a[k].w = w
+        e.a[k].f = g
+    }
+    .Some(move e)
+}
+/// Douglas-Peucker on a stroke.
+pub fn simplify(s: [S], tol: f32) -> Vec<P> {
+    let keep: Vec<bool> = Vec.filled(s.len(), false)
+    let n = s.len()
+    keep[0] = true
+    keep[n - 1] = true
+    let todo: Vec<(u64, u64)> = [(0, n - 1)]
+    while (try todo.pop()).ok() is .Some(r) {
+        let far: f32 = tol
+        let at: u64 = 0
+        for k in r.0 + 1..r.1 {
+            let d = seg_dist(s[k].p, s[r.0].p, s[r.1].p)
+            if d > far {
+                far = d
+                at = k
+            }
+        }
+        if at > 0 {
+            keep[at] = true
+            todo.push((r.0, at))
+            todo.push((at, r.1))
+        }
+    }
+    let out: Vec<P> = []
+    for k in 0..n { if keep[k] { out.push(s[k].p) } }
+    out
+}
+pub fn ellipse_path(c: P, rx: f32, ry: f32) -> Path {
+    let k: f32 = 0.5522848
+    let v: Vec<Anchor> = []
+    let d: [P; 4] = [pt(1.0, 0.0), pt(0.0, 1.0), pt(-1.0, 0.0), pt(0.0, -1.0)]
+    for q in d {
+        let t = q.perp().mul(k)
+        let p = pt(c.x + q.x * rx, c.y + q.y * ry)
+        v.push(Anchor { p: p, i: pt(p.x - t.x * rx, p.y - t.y * ry), o: pt(p.x + t.x * rx, p.y + t.y * ry) })
+    }
+    Path { a: move v, closed: true }
+}
+pub fn poly_path(ps: [P]) -> Path {
+    let v: Vec<Anchor> = []
+    for p in ps { v.push(corner_at(p)) }
+    Path { a: move v, closed: true }
+}

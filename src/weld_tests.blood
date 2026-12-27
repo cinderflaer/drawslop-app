@@ -1,0 +1,62 @@
+namespace drawslop
+
+priv fn box_ring(x: f32, y: f32, w: f32, h: f32) -> Vec<P> { [pt(x, y), pt(x + w, y), pt(x + w, y + h), pt(x, y + h)] }
+priv fn spread(rs: Vec<Vec<P>>) -> f32 {
+    let a: f32 = 0.0
+    for r in rs { a += area(r) }
+    a
+}
+test "squares that overlap weld into one outline" {
+    let r = weld_rings([box_ring(0.0, 0.0, 10.0, 10.0), box_ring(5.0, 5.0, 10.0, 10.0)], [])
+    assert r.0.len() == 1 && r.1 == 0.0
+    assert std.f32.abs(spread(r.0) - 175.0) < 0.1
+}
+test "a square on exactly the same square stays one" {
+    let r = weld_rings([box_ring(0.0, 0.0, 10.0, 10.0), box_ring(0.0, 0.0, 10.0, 10.0), box_ring(10.0, 0.0, 10.0, 10.0)], [])
+    assert std.f32.abs(spread(r.0) - 200.0) < 0.2
+}
+test "a frame keeps its hole, and clearing cuts a stroke in two" {
+    let f = weld_rings([box_ring(0.0, 0.0, 30.0, 5.0), box_ring(0.0, 25.0, 30.0, 5.0), box_ring(0.0, 0.0, 5.0, 30.0), box_ring(25.0, 0.0, 5.0, 30.0)], [])
+    assert f.0.len() == 2
+    assert std.f32.abs(spread(f.0) - 500.0) < 0.3
+    let c = weld_rings([box_ring(0.0, 0.0, 30.0, 5.0)], [box_ring(10.0, -5.0, 10.0, 20.0)])
+    assert c.0.len() == 2 && std.f32.abs(spread(c.0) - 100.0) < 0.2
+}
+test "a stroke's outline is as wide as the stroke, also where it crosses itself" {
+    let b = Brush { size: 10.0, min_size: 1.0 }
+    let s = Shape { paths: [Path { a: [corner_at(pt(0.0, 0.0)), corner_at(pt(100.0, 0.0))] }], brush: b }
+    let r = ink_rings(s)
+    assert r.len() == 1 && std.f32.abs(spread(r) - 1078.5) < 3.0
+    let x = Shape { paths: [Path { a: [corner_at(pt(0.0, 0.0)), corner_at(pt(100.0, 100.0)), corner_at(pt(100.0, 0.0)), corner_at(pt(0.0, 100.0))] }], brush: b }
+    let q = ink_rings(x)
+    // One outline, and the triangle it goes around.
+    assert q.len() == 2
+    assert inside_all(q, pt(50.0, 50.0)) && !inside_all(q, pt(80.0, 50.0)) && inside_all(q, pt(103.0, 104.0)) == false && inside_all(q, pt(102.0, 102.0))
+}
+test "hundreds of crossing strokes weld without a gap" {
+    let w = Weld {}
+    let want: f32 = 0.0
+    for i in 0..300u64 {
+        let g = rand01(i * 5) * 3.14
+        let c = pt(rand01(i * 5 + 1) * 300.0, rand01(i * 5 + 2) * 300.0)
+        let d = pt(std.f32.cos(g), std.f32.sin(g)).mul(60.0)
+        w.add(ink_rings(Shape { paths: [Path { a: [corner_at(c.sub(d)), corner_at(c.add(d))] }], brush: Brush { size: 4.0, min_size: 1.0 } }), false)
+        want += 1.0
+    }
+    while !w.step(2000) {}
+    assert w.gap < 0.01
+    // Counted against a check of single points.
+    let miss: u64 = 0
+    for k in 0..400u64 {
+        let p = pt(rand01(k * 3 + 90000) * 300.0, rand01(k * 3 + 90001) * 300.0)
+        let hit = false
+        for i in 0..300u64 {
+            let g = rand01(i * 5) * 3.14
+            let c = pt(rand01(i * 5 + 1) * 300.0, rand01(i * 5 + 2) * 300.0)
+            let d = pt(std.f32.cos(g), std.f32.sin(g)).mul(60.0)
+            if seg_dist(p, c.sub(d), c.add(d)) < 2.0 { hit = true }
+        }
+        if inside_all(w.out, p) != hit { miss += 1 }
+    }
+    assert miss < 3
+}

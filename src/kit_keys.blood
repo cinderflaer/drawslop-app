@@ -1,0 +1,48 @@
+/// The two kits were once called otherwise. Stars, sizes and own names kept in those days still find their brush: the old name is recognised by its number,
+/// so it does not have to be in the app.
+namespace drawslop
+
+const KIT_KEYS: [str; 19] = [
+    "412306886925704835|Story Line"
+    "23292900623134221|Story Grass"
+    "4427325418854941971|Story Fine"
+    "1997325687624462643|Story Sketch"
+    "4197391301106265747|Story Shade"
+    "3006287644405629965|Story Crayon"
+    "2507499282931872833|Story Steam"
+    "2049820730187572035|Poster Sketchy"
+    "4285218557118479177|Poster Inker"
+    "2145450743013150445|Poster Crisp Liner"
+    "993098269860522447|Poster Marker Line"
+    "2381327140719091221|Poster Grit"
+    "733929796136632899|Poster Riso"
+    "784948163823258309|Poster Riso Shader"
+    "509658035888455919|Poster Roller"
+    "4505180303419265891|Poster Big Grit"
+    "653746654530145685|Poster Distress"
+    "4434936780494755867|Poster Halftone"
+    "226591123093733939|Poster Spatter"
+]
+/// What a brush of the app is called now, underneath.
+pub fn kit_now(name: str) -> str {
+    let n = "${mark_of(name)}"
+    for r in KIT_KEYS {
+        let q = r.split_once("|") ?? continue
+        if q.before == n { return q.after.clone() }
+    }
+    name.clone()
+}
+/// The same for a key as the shelf keeps it: the set, the name, and a number for twins.
+fn key_now(key: str) -> str {
+    let v = key.split(NUMB)
+    if v.len() < 2 || v[0] != "*" { return key.clone() }
+    let n = kit_now(v[1])
+    if n == v[1] { return key.clone() }
+    if v.len() > 2 { "*$NUMB$n$NUMB${v[2]}" } else { "*$NUMB$n" }
+}
+pub fn shelf_now(mut s: Shelf) {
+    for i in 0..s.fav.len() { s.fav[i] = key_now(s.fav[i]) }
+    for i in 0..s.recent.len() { s.recent[i] = key_now(s.recent[i]) }
+    for i in 0..s.hands.len() { s.hands[i].key = key_now(s.hands[i].key) }
+    for i in 0..s.names.len() { s.names[i].key = key_now(s.names[i].key) }
+}

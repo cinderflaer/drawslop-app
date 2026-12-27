@@ -1,0 +1,269 @@
+/// The quick ways of looking at pictures say exactly what the plain ones say.
+namespace drawslop
+
+priv fn speckled(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for i in 0..n { v.push(if i / 7 % 3 == 0 { (rand01(i) * 255.0).to_u8() } else { (i % 256).to_u8() }) }
+    v
+}
+test "a picture made softer is the same, row by row or column by column" {
+    for z in [(1u64, 1u64, 1u64), (3, 9, 2), (37, 23, 1), (37, 23, 5), (64, 11, 20)] {
+        let w = z.0
+        let h = z.1
+        let r = z.2
+        let a = speckled(w * h)
+        let got = blurred(a, w, h, r)
+        let mid: Vec<f32> = Vec.filled(w * h, 0.0)
+        let n = (r * 2 + 1).to_f32()
+        for y in 0..h {
+            let sum: f32 = 0.0
+            for x in 0..w + r {
+                if x < w { sum += a[y * w + x].to_f32() }
+                if x > r * 2 { sum -= a[y * w + x - r * 2 - 1].to_f32() }
+                if x >= r { mid[y * w + x - r] = sum / n }
+            }
+        }
+        for x in 0..w {
+            let sum: f32 = 0.0
+            for y in 0..h + r {
+                if y < h { sum += mid[y * w + x] }
+                if y > r * 2 { sum -= mid[(y - r * 2 - 1) * w + x] }
+                if y >= r { assert got[(y - r) * w + x] == sum / n }
+            }
+        }
+    }
+}
+test "the most and the least around every pixel" {
+    for z in [(1u64, 1u64, 1u64), (15, 6, 4), (16, 5, 1), (40, 13, 2), (70, 21, 4)] {
+        let w = z.0
+        let h = z.1
+        let r = z.2
+        let a = speckled(w * h)
+        for most in [true, false] {
+            let got = reach_out(a, w, h, r, most)
+            for y in 0..h { for x in 0..w {
+                let m = a[y * w + x]
+                for v in (if y > r { y - r } else { 0 })..(if y + r + 1 < h { y + r + 1 } else { h }) { for u in (if x > r { x - r } else { 0 })..(if x + r + 1 < w { x + r + 1 } else { w }) {
+                    let c = a[v * w + u]
+                    if most && c > m || !most && c < m { m = c }
+                } }
+                assert got[y * w + x] == m
+            } }
+        }
+    }
+}
+test "a picture made smaller from its sums is the one made smaller from itself" {
+    for z in [(40u64, 30u64, 39u64, 29u64), (40, 30, 24, 18), (7, 50, 7, 11), (3, 60, 3, 40), (90, 5, 31, 5), (64, 64, 3, 3), (5, 90, 6, 40)] {
+        let a = speckled(z.0 * z.1)
+        let l = FirstLook {}
+        assert l.smaller(a, z.0, z.1, z.2, z.3) == shrink(a, z.0, z.1, z.2, z.3)
+    }
+}
+test "an outline fitted four points at a time is the one fitted one by one, to the last bit" {
+    let made: u64 = 0
+    for kind in 0..60u64 {
+        let n = 3 + kind * kind / 6
+        let v: Vec<P> = []
+        for i in 0..n {
+            let t = i.to_f32() / n.to_f32() * 6.2831855
+            let r = 4.0 + kind.to_f32() + std.f32.sin(t * (2 + kind % 5).to_f32()) * (kind % 7).to_f32() + rand01(kind * 1000 + i) * (if kind % 3 == 0 { 0.0 } else { 0.8 })
+            v.push(pt(100.0 + std.f32.cos(t) * r, if kind % 4 == 1 { 60.0 + std.f32.floor(std.f32.sin(t) * r) } else { 60.0 + std.f32.sin(t) * r }))
+        }
+        v.push(v[0])
+        let s: Vec<S> = []
+        for p in v { s.push(S { p: p }) }
+        for tol in [0.25f32, 0.6, 2.0] {
+            let a = fit(s, true, tol, 9.0)
+            let b = fit_ring(v, tol)
+            assert a.a.len() == b.a.len() && a.closed == b.closed
+            for i in 0..a.a.len() {
+                let p = a.a[i]
+                let q = b.a[i]
+                assert p.p.x == q.p.x && p.p.y == q.p.y && p.i.x == q.i.x && p.i.y == q.i.y && p.o.x == q.o.x && p.o.y == q.o.y && p.smooth == q.smooth && p.w == q.w && p.f == q.f && p.v == q.v
+                made += 1
+            }
+        }
+    }
+    assert made > 500
+}
+test "how much there is of every strength, and where it is more than so much, sixteen pixels at a time" {
+    for z in [(1u64, 1u64), (17, 3), (18, 9), (50, 20), (33, 40)] {
+        let w = z.0
+        let h = z.1
+        let a = speckled(w * h)
+        let n: Vec<f32> = Vec.filled(256, 0.0)
+        for y in 0..h { for x in 0..w {
+            let i = y * w + x
+            if a[i] == 0 { continue }
+            let lo = a[i]
+            let hi = a[i]
+            for q in [(x > 0, i.to_i64() - 1), (y > 0, i.to_i64() - w.to_i64()), (x + 1 < w, i.to_i64() + 1), (y + 1 < h, i.to_i64() + w.to_i64())] { if q.0 {
+                let c = a[q.1.to_u64()]
+                if c < lo { lo = c }
+                if c > hi { hi = c }
+            } }
+            n[a[i].to_u64()] += if hi - lo > 150 { 0.002 } else { if hi - lo > 60 { 0.05 } else { 1.0 } }
+        } }
+        let got = tone_count(a, w, h)
+        for i in 0..256u64 { assert got[i] == n[i] }
+        for at in [0.5f32, 40.2, 128.0, 254.0] {
+            let f = over_tone(a, w, h, at)
+            for y in 0..h + 2 { for x in 0..w + 2 {
+                let on = x > 0 && y > 0 && x <= w && y <= h
+                if on { on = a[(y - 1) * w + x - 1].to_f32() >= std.f32.ceil(at) }
+                assert f.on[y * (w + 2) + x] == (if on { 1 } else { 0 })
+            } }
+        }
+    }
+}
+test "four parts of a picture made smaller at once" {
+    for z in [(40u64, 30u64, 17u64, 13u64), (9, 50, 9, 20), (12, 12, 12, 12), (30, 7, 11, 7)] {
+        let px = speckled(z.0 * z.1 * 4)
+        let got = shrunk4(px, z.0, z.1, z.2, z.3)
+        for c in 0..4u64 {
+            let v: Vec<u8> = []
+            for i in 0..z.0 * z.1 { v.push(px[i * 4 + c]) }
+            assert got[c] == shrink(v, z.0, z.1, z.2, z.3)
+        }
+    }
+}
+/// As it was written first: line by line, one pixel after the other.
+priv fn calm_plain(mut s: Shot, reach: u64, most: i64) {
+    let row: Vec<u8> = []
+    for turn in 0..4u64 {
+        let along = turn % 2 == 0
+        let n = if along { s.w } else { s.h }
+        let step = if along { 4u64 } else { s.w * 4 }
+        if n < 3 { continue }
+        for l in 0..(if along { s.h } else { s.w }) {
+            let from = if along { l * s.w * 4 } else { l * 4 }
+            row.clear()
+            for i in 0..n { for j in 0..4u64 { row.push(s.px[from + i * step + j]) } }
+            for i in 0..n {
+                let c = i * 4
+                if row[c + 3] == 0 { continue }
+                let sum: [i64; 4] = [row[c].to_i64(), row[c + 1].to_i64(), row[c + 2].to_i64(), row[c + 3].to_i64()]
+                let k: i64 = 1
+                for side in 0..2u64 { for q in 1..=reach {
+                    if side == 0 && q > i || side == 1 && i + q >= n { break }
+                    let z = if side == 0 { c - q * 4 } else { c + q * 4 }
+                    let far = false
+                    for j in 0..4u64 { if row[z + j].to_i64() - row[c + j].to_i64() > most || row[c + j].to_i64() - row[z + j].to_i64() > most { far = true } }
+                    if far { break }
+                    for j in 0..4u64 { sum[j] += row[z + j].to_i64() }
+                    k += 1
+                } }
+                for j in 0..4u64 { s.px[from + i * step + j] = ((sum[j] + k / 2) / k).to_u8() }
+            }
+        }
+    }
+}
+test "a picture calmed four pixels at a time is the one calmed one by one" {
+    for z in [(3u64, 3u64), (2, 40), (31, 17), (64, 40)] {
+        let v: Vec<u8> = []
+        for i in 0..z.0 * z.1 * 4 { v.push(if i / 200 % 3 == 0 { 90 } else { (60.0 + rand01(i) * (if i / 90 % 2 == 0 { 9.0 } else { 60.0 })).to_u8() }) }
+        for i in 0..z.0 * z.1 { if i % 23 < 5 { v[i * 4 + 3] = 0 } }
+        for r in [1u64, 2, 5] {
+            let a = Shot { px: v.clone(), w: z.0, h: z.1 }
+            let b = Shot { px: v.clone(), w: z.0, h: z.1 }
+            calm(mut a, r, 8)
+            calm_plain(mut b, r, 8)
+            assert a.px == b.px
+        }
+    }
+}
+test "squares of a PDF are painted in blocks, each square once, and a block is never larger than it may be" {
+    // Rows of nine squares with some missing, as where nothing was painted.
+    let v: Vec<Piece> = []
+    for y in 0..5u64 { for x in 0..9u64 { if (x * 7 + y * 5) % 11 != 0 {
+        let lo = pt(x.to_f32() * TILE_WIDE, y.to_f32() * TILE_WIDE)
+        v.push(Piece { lo: lo, hi: pt(lo.x + TILE_WIDE, lo.y + TILE_WIDE), way: .Alone, whole: true })
+    } } }
+    let had: Vec<bool> = Vec.filled(v.len(), false)
+    let blocks: u64 = 0
+    for at in 0..v.len() {
+        if had[at] { continue }
+        blocks += 1
+        for i in block_of(v, had, at) {
+            assert !had[i]
+            had[i] = true
+            assert v[i].lo.x >= v[at].lo.x && v[i].hi.x <= v[at].lo.x + TILE_WIDE * STRIP.to_f32()
+            assert v[i].lo.y >= v[at].lo.y && v[i].hi.y <= v[at].lo.y + TILE_WIDE * BLOCK_ROWS.to_f32()
+        }
+    }
+    for e in had { assert e }
+    assert blocks < v.len() / 2
+}
+/// The way it was done before: every pixel looks around itself.
+priv fn crisped_plain(a: Vec<u8>, w: u64, h: u64) -> Vec<u8> {
+    let o = a.clone()
+    for y in 0..h { for x in 0..w {
+        let i = y * w + x
+        let lo = a[i]
+        let hi = a[i]
+        for v in (if y > 0 { y - 1 } else { 0 })..(if y + 2 < h { y + 2 } else { h }) {
+            for u in (if x > 0 { x - 1 } else { 0 })..(if x + 2 < w { x + 2 } else { w }) {
+                let c = a[v * w + u]
+                if c < lo { lo = c }
+                if c > hi { hi = c }
+            }
+        }
+        let run = hi.to_f32() - lo.to_f32()
+        if run < 48.0 { continue }
+        // Between 48 and 110 the change comes by degrees, so there is no jump from soft to crisp either.
+        let k = 1.0 + 7.0 * clampf((run - 48.0) / 62.0, 0.0, 1.0)
+        let r = clampf(((a[i].to_f32() - lo.to_f32()) / run - 0.5) * k + 0.5, 0.0, 1.0)
+        o[i] = (lo.to_f32() + run * r + 0.5).to_u8()
+    } }
+    o
+}
+test "borders are pulled together as they were, pixel by pixel" {
+    for n in 0..12u64 {
+        let w = [1u64, 2, 7, 15, 16, 17, 31, 33, 64, 65, 100, 131][n]
+        let h = [9u64, 1, 5, 16, 3, 20, 2, 33, 40, 7, 51, 64][n]
+        let a: Vec<u8> = Vec.filled(w * h, 0)
+        // Even paint, soft slopes, crisp borders and noise.
+        for y in 0..h { for x in 0..w {
+            let k = (x * 7 + y * 13 + n * 5) % 97
+            a[y * w + x] = if x * 3 < w { (k % 4 + 100).to_u8() } else { if x * 3 < w * 2 { (x * 9 % 256).to_u8() } else { if (x / 5 + y / 6) % 2 == 0 { 250 } else { (k * 2).to_u8() } } }
+        } }
+        assert crisped(a, w, h) == crisped_plain(a, w, h)
+    }
+}
+test "a picture of which only places are kept has those where they were, and nothing beside them" {
+    let z = Shot { px: Vec.filled(60 * 40 * 4, 0), w: 60, h: 40, x: 10.0, y: 20.0, k: 2.0 }
+    for i in 0..z.px.len() { z.px[i] = (i * 37 % 251 + 1).to_u8() }
+    // One within it, one that sticks out at a corner, one that lies beside it.
+    let v: Vec<(P, P)> = [(pt(15.0, 25.0), pt(22.0, 31.0)), (pt(30.0, 33.0), pt(90.0, 90.0)), (pt(-50.0, -50.0), pt(-40.0, -40.0))]
+    let o = z.clone().cut_to(v)
+    assert o.px.len() == 0 && o.w == 60 && o.h == 40
+    let p = o.pasted()
+    assert p.px.len() == z.px.len() && p.x == z.x && p.y == z.y && p.k == z.k
+    for y in 0..40u64 { for x in 0..60u64 {
+        let i = (y * 60 + x) * 4
+        let at = pt(10.0 + (x.to_f32() + 0.5) / 2.0, 20.0 + (y.to_f32() + 0.5) / 2.0)
+        let in_one = false
+        for q in v { if at.x >= q.0.x && at.x <= q.1.x && at.y >= q.0.y && at.y <= q.1.y { in_one = true } }
+        if in_one { assert p.px[i] == z.px[i] && p.px[i + 3] == z.px[i + 3] } else { assert p.px[i] == z.px[i] || p.px[i] == 0 }
+    } }
+    assert z.clone().cut_to([]).pasted().px == z.px
+}
+
+test "with little memory left an export has fewer pictures at once, never none" {
+    let most: u64 = 90000000
+    // Nobody knows how much there is, or there is plenty: as ever.
+    assert shared_out(most, 0) == most && shared_out(most, 2000) == most && shared_out(most, 940) == most
+    assert shared_out(most, 700) == 50000000
+    // Nearly nothing left: a few still, or the export would never end.
+    assert shared_out(most, 300) == most / 8 && shared_out(most, 1) == most / 8
+}
+
+test "as many brushes are traced together as there is memory for, one at least" {
+    let v: Vec<u64> = [16000000, 16000000, 16000000, 16000000, 80000000, 1000]
+    // Three cores: three pictures and three times one for each core are 48 + 144.
+    assert traced_together(v, 192000000, 3) == 3 && traced_together(v, 208000000, 3) == 4
+    assert traced_together(v, 2000000000, 3) == 6 && traced_together(v, 1, 3) == 1 && traced_together([], 1, 3) == 0
+    assert traced_together(v[4..], 1000, 3) == 1
+    // The reserve stays, and with next to nothing left it still goes on.
+    assert trace_room(0) == 900000000 && trace_room(2000) == 900000000 && trace_room(700) == 200000000 && trace_room(300) == 60000000
+}

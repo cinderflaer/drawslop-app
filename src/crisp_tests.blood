@@ -1,0 +1,35 @@
+namespace drawslop
+
+fn dabs_with(t: Tip, d: Dab) -> Brush { Brush { mode: 4, dab: Dab { main: t, ..d } } }
+
+test "only solid ink of full strength takes its best dab" {
+    let ink = Brush { mode: 4, dab: Dab { main: Tip { tip: 3, spacing: 0.09, size_jit: 0.3 } } }
+    assert ink.solid_dabs()
+    assert dab_rows(ink, Tiles {}, 0.1)[0].angle == (if BEST_DAB { -1.0 } else { 1.0 })
+    assert dabs_with(ink.dab.main, Dab { bleed: 1.0 }).solid_dabs()
+    // Everything that is meant to build up still does.
+    let solid = ink.dab.main
+    assert !dabs_with(Tip { tip: 0, ..solid }, Dab {}).solid_dabs()
+    assert !dabs_with(Tip { tip: 2, ..solid }, Dab {}).solid_dabs()
+    assert !dabs_with(Tip { grain: 3, ..solid }, Dab {}).solid_dabs()
+    assert !dabs_with(Tip { flow: 0.5, ..solid }, Dab {}).solid_dabs()
+    assert !dabs_with(solid, Dab { p_flow: 0.4 }).solid_dabs()
+    assert !dabs_with(solid, Dab { wet: 0.5 }).solid_dabs()
+    assert !dabs_with(solid, Dab { tool: 2 }).solid_dabs()
+    assert !dabs_with(solid, Dab { ps: .Some(Ps {}) }).solid_dabs()
+    assert dab_rows(dabs_with(Tip { flow: 0.5, ..solid }, Dab {}), Tiles {}, 0.1)[0].angle == 1.0
+}
+test "only grainy Photoshop brushes with a hard step get fine specks" {
+    let pencil = dabs_with(Tip { grain: 3, flow: 0.76 }, Dab { ps: .Some(Ps { tmode: 9 }) })
+    assert pencil.specks_due() > 0.9
+    // Of little flow: an even grey, with a hint of them.
+    let faint = dabs_with(Tip { grain: 3, flow: 0.29 }, pencil.dab).specks_due()
+    assert faint > 0.1 && faint < 0.3
+    assert dabs_with(Tip { grain: 3 }, Dab { ps: .Some(Ps { tmode: 0 }) }).specks_due() == 0.0
+    assert dabs_with(Tip { grain: 3 }, Dab { ps: .Some(Ps { tmode: 9, each: false }) }).specks_due() == 0.0
+    assert dabs_with(Tip { grain: 0 }, Dab { ps: .Some(Ps { tmode: 9 }) }).specks_due() == 0.0
+    assert dabs_with(Tip { grain: 3 }, Dab { tool: 2, ps: .Some(Ps { tmode: 9 }) }).specks_due() == 0.0
+    assert dabs_with(Tip { tip: 3, grain: 3 }, Dab {}).specks_due() == 0.0
+    // With the switch off nobody has any.
+    assert FINE_SPECKS || pencil.fine_specks() == 0.0
+}

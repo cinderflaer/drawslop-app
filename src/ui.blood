@@ -1,0 +1,585 @@
+/// Immediate-mode drawing and widgets. Everything here is in device pixels; `a.dpi` scales points.
+namespace drawslop
+
+pub struct Theme { bar: Col, panel: Col, field: Col, ink: Col, dim: Col, line: Col, on: Col, desk: Col }
+pub fn App.theme(a: App) -> Theme {
+    let on = rgb(0x2b7bf3)
+    if a.light {
+        Theme { bar: rgb(0xf6f6f7), panel: rgb(0xffffff), field: rgb(0xececef), ink: rgb(0x26262a), dim: rgb(0x77777f), line: rgb(0xdedee2), on: on, desk: rgb(0xd9d9dc) }
+    } else {
+        Theme { bar: rgb(0x1c1c1f), panel: rgb(0x26262a), field: rgb(0x35353a), ink: rgb(0xececee), dim: rgb(0x9c9ca5), line: rgb(0x3a3a40), on: on, desk: rgb(0x111113) }
+    }
+}
+priv fn flush(mut a: App, kind: u32, tex: u32) {
+    let n = a.ui.len()
+    if n > a.run { a.cmds.push(GUi { kind: kind, start: a.run.to_u32(), count: (n - a.run).to_u32(), tex: tex }) }
+    a.run = n
+}
+priv fn quad4(mut a: App, x: f32, y: f32, w: f32, h: f32, u0: f32, v0: f32, u1: f32, v1: f32, hw: f32, hh: f32, t: f32, c: u32) {
+    let p = Vtx { x: x, y: y, u: u0, v: v0, a: hw, w: hh, t: t, s: c }
+    let q = Vtx { x: x + w, u: u1, ..p }
+    let r = Vtx { x: x + w, y: y + h, u: u1, v: v1, ..p }
+    let s = Vtx { y: y + h, v: v1, ..p }
+    a.ui.push(p)
+    a.ui.push(q)
+    a.ui.push(r)
+    a.ui.push(p)
+    a.ui.push(r)
+    a.ui.push(s)
+}
+/// What to draw and how round, in one number: thousands say what. A radius of 1000 or more used to spill over into the next kind, and the outline
+/// of a giant brush became a sheet of colours over the whole app. From there up it just says "a full circle" (see psui in native/shaders.hlsl.h).
+pub fn corner_code(kind: f32, r: f32) -> f32 { kind * 1000.0 + 0.25 + fmin(r, 999.5) }
+priv fn soft(mut a: App, kind: f32, grow: f32, x: f32, y: f32, w: f32, h: f32, r: f32, c: Col) {
+    let u = w * 0.5 + grow
+    let v = h * 0.5 + grow
+    quad4(mut a, x - grow, y - grow, w + grow * 2.0, h + grow * 2.0, 0.0 - u, 0.0 - v, u, v, w * 0.5, h * 0.5, corner_code(kind, fmin(r, fmin(w, h) * 0.5)), c.pack())
+}
+pub fn App.box(mut a: App, x: f32, y: f32, w: f32, h: f32, r: f32, c: Col) { soft(mut a, 2.0, 1.0, x, y, w, h, r, c) }
+pub fn App.ring(mut a: App, x: f32, y: f32, w: f32, h: f32, r: f32, c: Col) { soft(mut a, 4.0, 1.0, x, y, w, h, r, c) }
+pub fn App.shadow(mut a: App, x: f32, y: f32, w: f32, h: f32, r: f32) { soft(mut a, 3.0, 30.0, x, y + 5.0 * a.dpi, w, h, r, Col { a: if a.light { 0.2 } else { 0.42 } }) }
+pub fn App.line(mut a: App, p: P, q: P, w: f32, c: Col) {
+    let n = q.sub(p).unit().perp().mul(w * 0.5)
+    let k = c.pack()
+    let v0 = Vtx { x: p.x + n.x, y: p.y + n.y, t: 0.25, s: k }
+    let v1 = Vtx { x: p.x - n.x, y: p.y - n.y, t: 0.25, s: k }
+    let v2 = Vtx { x: q.x + n.x, y: q.y + n.y, t: 0.25, s: k }
+    let v3 = Vtx { x: q.x - n.x, y: q.y - n.y, t: 0.25, s: k }
+    a.ui.push(v0)
+    a.ui.push(v1)
+    a.ui.push(v2)
+    a.ui.push(v1)
+    a.ui.push(v3)
+    a.ui.push(v2)
+}
+pub fn App.dot(mut a: App, p: P, r: f32, c: Col) { a.box(p.x - r, p.y - r, r * 2.0, r * 2.0, r, c) }
+fn odd(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) > 127 { return true } }
+    false
+}
+pub fn App.text_w(a: App, f: u64, s: str) -> f32 {
+    if odd(s) { return a.text_w(f, plain(s)) }
+    let w: f32 = 0.0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 32 && c < 127 { w += a.font[f * 95 + (c - 32).to_u64()].adv }
+    }
+    w
+}
+/// Draws text centred vertically on `y`.
+pub fn App.text(mut a: App, f: u64, x: f32, y: f32, s: str, c: Col) {
+    if a.font.len() < 380 { return }
+    // The letters here are the plain ones: names lose their accents on the screen, not in the file.
+    if odd(s) { return a.text(f, x, y, plain(s), c) }
+    let q = std.f32.round(x)
+    let k = c.pack()
+    let top = std.f32.round(y - a.font[f * 95].h * 0.5)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32 || b > 126 { continue }
+        let g = a.font[f * 95 + (b - 32).to_u64()]
+        if b != ' ' { quad4(mut a, q + g.ox, top, g.w, g.h, g.u0, g.v0, g.u1, g.v1, 0.0, 0.0, 1000.25, k) }
+        q += g.adv
+    }
+}
+pub fn App.text_mid(mut a: App, f: u64, x: f32, y: f32, s: str, c: Col) {
+    let w = a.text_w(f, s)
+    a.text(f, x - w * 0.5, y, s, c)
+}
+/// Strokes a 24x24 icon through the same path parser the SVG import uses.
+pub fn App.icon(mut a: App, d: str, cx: f32, cy: f32, size: f32, c: Col) {
+    // The same icons stand in the same places in nearly every frame.
+    for i in 0..a.icons.len() {
+        let q = a.icons[i].at
+        if q.x == cx && q.y == cy && a.icons[i].size == size && a.icons[i].c.r == c.r && a.icons[i].c.g == c.g && a.icons[i].c.b == c.b && a.icons[i].c.a == c.a && a.icons[i].d == d {
+            a.ui.append_copy(a.icons[i].v)
+            return
+        }
+    }
+    if a.icons.len() >= 160 { a.icons.clear() }
+    let from = a.ui.len()
+    a.draw_icon(d, cx, cy, size, c)
+    a.icons.push(Icon { d: d.clone(), at: pt(cx, cy), size: size, c: c, v: a.ui.slice(from, a.ui.len()) })
+}
+/// An icon as it was drawn last time.
+pub struct Icon { d: str = "", at: P = P {}, size: f32 = 0.0, c: Col = Col {}, v: Vec<Vtx> = [] }
+fn App.draw_icon(mut a: App, d: str, cx: f32, cy: f32, size: f32, c: Col) {
+    let k = size / 24.0
+    let w = 1.7 * k
+    for q in parse_path(d) {
+        let f = flatten(q, 0.06, 1)
+        for i in 1..f.len() {
+            let p = pt(cx + (f[i - 1].p.x - 12.0) * k, cy + (f[i - 1].p.y - 12.0) * k)
+            let e = pt(cx + (f[i].p.x - 12.0) * k, cy + (f[i].p.y - 12.0) * k)
+            a.line(p, e, w, c)
+            a.dot(e, w * 0.5, c)
+            if i == 1 { a.dot(p, w * 0.5, c) }
+        }
+    }
+}
+pub const I_BRUSH: str = "M9.5 14.5L18.6 4.6A1.6 1.6 0 0 1 21 6.8L11.8 16M9.5 14.5C7 14 5.6 15.6 5.4 17.6C5.2 19 4.4 19.8 3 20.2C6 21.6 11 20.8 11.8 16L9.5 14.5"
+pub const I_ERASER: str = "M8.5 20L3.6 15.1A1.6 1.6 0 0 1 3.6 12.9L12.9 3.6A1.6 1.6 0 0 1 15.1 3.6L20.4 8.9A1.6 1.6 0 0 1 20.4 11.1L11.5 20ZM8 8.5L15.5 16M11.5 20H20"
+pub const I_PEN: str = "M12 2.5L17.5 12L14.8 18H9.2L6.5 12ZM12 2.5V11M12 11A1.6 1.6 0 1 0 12 14.2A1.6 1.6 0 1 0 12 11M9 21.3H15"
+pub const I_SELECT: str = "M5 3L19 11.5L12.4 13L9 19.5Z"
+pub const I_NODE: str = "M3.5 17.5C6 7.5 18 7.5 20.5 17.5M2 16H5V19H2ZM19 16H22V19H19ZM10.5 8.5H13.5V11.5H10.5ZM4 10H20"
+pub const I_WIDTH: str = "M3 18C8 17 11 14 12.5 5M12.5 5C15 13 17 16 21 18M8 11H16.6M8 11L9.8 9.2M8 11L9.8 12.8M16.6 11L14.8 9.2M16.6 11L14.8 12.8"
+pub const I_FILL: str = "M10.5 3L19 11.5L11.2 19.3A1.6 1.6 0 0 1 9 19.3L3.8 14.1A1.6 1.6 0 0 1 3.8 11.9L11.8 4.3M4 13H17.5M21 16C22.5 18.5 22.4 20.4 21 20.4C19.6 20.4 19.5 18.5 21 16"
+pub const I_SHAPE: str = "M3.5 10.5H13.5V20.5H3.5ZM9 7.5A6 6 0 1 1 16.5 15"
+pub const I_CUT: str = "M6 15A2.6 2.6 0 1 0 6 20.2A2.6 2.6 0 1 0 6 15M18 15A2.6 2.6 0 1 0 18 20.2A2.6 2.6 0 1 0 18 15M7.6 15.6L16.5 3.5M16.4 15.6L7.5 3.5"
+pub const I_NAME: str = "M4 20L5.2 15.6L15.6 5.2A1.7 1.7 0 0 1 18 5.2L18.8 6A1.7 1.7 0 0 1 18.8 8.4L8.4 18.8ZM13.6 7.2L16.8 10.4"
+pub const I_HELP: str = "M12 3.5A8.5 8.5 0 1 0 12 20.5A8.5 8.5 0 1 0 12 3.5M9.4 9.6A2.7 2.7 0 1 1 13.4 11.9C12.3 12.5 12 13 12 14M12 16.8V17"
+pub const I_PICK: str = "M14 6L18 10M12.5 7.5L4.5 15.5L3.5 20.5L8.5 19.5L16.5 11.5M14.5 5.5L16.5 3.5A2.4 2.4 0 0 1 20.5 7.5L18.5 9.5"
+pub const I_UNDO: str = "M8 4.5L3.5 9L8 13.5M3.5 9H14.5A5.5 5.5 0 0 1 14.5 20H9"
+pub const I_REDO: str = "M16 4.5L20.5 9L16 13.5M20.5 9H9.5A5.5 5.5 0 0 0 9.5 20H15"
+pub const I_HOME: str = "M4 11L12 4L20 11M6 9.5V20H18V9.5M10 20V14H14V20"
+pub const I_SHARE: str = "M12 15V3.5M7.5 8L12 3.5L16.5 8M5 12V20.5H19V12"
+pub const I_FULL: str = "M4 9V4H9M15 4H20V9M20 15V20H15M9 20H4V15"
+pub const I_LAYERS: str = "M12 3.5L21 8.5L12 13.5L3 8.5ZM3 12.5L12 17.5L21 12.5M3 16.5L12 21.5L21 16.5"
+pub const I_STUDIO: str = "M3 7H12M18 7H21M15 4.4A2.6 2.6 0 1 0 15 9.6A2.6 2.6 0 1 0 15 4.4M3 17H6M12 17H21M9 14.4A2.6 2.6 0 1 0 9 19.6A2.6 2.6 0 1 0 9 14.4"
+pub const I_ZOOM: str = "M10.5 4A6.5 6.5 0 1 0 10.5 17A6.5 6.5 0 1 0 10.5 4M15.3 15.3L21 21"
+pub const I_PHOTO: str = "M4 5H20V19H4ZM4 16L9 11L13 15L16 12.5L20 16M15.5 7.8A1.4 1.4 0 1 0 15.5 10.6A1.4 1.4 0 1 0 15.5 7.8"
+pub const I_LESS: str = "M5 12H19"
+pub const I_GRID: str = "M4 4H20V20H4ZM4 9.3H20M4 14.6H20M9.3 4V20M14.6 4V20"
+pub const I_PLUS: str = "M12 5V19M5 12H19"
+pub const I_EYE: str = "M2.5 12C6.5 5.5 17.5 5.5 21.5 12C17.5 18.5 6.5 18.5 2.5 12M12 9A3 3 0 1 0 12 15A3 3 0 1 0 12 9"
+pub const I_EYE_OFF: str = "M2.5 12C6.5 5.5 17.5 5.5 21.5 12C17.5 18.5 6.5 18.5 2.5 12M4 20L20 4"
+pub const I_LOCK: str = "M6 11H18V20.5H6ZM8.5 11V7.5A3.5 3.5 0 0 1 15.5 7.5V11"
+pub const I_OPEN: str = "M6 11H18V20.5H6ZM8.5 11V7.5A3.5 3.5 0 0 1 15 6"
+pub const I_TRASH: str = "M4 6.5H20M9 6.5V4H15V6.5M6 6.5L7 20.5H17L18 6.5M10 10.5V16.5M14 10.5V16.5"
+pub const I_COPY: str = "M8 8H20V20H8ZM16 8V4H4V16H8"
+pub const I_UP: str = "M6 14.5L12 8.5L18 14.5"
+pub const I_DOWN: str = "M6 9.5L12 15.5L18 9.5"
+pub const I_CLOSE: str = "M6 6L18 18M18 6L6 18"
+pub const I_STAR: str = "M12 3.6L14.6 9.1L20.6 9.8L16.2 13.9L17.3 19.9L12 17L6.7 19.9L7.8 13.9L3.4 9.8L9.4 9.1Z"
+pub const I_CLOCK: str = "M12 3.5A8.5 8.5 0 1 0 12 20.5A8.5 8.5 0 1 0 12 3.5M12 7.5V12L15.2 14"
+pub const I_DROP: str = "M12 3C15.5 7.5 18 10.6 18 14.4A6 6 0 0 1 6 14.4C6 10.6 8.5 7.5 12 3"
+pub const I_PREV: str = "M14.5 6L8.5 12L14.5 18"
+pub const I_BACKWARD: str = "M14.5 6L8.5 12L14.5 18"
+pub const I_NEXT: str = "M9.5 6L15.5 12L9.5 18"
+pub const I_CLIP: str = "M9 4V15M9 15L5.5 11.5M9 15L12.5 11.5M4 20H20"
+pub const I_UNITE: str = "M4 4H14V10H20V20H10V14H4Z"
+pub const I_MINUS: str = "M14 4H4V14H10V10H14ZM10 14V20H20V10H14"
+pub const I_INTER: str = "M10 10H14V14H10ZM4 4H14V10M10 14H4V4M20 20H10V14M14 10H20V20"
+pub const I_XOR: str = "M4 4H14V14H4ZM10 10H20V20H10Z"
+pub const I_FLIPH: str = "M12 3V21M9 7L3.5 17H9ZM15 7L20.5 17H15Z"
+pub const I_FLIPV: str = "M3 12H21M7 9L17 3.5V9ZM7 15L17 20.5V15Z"
+pub const I_FRONT: str = "M12 20V5M6.5 10.5L12 5L17.5 10.5M4 3H20"
+pub const I_BACK: str = "M12 4V19M6.5 13.5L12 19L17.5 13.5M4 21H20"
+pub const I_OUTLINE: str = "M4 16C8 6 16 6 20 16M7 18C10 11 14 11 17 18M4 16L7 18M20 16L17 18"
+pub const I_SMOOTH: str = "M3 15L6 9L9 15L12 9M12 9C14 5 18 13 21 9"
+pub const I_ROUND: str = "M3 18C6 6 18 6 21 18M12 6.6A2.4 2.4 0 1 0 12 11.4A2.4 2.4 0 1 0 12 6.6"
+pub const I_SHARP: str = "M3 19L10.4 9.6M13.6 9.6L21 19M9.6 5H14.4V9.8H9.6Z"
+pub const I_BREAK: str = "M3 19C3 13 7 10 10.4 9.4M13.6 9.4C17 10 21 13 21 19M9.6 5H14.4V9.8H9.6Z"
+pub const I_DISTORT: str = "M8 5.5H16L20.5 18.5H3.5ZM12 5.5V18.5M5.8 12H18.2"
+pub const I_JOIN: str = "M3 12H9M15 12H21M9 9V15M15 9V15M9 12H15"
+
+// ---- Widgets
+pub fn App.over(a: App, x: f32, y: f32, w: f32, h: f32) -> bool {
+    let m = a.mouse
+    if !(a.hover || a.down || a.rel) { return false }
+    if a.clipped && (m.x < a.clip.x || m.y < a.clip.y || m.x > a.clip.x + a.clip.w || m.y > a.clip.y + a.clip.h) { return false }
+    m.x >= x && m.y >= y && m.x < x + w && m.y < y + h && !a.covered(m)
+}
+/// Tap target: fires on release over the same spot, unless the press turned into a scroll.
+pub fn App.tap(mut a: App, id: u64, x: f32, y: f32, w: f32, h: f32) -> bool {
+    let o = a.over(x, y, w, h)
+    if a.tell.poke == id {
+        a.tell.poke = 0
+        return true
+    }
+    a.mean(id, x, y, w, h, "")
+    if a.help && id != T_OPEN { return false }
+    if o && a.press { a.hot = id }
+    o && a.rel && a.hot == id && !a.scrolling
+}
+pub fn App.zone(mut a: App, x: f32, y: f32, w: f32, h: f32) {
+    a.zones.push(Zone { x: x, y: y, w: w, h: h })
+    // It lies over what was drawn before, so the pointer is not on that.
+    if a.mouse.x >= x && a.mouse.y >= y && a.mouse.x < x + w && a.mouse.y < y + h { a.tell.id = 0 }
+}
+pub fn App.panel(mut a: App, x: f32, y: f32, w: f32, h: f32) {
+    let t = a.theme()
+    a.zone(x, y, w, h)
+    a.lids_new.push(Lid { z: Zone { x: x, y: y, w: w, h: h }, level: a.level })
+    a.shadow(x, y, w, h, 14.0 * a.dpi)
+    a.box(x, y, w, h, 14.0 * a.dpi, t.panel)
+    a.ring(x, y, w, h, 14.0 * a.dpi, t.line)
+}
+pub fn App.icon_btn(mut a: App, id: u64, d: str, cx: f32, cy: f32, size: f32, on: bool, enabled: bool) -> bool {
+    let t = a.theme()
+    let h = size * 0.5
+    let r = 9.0 * a.dpi
+    let hit = a.tap(id, cx - h, cy - h, size, size)
+    a.bare(id)
+    let o = a.over(cx - h, cy - h, size, size) && enabled
+    if on { a.box(cx - h, cy - h, size, size, r, t.on) } else { if o { a.box(cx - h, cy - h, size, size, r, t.ink.fade(if a.down { 0.16 } else { 0.08 })) } }
+    let c = if on { rgb(0xffffff) } else { if enabled { t.ink } else { t.ink.fade(0.28) } }
+    a.icon(d, cx, cy, size * 0.56, c)
+    hit && enabled
+}
+pub fn App.btn(mut a: App, id: u64, x: f32, y: f32, w: f32, h: f32, s: str, on: bool) -> bool {
+    let t = a.theme()
+    let hit = a.tap(id, x, y, w, h)
+    a.reads(id, s)
+    let o = a.over(x, y, w, h)
+    a.box(x, y, w, h, 8.0 * a.dpi, if on { t.on } else { if o { t.field.mix(t.ink, 0.12) } else { t.field } })
+    a.text_mid(1, x + w * 0.5, y + h * 0.5, s, if on { rgb(0xffffff) } else { t.ink })
+    hit
+}
+pub fn App.switch(mut a: App, id: u64, x: f32, y: f32, w: f32, s: str, on: bool) -> bool {
+    let t = a.theme()
+    let d = a.dpi
+    a.text(0, x, y + 15.0 * d, s, t.ink)
+    let bx = x + w - 42.0 * d
+    a.box(bx, y + 4.0 * d, 42.0 * d, 23.0 * d, 12.0 * d, if on { t.on } else { t.field.mix(t.ink, 0.1) })
+    a.dot(pt(bx + (if on { 30.0 } else { 12.0 }) * d, y + 15.5 * d), 9.0 * d, rgb(0xffffff))
+    let hit = a.tap(id, x, y, w, 31.0 * d)
+    a.reads(id, s)
+    hit
+}
+priv fn show_val(v: f32, kind: u64) -> str {
+    match kind {
+        0 => "${std.f32.round(v * 100.0).to_i64()}%"
+        1 => {
+            let q = std.f32.round(v * 10.0).to_i64()
+            "${q / 10}.${q % 10}"
+        }
+        2 => "${std.f32.round(v * 57.29578).to_i64()} deg"
+        4 => "${std.f32.round(std.f32.pow(2.0, v) * 100.0).to_i64()}%"
+        _ => "${std.f32.round(v).to_i64()}"
+    }
+}
+/// Label, value and track. `bend` above 1 gives small values more room. Returns the new value.
+pub fn App.slider(mut a: App, id: u64, x: f32, y: f32, w: f32, s: str, v: f32, lo: f32, hi: f32, bend: f32, kind: u64) -> f32 {
+    let t = a.theme()
+    let d = a.dpi
+    a.text(0, x, y + 10.0 * d, s, t.ink)
+    let q = show_val(v, kind)
+    let qw = a.text_w(0, q)
+    a.text(0, x + w - qw, y + 10.0 * d, q, t.dim)
+    let ty = y + 28.0 * d
+    let r = v
+    a.mean(id, x - 8.0 * d, y, w + 16.0 * d, 41.0 * d, s)
+    if a.over(x - 8.0 * d, y + 17.0 * d, w + 16.0 * d, 24.0 * d) && a.press && !a.help { a.hot = id }
+    if a.hot == id && a.down {
+        let k = clampf((a.mouse.x - x) / w, 0.0, 1.0)
+        r = lo + (hi - lo) * std.f32.pow(k, bend)
+        a.busy = true
+    }
+    let k = std.f32.pow(clampf((r - lo) / (hi - lo), 0.0, 1.0), 1.0 / bend)
+    a.box(x, ty - 2.0 * d, w, 4.0 * d, 2.0 * d, t.field.mix(t.ink, 0.1))
+    a.box(x, ty - 2.0 * d, w * k, 4.0 * d, 2.0 * d, t.on)
+    a.dot(pt(x + w * k, ty), (if a.hot == id && a.down { 9.0 } else { 7.0 }) * d, if a.light { t.on } else { rgb(0xffffff) })
+    r
+}
+pub fn App.clip_to(mut a: App, x: f32, y: f32, w: f32, h: f32) {
+    flush(mut a, 0, 0)
+    let z = Zone { x: x, y: y, w: w, h: h }
+    if a.nested {
+        // Within a tall panel nothing sticks out of that.
+        let i = a.inner
+        let x0 = fmax(x, i.x)
+        let y0 = fmax(y, i.y)
+        z = Zone { x: x0, y: y0, w: fmax(fmin(x + w, i.x + i.w) - x0, 0.01), h: fmax(fmin(y + h, i.y + i.h) - y0, 0.01) }
+    }
+    a.cmds.push(GUi { kind: 3, x: z.x, y: z.y, w: z.w, h: z.h })
+    a.clip = z
+    a.clipped = true
+}
+pub fn App.clip_off(mut a: App) {
+    flush(mut a, 0, 0)
+    if a.nested {
+        let i = a.inner
+        a.cmds.push(GUi { kind: 3, x: i.x, y: i.y, w: i.w, h: i.h })
+        a.clip = i
+        return
+    }
+    a.cmds.push(GUi { kind: 3 })
+    a.clipped = false
+}
+/// The scroll bars of this frame: always there when a list is longer than its window, thicker while one is held.
+pub fn App.draw_bars(mut a: App) {
+    let c = a.theme().ink
+    for i in 0..a.bars.len() {
+        let b = a.bars[i]
+        let held = a.bar_on == b.k
+        let w = (if held { 8.0 } else { 5.0 }) * a.dpi
+        a.box(b.x - w, b.y + 1.0 * a.dpi, w, b.len - 2.0 * a.dpi, w * 0.5, c.fade(if held { 0.75 } else { 0.38 }))
+    }
+}
+/// Where the next list may also be scrolled from, besides itself: usually its whole part of the panel.
+pub fn App.from_all_of(mut a: App, x: f32, y: f32, w: f32, h: f32) { a.reach = Zone { x: x, y: y, w: w, h: h } }
+/// Wheel, drag, flick and scroll bar for a clipped list; returns the offset. The bar itself is drawn last, over everything, by `draw_bars`.
+pub fn App.scroller(mut a: App, k: u64, content: f32) -> f32 {
+    let z = a.clip
+    let g = if a.reach.w > 0.0 { a.reach } else { z }
+    a.reach = Zone {}
+    let on = (a.hover || a.down || a.rel) && a.mouse.x >= g.x && a.mouse.y >= g.y && a.mouse.x < g.x + g.w && a.mouse.y < g.y + g.h && !a.covered(a.mouse)
+    let room = content - z.h
+    if room > 1.0 {
+        let len = clampf(z.h * z.h / content, fmin(44.0 * a.dpi, z.h * 0.5), z.h)
+        let right = z.x + z.w
+        // The bar is thin to look at and wide to grab, mostly outside the rows.
+        if a.press && !a.busy && !a.covered(a.mouse) && a.mouse.x > right - 11.0 * a.dpi && a.mouse.x < right + 16.0 * a.dpi && a.mouse.y >= z.y && a.mouse.y <= z.y + z.h {
+            let top = z.y + (z.h - len) * a.scroll[k] / room
+            a.bar_on = k
+            a.bar_at = if a.mouse.y >= top && a.mouse.y <= top + len { a.mouse.y - top } else { len * 0.5 }
+            a.scrolling = true
+            a.fling = 99
+        }
+        if a.bar_on == k {
+            if a.down {
+                a.busy = true
+                a.scroll[k] = clampf((a.mouse.y - a.bar_at - z.y) / fmax(z.h - len, 1.0) * room, 0.0, room)
+            } else { a.bar_on = 99 }
+        }
+        a.bars.push(Bar { k: k, x: right, y: z.y + (z.h - len) * clampf(a.scroll[k] / room, 0.0, 1.0), len: len })
+        if a.bar_on == k { return a.scroll[k] }
+    }
+    let dt = clampf(a.now - a.fling_t, 0.0, 50.0)
+    // A list that was closed while it ran does not pick up where it was.
+    if a.fling == k && a.now - a.fling_t > 250.0 { a.fling = 99 }
+    // A touch stops a list that is still running, and does nothing else.
+    if a.press && a.fling == k {
+        if on && std.f32.abs(a.fling_v) > 0.05 * a.dpi { a.scrolling = true }
+        a.fling = 99
+    }
+    if a.press && on {
+        a.fling_v = 0.0
+        a.fling_y = a.mouse.y
+        a.fling_t = a.now
+    }
+    if on {
+        if a.wheel != 0.0 {
+            a.scroll[k] -= a.wheel * 60.0 * a.dpi
+            a.fling = 99
+        }
+        if a.down && !a.busy && std.f32.abs(a.mouse.y - a.press_at.y) > 9.0 * a.dpi && (a.scrolling || std.f32.abs(a.mouse.x - a.press_at.x) < std.f32.abs(a.mouse.y - a.press_at.y) + 30.0 * a.dpi) {
+            a.scrolling = true
+            a.typing = false
+            a.scroll[k] -= a.mouse.y - a.press_at.y - (if a.press_at.y < a.mouse.y { 9.0 } else { -9.0 }) * a.dpi
+            a.press_at.y = a.mouse.y - (if a.press_at.y < a.mouse.y { 9.0 } else { -9.0 }) * a.dpi
+        }
+        if a.down && dt >= 4.0 {
+            a.fling_v = mixf(a.fling_v, (a.fling_y - a.mouse.y) / dt, clampf(dt / 30.0, 0.2, 0.8))
+            a.fling_y = a.mouse.y
+            a.fling_t = a.now
+        }
+        if a.rel && a.scrolling && a.now - a.fling_t < 60.0 && std.f32.abs(a.fling_v) > 0.15 * a.dpi {
+            a.fling = k
+            a.fling_t = a.now
+        }
+    }
+    let most = fmax(content - z.h, 0.0)
+    if a.fling == k && !a.down {
+        a.scroll[k] += a.fling_v * dt
+        a.fling_v = a.fling_v * std.f32.pow(0.998, dt)
+        // Slow lists get some drag as well: without it the last few points take another second.
+        let v = std.f32.abs(a.fling_v)
+        if v < 0.5 * a.dpi { a.fling_v = a.fling_v * fmax(1.0 - 0.0006 * a.dpi * dt / fmax(v, 0.001), 0.0) }
+        a.fling_t = a.now
+        a.frames = 3
+        if std.f32.abs(a.fling_v) < 0.02 * a.dpi || a.scroll[k] < 0.0 || a.scroll[k] > most { a.fling = 99 }
+    }
+    a.scroll[k] = clampf(a.scroll[k], 0.0, most)
+    a.scroll[k]
+}
+/// A real stroke, drawn by the engine, so previews always tell the truth.
+pub fn App.preview(mut a: App, b: Brush, x: f32, y: f32, w: f32, h: f32, c: Col, wave: bool) {
+    if a.slot + ROWS > UI_ROWS { return }
+    flush(mut a, 0, 0)
+    let q = b
+    if q.mode == MODE_WATER { q.mode = MODE_RIBBON }
+    q.size = clampf(b.size * a.dpi * 0.8, 2.5, h * (if b.mode == MODE_STAMP && b.scatter > 0.3 { 0.34 } else { 0.5 }))
+    q.size_jit = b.size_jit
+    if b.mode == MODE_DAB {
+        // Paper grain shrinks with the sample, so the row shows the brush, not a corner of it.
+        let k = fmax(q.size / fmax(b.size, 1.0), 0.45)
+        q.dab.main.gscale = b.dab.main.gscale * (if b.dab.main.move_g > 0.995 && !b.grows() { k } else { 1.0 })
+        q.dab.second.gscale = b.dab.second.gscale * (if b.dab.second.move_g > 0.995 && !b.grows() { k } else { 1.0 })
+        let wide = 1.0 + (b.dab.main.side + b.dab.main.run) * 1.4
+        q.size = fmin(q.size, h * 0.62 / wide)
+    }
+    let s: Vec<S> = []
+    for i in 0..=36u64 {
+        let t = i.to_f32() / 36.0
+        let v = if wave { std.f32.sin(t * 6.2831853) * h * 0.2 } else { 0.0 }
+        let f = if wave { 0.15 + 0.85 * std.f32.sin(t * 3.1415927) } else { 0.9 }
+        s.push(S { p: pt(q.size * 0.4 + t * (w - q.size * 0.8), h * 0.5 - v), w: b.width_at(f), f: f })
+    }
+    let id = a.slot
+    a.slot += ROWS
+    {
+        let c2 = a.col2
+        a.lacks = false
+        a.brush_rows(id, c, c2, q, 0.37, [])
+    }
+    // Its tip or paper is still being made: a faint line holds the place.
+    if a.little && a.lacks {
+        a.box(x + 2.0 * a.dpi, y + h * 0.5 - a.dpi, w - 4.0 * a.dpi, 2.0 * a.dpi, a.dpi, c.fade(0.12))
+        return
+    }
+    let m = Mesh {}
+    stroke_mesh(mut m, s, q.dyed(c), false, id.to_u32(), 11, a.art)
+    // Worked out at the origin and moved by whole pixels, so the host knows it again when a list scrolls.
+    let ox = std.f32.round(x)
+    let oy = std.f32.round(y)
+    for i in 0..m.v.len() {
+        m.v[i].x = std.f32.round(m.v[i].x * 64.0) / 64.0 + ox
+        m.v[i].y = std.f32.round(m.v[i].y * 64.0) / 64.0 + oy
+    }
+    mesh_ui(mut a, m)
+}
+pub fn mesh_ui(mut a: App, m: Mesh) {
+    // What was drawn before is no paint: without this it would go along as if it were.
+    flush(mut a, 0, 0)
+    // Ribbons go through the stencil like on the canvas, so see-through strokes don't double up.
+    for g in m.segs {
+        for i in g.start..g.start + g.count {
+            let v = m.v[i]
+            // Here t counts simulation steps; the preview would read it as a colour.
+            if g.kind == K_MIX { v.t = 0.0 }
+            a.ui.push(v)
+        }
+        if g.kind == K_DAB || g.kind == K_DUAL || g.kind == K_MIX {
+            let e = seg_box(m.v, g)
+            let n = a.ui.len()
+            a.cmds.push(GUi { kind: if g.kind == K_DUAL { 7 } else { 6 }, start: a.run.to_u32(), count: (n - a.run).to_u32(), tex: g.row, x: e.0.x, y: e.0.y, w: e.1.x - e.0.x, h: e.1.y - e.0.y })
+            a.run = n
+            continue
+        }
+        flush(mut a, match g.kind {
+            0 => 1
+            1 | 6 => 8
+            2 => 9
+            _ => 4
+        }, 0)
+    }
+}
+/// A single dab in the interface, `r` from its middle to its edge.
+pub fn App.dab_ui(mut a: App, id: u64, x: f32, y: f32, r: f32) {
+    flush(mut a, 0, 0)
+    a.ui.push(Vtx { x: x, y: y, u: 0.0, v: 1.0, a: pack3(1.0, 1.0, 1.0), w: r, s: id.to_u32() })
+    let n = a.ui.len()
+    a.cmds.push(GUi { kind: 6, start: a.run.to_u32(), count: 1, tex: id.to_u32(), x: x - r, y: y - r, w: r * 2.0, h: r * 2.0 })
+    a.run = n
+}
+/// The studio's drawing pad: your own strokes, or a sample until you draw, in the current brush.
+pub fn App.draw_pad(mut a: App, b: Brush, c: Col) {
+    if a.slot + ROWS > UI_ROWS { return }
+    let z = a.pad_z
+    flush(mut a, 0, 0)
+    // Size and grain scale together, so the pad looks like the canvas at 100%.
+    let k = fmin(a.dpi, z.h * 0.45 / fmax(b.size, 0.5))
+    // With a stroke chosen it is that stroke, all of it, as large as fits.
+    let own: Option<u64> = if a.sel.len() > 0 && a.pad.len() == 0 && !a.pad_on && a.pool[a.sel[0]].sh.stroke { .Some(a.sel[0]) } else { .None }
+    let mine: Vec<Path> = []
+    if own is .Some(id) {
+        let v: Vec<Vec<P>> = []
+        for l in a.pool[id].sh.paths {
+            let r: Vec<P> = []
+            for q in flatten(l, 0.5, 4) { r.push(q.p) }
+            v.push(move r)
+        }
+        let e = bounds(v)
+        let room = b.size * 1.1
+        k = clampf(fmin(z.w / (e.1.x - e.0.x + room), z.h / (e.1.y - e.0.y + room)) * 0.94, 0.02, a.dpi * 2.0)
+        let c = e.0.mix(e.1, 0.5)
+        mine = a.pool[id].sh.paths.clone()
+        for l in mut mine { l.map(Mat { a: k, d: k, e: z.x + z.w * 0.5 - c.x * k, f: z.y + z.h * 0.5 - c.y * k }) }
+    }
+    let q = b
+    q.size = b.size * k
+    let look = b.look
+    // Oil bristles are counted across the brush, so they grow with it by themselves.
+    if b.mode != MODE_OIL && !b.grows() { look.scale = b.look.scale / k }
+    q.look = look
+    if b.dab.main.move_g > 0.995 && !b.grows() { q.dab.main.gscale = b.dab.main.gscale * k }
+    if b.dab.second.move_g > 0.995 && !b.grows() { q.dab.second.gscale = b.dab.second.gscale * k }
+    let id = a.slot
+    a.slot += ROWS
+    {
+        let c2 = a.col2
+        if own is .Some(i) { a.brush_rows(id, c, a.pool[i].sh.sc2, q, a.pool[i].sh.seed, []) } else { a.brush_rows(id, c, c2, q, 0.37, []) }
+    }
+    let all: Vec<Vec<S>> = []
+    for l in mine { all.push(flatten(l, 0.3, 4)) }
+    for v in a.pad {
+        let s: Vec<S> = []
+        for p in v { s.push(S { p: pt(p.p.x + z.x, p.p.y + z.y), w: b.width_at(p.f) * p.w, ..p }) }
+        all.push(move s)
+    }
+    if a.pad_on {
+        let s: Vec<S> = []
+        for p in a.pad_ink.shown(b, a.now) { s.push(S { p: pt(p.p.x + z.x, p.p.y + z.y), ..p }) }
+        all.push(move s)
+    }
+    if all.len() == 0 {
+        let s: Vec<S> = []
+        let edge = fmin(q.size * 0.6, z.w * 0.2) + 14.0 * a.dpi
+        for i in 0..=48u64 {
+            let t = i.to_f32() / 48.0
+            let f = 0.08 + 0.92 * std.f32.sin(t * 3.1415927)
+            s.push(S { p: pt(z.x + edge + t * (z.w - edge * 2.0), z.y + z.h * 0.5 - std.f32.sin(t * 6.2831853) * z.h * 0.22), w: b.width_at(f), f: f })
+        }
+        all.push(move s)
+    }
+    for i in 0..all.len() {
+        let m = Mesh {}
+        stroke_mesh(mut m, all[i], q.dyed(c), i < mine.len() && mine[i].closed, id.to_u32(), if own is .Some(k) { (a.pool[k].sh.seed * 1000.0).to_u64() } else { 11 + i }, a.art)
+        mesh_ui(mut a, m)
+    }
+}
+/// The whole canvas, rendered by the host whenever the drawing changes.
+pub fn App.nav_image(mut a: App, m: Mat) {
+    flush(mut a, 0, 0)
+    let from = a.ui.len()
+    quad4(mut a, a.doc.x, a.doc.y, a.doc.w, a.doc.h, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.25, 0)
+    for i in from..a.ui.len() {
+        let p = m.apply(pt(a.ui[i].x, a.ui[i].y))
+        a.ui[i].x = p.x
+        a.ui[i].y = p.y
+    }
+    flush(mut a, 5, 0)
+}
+/// The reference photo.
+pub fn App.photo_image(mut a: App, x: f32, y: f32, w: f32, h: f32) {
+    flush(mut a, 0, 0)
+    quad4(mut a, x, y, w, h, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.25, 0)
+    flush(mut a, 10, 0)
+}
+/// A picture the host holds under a number, see Host.pic.
+pub fn App.pic_image(mut a: App, slot: u32, x: f32, y: f32, w: f32, h: f32) {
+    flush(mut a, 0, 0)
+    quad4(mut a, x, y, w, h, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.25, 0)
+    flush(mut a, 20, slot)
+}
+/// The same, see-through and in any position: its corners from the top left on, clockwise.
+pub fn App.pic_on(mut a: App, slot: u32, v: [P; 4], op: f32) {
+    flush(mut a, 0, 0)
+    let from = a.ui.len()
+    quad4(mut a, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, op, op, 1.0, 0)
+    for i in from..a.ui.len() {
+        let k: u64 = if a.ui[i].v < 0.5 { if a.ui[i].u < 0.5 { 0 } else { 1 } } else { if a.ui[i].u < 0.5 { 3 } else { 2 } }
+        a.ui[i].x = v[k].x
+        a.ui[i].y = v[k].y
+    }
+    flush(mut a, 20, slot)
+}
+pub fn App.thumb(mut a: App, l: u64, x: f32, y: f32, w: f32, h: f32) {
+    flush(mut a, 0, 0)
+    let p = a.screen(a.doc.corner())
+    let q = a.screen(a.doc.far())
+    quad4(mut a, x, y, w, h, p.x / a.w, p.y / a.h, q.x / a.w, q.y / a.h, 0.0, 0.0, 0.25, 0)
+    flush(mut a, 2, a.doc.layers[l].tex.to_u32())
+}
+pub fn App.end_ui(mut a: App) { flush(mut a, 0, 0) }
+/// Colour field pieces: 5 is saturation/value, 6 hue, 7 opacity.
+pub fn App.field(mut a: App, kind: f32, x: f32, y: f32, w: f32, h: f32, hue: f32, c: Col) {
+    quad4(mut a, x, y, w, h, 0.0, 0.0, 1.0, 1.0, hue, 0.0, kind * 1000.0 + 0.25, c.pack())
+}
+/// The ring of hues around the wheel: red on the right, then against the clock.
+pub fn App.wheel_ring(mut a: App, c: P, r: f32, inner: f32) {
+    let g = r + 1.0
+    quad4(mut a, c.x - g, c.y - g, g * 2.0, g * 2.0, 0.0 - g, 0.0 - g, g, g, r, inner, 9000.25, 0xffffffff)
+}

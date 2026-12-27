@@ -1,0 +1,108 @@
+/// The grain of layers in an Illustrator file.
+namespace drawslop
+
+/// How much of the swatch its outlines cover.
+priv fn share_of(s: Screen) -> f32 {
+    let v = s.pieces()
+    let sum: f32 = 0.0
+    for q in v.0 {
+        let ring: Vec<P> = []
+        for e in flatten(q, 0.1, 6) { ring.push(e.p) }
+        sum += area(ring)
+    }
+    // The rim of four pixels around it counts as well.
+    let rim = SCREEN_WIDE / 512.0 * 8.0
+    let part = std.f32.abs(sum) / ((v.2 + rim) * (v.3 + rim))
+    if v.1 { part } else { 1.0 - part }
+}
+priv fn ring_at(x: f32) -> Shape { Shape { fill: true, stroke: false, fc: Col { r: 0.2, g: 0.4, b: 0.8 }, paths: [ellipse_path(pt(x, 200.0), 80.0, 80.0)] } }
+priv fn plate() -> App needs { Host } {
+    let a = App {}
+    a.presets = presets()
+    a.sync_dirty()
+    a.reset()
+    for i in 0..5u64 { let _ = a.add(ring_at(200.0 + i.to_f32() * 60.0)) }
+    a
+}
+priv fn plate_words(mut a: App) -> str needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    let set = ExportSet { kind: OUT_AI, paper: false }
+    let j = a.pens_begin(set)
+    while a.pens_step(mut j) {}
+    let o = std.bytes.Bytes.new()
+    for q in a.stroke_blocks(j, set, a.export_area(set), a.doc.w, a.doc.h) { o.push_bytes(inflated(q)) }
+    o.to_str() ?? ""
+}
+priv fn words_in(s: str, w: str) -> u64 { s.split(w).len() - 1 }
+
+priv fn near_share(k: u64, ink: f32) -> bool { std.f32.abs(share_of(Screen { kind: k, ink: ink }) - ink) < 0.05 }
+test "a swatch has as much ink as the grain asks for" {
+    assert near_share(0, 0.25)
+    assert near_share(0, 0.60)
+    assert near_share(0, 0.90)
+    assert near_share(1, 0.25)
+    assert near_share(1, 0.60)
+    assert near_share(1, 0.90)
+    assert near_share(2, 0.25)
+    assert near_share(2, 0.60)
+    assert near_share(2, 0.90)
+    assert near_share(3, 0.25)
+    assert near_share(3, 0.60)
+    assert near_share(3, 0.90)
+    assert near_share(4, 0.25)
+    assert near_share(4, 0.60)
+    assert near_share(4, 0.90)
+    assert near_share(7, 0.25)
+    assert near_share(7, 0.60)
+    assert near_share(7, 0.90)
+    // Squares and lines in rows, with the ones that reach in from outside.
+    let lines = Screen { kind: 9, ink: 0.4 }.pieces()
+    assert lines.1 && lines.0.len() == SCREEN_CELLS + 2
+}
+test "a swatch lies where the app shows its grain" {
+    let s = Screen { kind: 0, size: 1.6, run: 7 }
+    let to = Mat { a: 0.6, b: 0.8, c: -0.8, d: 0.6, e: 40.0, f: -15.0 }
+    let m = s.laid(to)
+    // A spot of the canvas, by way of the shader to the tile, and from the swatch back again.
+    let p = pt(321.0, 123.0)
+    let q = to.apply(p)
+    let z = 1.6 * 0.0047
+    let t = pt(q.x * z + frac_of(7.0 * 0.618034 + 0.13), q.y * z + frac_of(7.0 * 0.754878 + 0.29)).mul(SCREEN_WIDE)
+    assert m.apply(t).dist(p) < 0.05
+}
+test "what grain_code packed comes out again" {
+    let .Some(s) = screen_of(grain_code(1, 1.0, 5, 0.8).to_u64()) else { assert false }
+    assert s.kind == 0 && s.run == 5 && std.f32.abs(s.ink - 0.8) < 0.02 && std.f32.abs(s.size - 1.5) < 0.1
+    assert screen_of(0).is_none()
+    // Full ink hides nothing.
+    assert screen_of(grain_code(1, 1.0, 5, 1.0).to_u64()).is_none()
+}
+test "burnt grain is one mask over what was there, with one swatch, and fills stay fills" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = plate()
+        a.doc.layers[a.cur].grain = 1
+        a.doc.layers[a.cur].grain_ink = 0.9
+        assert a.burn_in()
+        let _ = a.add(ring_at(700.0))
+        let w = plate_words(mut a)
+        assert words_in(w, "%AI3_BeginPattern: (Riso grain") == 1
+        assert words_in(w, "(AI9_Mask)") == 1
+        assert words_in(w, "(Shape) ; (AI10_ArtUID)") == 6
+        // The last one was made afterwards: it lies past the mask.
+        assert words_in(w.split("(AI9_Mask)")[1], "(Shape) ; (AI10_ArtUID)") == 1
+    }
+}
+test "grain that is only switched on is there too, and two layers with the same share a swatch" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = plate()
+        a.doc.layers[a.cur].grain = 1
+        a.doc.layers[a.cur].grain_ink = 0.9
+        a.new_layer("Second")
+        let _ = a.add(ring_at(300.0))
+        a.doc.layers[a.cur].grain = 1
+        a.doc.layers[a.cur].grain_ink = 0.9
+        a.doc.layers[a.cur].grain_size = 2.0
+        let w = plate_words(mut a)
+        assert words_in(w, "(AI9_Mask)") == 2
+        assert words_in(w, "%AI3_BeginPattern:") == 1
+    }
+}

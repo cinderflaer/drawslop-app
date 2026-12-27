@@ -1,0 +1,63 @@
+namespace drawslop
+
+fn merged(shapes: Vec<Shape>) -> Vec<Vec<P>> needs { Host } {
+    let out: Vec<Vec<P>> = []
+    {
+        let a = App {}
+        a.doc = Doc { w: 400.0, h: 400.0 }
+        a.new_layer("Layer 1")
+        for s in shapes {
+            let i = a.alloc(s.clone())
+            a.doc.layers[0].items.push(i)
+            a.sel.push(i)
+        }
+        a.merge_begin()
+        let n: u64 = 0
+        while a.merge.on && n < 100000 {
+            a.merge_bit()
+            n += 1
+        }
+        assert !a.merge.on && a.doc.layers[0].items.len() == 1 && a.sel.len() == 1 && a.undo.len() == 1
+        out = rings(a.pool[a.sel[0]].sh, 0.03)
+    }
+    out
+}
+fn beam(y: f32) -> Shape { Shape { paths: [Path { a: [corner_at(pt(10.0, y)), corner_at(pt(200.0, y))] }], brush: Brush { size: 20.0, min_size: 1.0 } } }
+fn wipe_at(x: f32) -> Shape { Shape { paths: [Path { a: [corner_at(pt(x, 0.0)), corner_at(pt(x, 200.0))] }], brush: rubber(20.0) } }
+fn covers(rs: Vec<Vec<P>>, p: P) -> bool {
+    let odd = false
+    for r in rs { if inside(r, p) { odd = !odd } }
+    odd
+}
+test "uniting keeps what was rubbed out empty, but not what was painted over it later" {
+    provide { Host, std.sys.Host } {
+        let r = merged([beam(50.0), beam(60.0), wipe_at(100.0), beam(120.0)])
+        assert covers(r, pt(50.0, 55.0)) && covers(r, pt(150.0, 55.0))
+        assert !covers(r, pt(100.0, 55.0))
+        assert covers(r, pt(100.0, 120.0))
+    }
+}
+test "uniting can be cancelled and then nothing has changed" {
+    provide { Host, std.sys.Host } {
+        let a = App {}
+        a.doc = Doc { w: 400.0, h: 400.0 }
+        a.new_layer("Layer 1")
+        for s in [beam(50.0), beam(60.0)] {
+            let i = a.alloc(s.clone())
+            a.doc.layers[0].items.push(i)
+            a.sel.push(i)
+        }
+        a.merge_begin()
+        a.merge_bit()
+        assert a.merge_event(Ev { kind: 5, key: 27 }) && !a.merge.on
+        assert a.doc.layers[0].items.len() == 2 && a.undo.len() == 0
+    }
+}
+test "a pencil drawn lightly unites as thin as it was drawn" {
+    provide { Host, std.sys.Host } {
+        let b = Brush { size: 40.0, min_size: 1.0, mode: MODE_DAB, dab: Dab { ps: .Some(Ps { size: Ctl { c: 2, min: 0.0 } }) } }
+        let line = Shape { paths: [Path { a: [Anchor { f: 0.25, ..corner_at(pt(10.0, 50.0)) }, Anchor { f: 0.25, ..corner_at(pt(200.0, 50.0)) }] }], brush: b }
+        let r = merged([line.clone(), line.clone()])
+        assert covers(r, pt(100.0, 53.0)) && !covers(r, pt(100.0, 58.0))
+    }
+}

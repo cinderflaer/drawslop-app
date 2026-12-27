@@ -1,0 +1,125 @@
+/// A drawing that comes in bit by bit is the same as one that is read in one go.
+namespace drawslop
+
+/// Plays the other thread: does all there is for it.
+fn by_hand(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    while a.arrive.jobs.len() > 0 {
+        let j = a.arrive.jobs.remove(0) ?? break
+        a.took(do_job(move j))
+    }
+}
+pub test "a drawing that comes in in steps is the same drawing" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = "${test_room()}/arrive-test"
+        let _ = try std.sys.Fs.make_dir_all("$dir/Drawings")
+        let q = small_drawing()
+        for i in 0..30u64 { let _ = q.add(Shape { paths: [poly_path([pt(i.to_f32(), 0.0), pt(90.0, 40.0), pt(3.0, 50.0)])], fill: i % 3 == 0, brush: Brush { mode: i % 5 } }) }
+        let t = q.encode(true)
+        let to = "$dir/autosave.slop"
+        let _ = try std.sys.write_text(to, t)
+        let b = App { data: dir.clone() }
+        b.sync_dirty()
+        assert b.load_text(t)
+        let a = App { data: dir.clone() }
+        a.sync_dirty()
+        a.scribe.there = true
+        a.send_for(to)
+        // Closed again before anything came: what is on the disk stays as it is.
+        a.autosave()
+        assert ((try std.sys.Fs.read_text(to)).ok() ?? "") == t
+        by_hand(mut a)
+        assert a.arrive.on && a.arrive.shaped && a.doc.layers[0].items.len() == 0
+        a.arrive_step(1.0e9)
+        assert !a.arrive.on && a.opening && a.pool.len() == b.pool.len()
+        assert a.encode(true) == b.encode(true) && a.encode(true) == t
+        for i in 0..a.pool.len() {
+            assert a.pool[i].lo.x == b.pool[i].lo.x && a.pool[i].hi.y == b.pool[i].hi.y && a.pool[i].segs.len() == b.pool[i].segs.len() && a.pool[i].start == b.pool[i].start && a.pool[i].cap == b.pool[i].cap
+        }
+        // One that can't be read is kept, and the app goes on without.
+        let c = App { data: dir.clone() }
+        c.sync_dirty()
+        c.reset()
+        let _ = try std.sys.write_text(to, "{\"v\":1,\"doc\":{\"lay")
+        c.send_for(to)
+        by_hand(mut c)
+        c.arrive_step(1.0e9)
+        assert !c.arrive.on && ((try std.sys.Fs.read_text("$dir/Drawings/Unreadable.txt")).ok() ?? "").len() > 10
+    }
+}
+pub test "a drawing from the shelf comes in in steps, and the one that was open is kept" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = "${test_room()}/arrive-past"
+        let _ = try std.sys.Fs.make_dir_all("$dir/Drawings")
+        for n in ["Drawing 1", "Drawing 2"] { let _ = try std.sys.Fs.remove("$dir/Drawings/$n.slop") }
+        let q = small_drawing()
+        let t = q.encode(true)
+        let _ = try std.sys.write_text("$dir/Drawings/Flower.slop", t)
+        let _ = try std.sys.write_text("$dir/Drawings/Broken.slop", "{\"v\":1,\"doc\":{\"lay")
+        let a = App { data: dir.clone() }
+        a.sync_dirty()
+        a.reset()
+        let _ = a.add(Shape { paths: [poly_path([pt(1.0, 1.0), pt(5.0, 5.0)])] })
+        a.changed = true
+        let old = a.encode(true)
+        a.scribe.there = true
+        a.open_past("Flower")
+        assert a.arrive.on && a.kept_as == "Flower" && ((try std.sys.Fs.read_text("$dir/Drawings/Drawing 1.slop")).ok() ?? "") == old
+        by_hand(mut a)
+        a.arrive_step(1.0e9)
+        assert !a.arrive.on && a.kept_as == "Flower" && a.encode(true) == t && !a.stale()
+        // And another one right after it.
+        a.open_past("Drawing 1")
+        by_hand(mut a)
+        a.arrive_step(1.0e9)
+        assert !a.arrive.on && a.kept_as == "Drawing 1" && a.encode(true) == old
+        // One that can't be read leads back to the shelf, and is left alone.
+        a.open_past("Broken")
+        by_hand(mut a)
+        assert !a.arrive.on && a.home.on && a.kept_as.is_empty() && there("$dir/Drawings/Broken.slop") && there("$dir/Drawings/Drawing 1.slop")
+    }
+}
+pub test "going home writes the drawing on the other thread, whole, and says so when that fails" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let dir = "${test_room()}/arrive-home"
+        let _ = try std.sys.Fs.make_dir_all("$dir/Drawings")
+        let _ = try std.sys.Fs.remove("$dir/Drawings/Drawing 1.slop")
+        let a = App { data: dir.clone(), wall: 1700000000000000000 }
+        a.sync_dirty()
+        // Its paper lies in a file of its own, and has to come along.
+        assert a.load_text(small_drawing().encode(true)) && a.grains[0].far
+        a.kept_as = ""
+        a.changed = true
+        let want = a.encode(true)
+        a.scribe.there = true
+        a.go_home()
+        assert a.arrive.keeping && a.home.cards.len() == 1 && a.home.cards[0].name == "Drawing 1" && !there("$dir/Drawings/Drawing 1.slop")
+        by_hand(mut a)
+        assert !a.arrive.keeping && !a.stale() && a.kept_as == "Drawing 1" && a.home.cards.len() == 1
+        assert ((try std.sys.Fs.read_text("$dir/Drawings/Drawing 1.slop")).ok() ?? "") == want && want.len() > 3000
+        // No room on the disk, say: nothing is taken for kept.
+        a.leave_home()
+        a.kept_as = ""
+        a.changed = true
+        a.go_home()
+        a.arrive.jobs.clear()
+        a.took(.Kept { ok: false })
+        assert a.kept_as.is_empty() && a.stale() && a.toast.contains("Could not keep")
+    }
+}
+pub test "the strokes of a drawing that is still coming in are not taken for left over" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = App {}
+        a.sync_dirty()
+        a.reset()
+        // On no layer yet.
+        let i = a.alloc(Shape { paths: [poly_path([pt(1.0, 1.0), pt(50.0, 5.0)])] })
+        a.spent = 100000000
+        a.arrive.on = true
+        a.sweep()
+        assert !a.pool[i].bare && a.pool[i].cap > 0
+        // Otherwise they are, and their room is given away.
+        a.arrive.on = false
+        a.sweep()
+        assert a.pool[i].bare
+    }
+}

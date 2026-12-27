@@ -1,0 +1,32 @@
+/// Brushes in the colours of their artwork: holes stay open, ends come once, and the triangles cover what the outlines do.
+namespace drawslop
+
+fn oblong(x: f32, y: f32, w: f32, h: f32) -> Vec<P> { [pt(x, y), pt(x + w, y), pt(x + w, y + h), pt(x, y + h)] }
+test "a ring with two holes becomes triangles of the same area" {
+    let rs: Vec<Vec<P>> = [oblong(0.0, 0.0, 100.0, 60.0), oblong(10.0, 10.0, 20.0, 20.0), oblong(60.0, 20.0, 25.0, 30.0)]
+    let sum: f32 = 0.0
+    for r in opened(rs) {
+        let t = triangulate(r)
+        for i in 0..t.len() / 3 { sum += std.f32.abs(t[i * 3 + 1].sub(t[i * 3]).cross(t[i * 3 + 2].sub(t[i * 3]))) * 0.5 }
+    }
+    assert std.f32.abs(sum - (6000.0 - 400.0 - 750.0)) < 1.0
+}
+test "a pattern keeps its ends and repeats the middle" {
+    let v = spans(1000.0, 100.0, 0.25, 0.0)
+    assert v.len() == 21
+    assert v[0].x1 == 0.25 && v[0].len == 25.0
+    assert v[20].x0 == 0.75 && std.f32.abs(v[20].at + v[20].len - 1000.0) < 0.01
+    assert std.f32.abs(v[1].at - 25.0) < 0.01
+    // A stroke shorter than the artwork is only its two ends.
+    assert spans(30.0, 100.0, 0.25, 0.0).len() == 2
+    assert spans(300.0, 100.0, 0.0, 0.0).len() == 3
+}
+test "cutting a ring keeps the part between two lines" {
+    assert std.f32.abs(std.f32.abs(area(between(oblong(0.0, 0.0, 10.0, 4.0), 2.0, 5.0))) - 12.0) < 0.001
+    assert between(oblong(0.0, 0.0, 1.0, 4.0), 2.0, 5.0).len() < 3
+}
+test "older brushes have no colours of their own" {
+    let b = (try std.json.decode<Brush>("{}")).ok() ?? Brush { own: true }
+    assert !b.own && b.ends == 0.0
+    assert !has_own(Brush { own: true, tip: 7, mode: MODE_ART }, [])
+}

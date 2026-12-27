@@ -1,0 +1,26 @@
+namespace drawslop
+fn thick_dabs(size: f32, spacing: f32) -> App needs { Host } {
+    let a = sheet()
+    let b = Brush { size: size, mode: MODE_DAB, dab: Dab { main: Tip { tip: 1, size: 1.0, spacing: spacing, flow: 0.3 } } }
+    let _ = a.add(Shape { paths: [Path { a: [corner_at(pt(100.0, 100.0)), corner_at(pt(500.0, 160.0))] }], stroke: true, brush: b, sc: Col { a: 1.0 } })
+    a
+}
+test "only a large brush with its dabs far closer than anybody can see is looked at from further off" { provide { Host, std.sys.Host } {
+    assert thick_dabs(120.0, 0.01).heaped(0)
+    assert !thick_dabs(120.0, 0.25).heaped(0) && !thick_dabs(12.0, 0.01).heaped(0)
+    let a = thick_dabs(120.0, 0.01)
+    let b = thick_dabs(120.0, 0.25)
+    assert a.look_most(0) == HEAPED_LOOK && b.look_most(0) == PAPER_FINE
+    assert a.alike_part(0) < 0.2 && b.alike_part(0) == 0.7
+    // What tells its strength is as large as for any other stroke.
+    let u: Vec<Alone> = []
+    let v: Vec<Alone> = []
+    a.alone_asks(0, false, mut u)
+    b.alone_asks(0, false, mut v)
+    assert u.len() == 1 && v.len() == 1 && u[0].ask.k == v[0].ask.k
+    let p = a.own_ask(0, 3700)
+    let q = b.own_ask(0, 3700)
+    assert p.is_some() && q.is_some()
+    if p is .Some(e) { assert e.1.k <= HEAPED_LARGE }
+    if q is .Some(e) { assert e.1.k > HEAPED_LARGE }
+}}

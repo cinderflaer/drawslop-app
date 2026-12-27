@@ -1,0 +1,49 @@
+namespace drawslop
+
+/// Lowest and highest place of an outline once it is turned and laid over.
+priv fn tip_box(m: Mat) -> (P, P) {
+    let lo = pt(1.0e9, 1.0e9)
+    let hi = pt(-1.0e9, -1.0e9)
+    for p in round_ring() {
+        let q = m.apply(p)
+        lo = pt(fmin(lo.x, q.x), fmin(lo.y, q.y))
+        hi = pt(fmax(hi.x, q.x), fmax(hi.y, q.y))
+    }
+    (lo, hi)
+}
+test "the outline of the tip is as large as the brush, flat like its nib, and lies over with the pen" {
+    let r = tip_box(tip_shape(Brush { size: 40.0 }, 20.0, 0.3, Hold {}))
+    assert std.f32.abs(r.0.x + 20.0) < 0.1 && std.f32.abs(r.1.y - 20.0) < 0.1
+    let nib = tip_box(tip_shape(Brush { size: 40.0, round: 0.25 }, 20.0, 0.0, Hold {}))
+    assert std.f32.abs(nib.1.x - 20.0) < 0.1 && std.f32.abs(nib.1.y - 5.0) < 0.1
+    // The page is a quarter turned, and the nib with it.
+    let turned = tip_box(tip_shape(Brush { size: 40.0, round: 0.25 }, 20.0, 1.5707963, Hold {}))
+    assert std.f32.abs(turned.1.y - 20.0) < 0.1 && std.f32.abs(turned.1.x - 5.0) < 0.1
+    // A pencil on its side: from its point out to where the pen leans, as wide as the mark it draws.
+    let b = Brush { size: 40.0, lead: 0.5 }
+    let laid = tip_box(tip_shape(b, 20.0, 0.0, Hold { lean: pt(1.0, 0.0) }))
+    assert std.f32.abs(laid.0.x + 20.0) < 0.2 && std.f32.abs(laid.1.x - (40.0 * b.side(pt(1.0, 0.0)).long - 20.0)) < 0.5 && std.f32.abs(laid.1.y - 20.0) < 0.1
+}
+test "the outline of a tip follows its picture, not its box, and leaves specks out" {
+    let px: Vec<u8> = Vec.filled(100 * 100, 0)
+    for y in 0..100u64 { for x in 0..100u64 { if x >= 20 && x < 80 && y >= 40 && y < 60 { px[y * 100 + x] = 200 } } }
+    px[5 * 100 + 5] = 255
+    let r = edge_rings(px, 100, 100)
+    assert r.len() == 1
+    for p in r[0] { assert std.f32.abs(p.x) < 0.7 && std.f32.abs(p.y) < 0.3 }
+    assert r[0].len() > 8
+}
+test "the picker takes the colour of what lies there, bare paper too, nothing beside the page" {
+    provide { Host, std.sys.Host } {
+        let a = App {}
+        a.dpi = 1.0
+        a.tool = .Pick
+        a.drag = .Pick
+        a.doc.w = 100.0
+        a.doc.h = 100.0
+        a.doc.bg = Col { r: 1.0, g: 0.5, b: 0.0 }
+        let c = a.color_under(pt(50.0, 50.0)) ?? Col {}
+        assert c.r == 1.0 && c.g == 0.5
+        assert a.color_under(pt(150.0, 50.0)).is_none()
+    }
+}

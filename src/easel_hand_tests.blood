@@ -1,0 +1,54 @@
+/// How much an export does at once goes by how long the last bit took.
+namespace drawslop
+
+test "on a slow chip it is one at a time, on a fast one soon many" {
+    let h = Handful {}
+    // Every one takes 400 ms.
+    for _ in 0..6u64 { h.took(400.0 * h.n.to_f32()) }
+    assert h.n == 1
+    // Every one takes 50 ms: three fit.
+    for _ in 0..6u64 { h.took(50.0 * h.n.to_f32()) }
+    assert h.n == 3 || h.n == 2
+    // Next to nothing.
+    for _ in 0..9u64 { h.took(0.5) }
+    assert h.n == 40
+    // And down at once.
+    h.took(4000.0)
+    assert h.n <= 2
+}
+test "a picture painted bit by bit is never cut between the two tips of a stroke, nor between an area and what is kept in it" {
+    let a = GDraw { kind: 4, row: 8, x1: 10.0, y1: 10.0, ver: 3 }
+    let v: Vec<GDraw> = [a, GDraw { row: 10, ..a }, GDraw { kind: 4, row: 20, x0: 5.0, x1: 30.0, y1: 10.0, ver: 1 }, GDraw { kind: 8, x1: 50.0, y1: 50.0 }, GDraw { kind: 4, row: 30, x0: 7.0, x1: 20.0, y1: 9.0 }]
+    assert whole_at(v, 0) && !whole_at(v, 1) && whole_at(v, 2) && whole_at(v, 3) && !whole_at(v, 4) && whole_at(v, 5)
+}
+test "a picture painted bit by bit is not cut inside a row of lines, nor among strokes with one mask" {
+    let a = GDraw { kind: 4, x1: 10.0, y1: 10.0, more: 2 }
+    let v: Vec<GDraw> = [GDraw { kind: 8, x1: 50.0, y1: 50.0 }, a, GDraw { x0: 3.0, ..a }, GDraw { x0: 4.0, more: 0, ..a }, GDraw { kind: 2, x0: 5.0 }, GDraw { kind: 6, x0: 6.0 }, GDraw { kind: 4, x0: 7.0 }]
+    assert !whole_at(v, 1) && !whole_at(v, 2) && whole_at(v, 3) && whole_at(v, 4) && !whole_at(v, 5) && whole_at(v, 6)
+}
+test "a bit is several light strokes, and a heavy one is a bit by itself" {
+    let lo = pt(0.0, 0.0)
+    let hi = pt(100.0, 100.0)
+    // About ten million each, and one of a hundred.
+    let a = GDraw { kind: 4, count: 1, cost: 19500, x1: 100.0, y1: 100.0 }
+    let b = GDraw { cost: 195000, x0: 1.0, ..a }
+    let v: Vec<GDraw> = [a, GDraw { x0: 2.0, ..a }, b, GDraw { x0: 3.0, ..a }, GDraw { x0: 4.0, ..a }, GDraw { x0: 5.0, ..a }, GDraw { x0: 6.0, ..a }]
+    let ends: Vec<u64> = []
+    let at: u64 = 0
+    while at < v.len() {
+        at = bit_end(v, at, lo, hi, 1.0)
+        ends.push(at)
+    }
+    assert ends[0] == 2 && ends[1] == 3 && ends[ends.len() - 1] == 7
+}
+test "a smudge counts for more than the paint it covers" {
+    let a = GDraw { kind: 4, count: 100, cost: 10, x1: 10.0, y1: 10.0 }
+    assert work_of([a], pt(0.0, 0.0), pt(10.0, 10.0), 2.0) == 42880.0 && work_of([GDraw { kind: 7, ..a }], pt(0.0, 0.0), pt(10.0, 10.0), 2.0) > 400000.0
+}
+test "a stroke outside the picture does not count, one that is partly in it counts with all its paint, and a large empty ground counts too" {
+    let a = GDraw { kind: 4, count: 100, cost: 1000, x1: 1000.0, y1: 1000.0 }
+    let all = work_of([a], pt(0.0, 0.0), pt(1000.0, 1000.0), 1.0)
+    let half = work_of([a], pt(0.0, 0.0), pt(500.0, 1000.0), 1.0)
+    assert all == 1534000.0 && half == 1034000.0
+    assert work_of([a], pt(2000.0, 0.0), pt(3000.0, 1000.0), 1.0) == 0.0
+}

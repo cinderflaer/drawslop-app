@@ -1,0 +1,32 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	objectVersion = 56;
+	objects = {
+		A00000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = host_ios.mm; sourceTree = "<group>"; };
+		A00000000000000000000002 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		A00000000000000000000003 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = Drawslop.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A00000000000000000000004 = {isa = PBXFileReference; lastKnownFileType = image.png; path = "Icon~ipad.png"; sourceTree = "<group>"; };
+		A00000000000000000000005 = {isa = PBXFileReference; lastKnownFileType = image.png; path = "Icon@2x~ipad.png"; sourceTree = "<group>"; };
+		A00000000000000000000006 = {isa = PBXFileReference; lastKnownFileType = image.png; path = "Icon-83.5@2x~ipad.png"; sourceTree = "<group>"; };
+		B00000000000000000000001 = {isa = PBXBuildFile; fileRef = A00000000000000000000001; };
+		B00000000000000000000004 = {isa = PBXBuildFile; fileRef = A00000000000000000000004; };
+		B00000000000000000000005 = {isa = PBXBuildFile; fileRef = A00000000000000000000005; };
+		B00000000000000000000006 = {isa = PBXBuildFile; fileRef = A00000000000000000000006; };
+		C00000000000000000000001 = {isa = PBXGroup; children = (A00000000000000000000001, A00000000000000000000002, A00000000000000000000004, A00000000000000000000005, A00000000000000000000006, C00000000000000000000002, ); sourceTree = "<group>"; };
+		C00000000000000000000002 = {isa = PBXGroup; children = (A00000000000000000000003, ); name = Products; sourceTree = "<group>"; };
+		D00000000000000000000001 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (B00000000000000000000001, ); runOnlyForDeploymentPostprocessing = 0; };
+		D00000000000000000000002 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (B00000000000000000000004, B00000000000000000000005, B00000000000000000000006, ); runOnlyForDeploymentPostprocessing = 0; };
+		E00000000000000000000001 = {isa = PBXNativeTarget; buildConfigurationList = F00000000000000000000001; buildPhases = (D00000000000000000000001, D00000000000000000000002, ); buildRules = (); dependencies = (); name = Drawslop; productName = Drawslop; productReference = A00000000000000000000003; productType = "com.apple.product-type.application"; };
+		E00000000000000000000002 = {isa = PBXProject; attributes = {LastUpgradeCheck = 2700; }; buildConfigurationList = F00000000000000000000002; compatibilityVersion = "Xcode 14.0"; developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en, Base, ); mainGroup = C00000000000000000000001; productRefGroup = C00000000000000000000002; projectDirPath = ""; projectRoot = ""; targets = (E00000000000000000000001, ); };
+		F00000000000000000000001 = {isa = XCConfigurationList; buildConfigurations = (F00000000000000000000003, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		F00000000000000000000002 = {isa = XCConfigurationList; buildConfigurations = (F00000000000000000000004, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		F00000000000000000000003 = {isa = XCBuildConfiguration; name = Release; buildSettings = {
+			DRAWSLOP_OUT = ios; "DRAWSLOP_OUT[sdk=iphonesimulator*]" = "ios-sim"; PRODUCT_NAME = Drawslop; PRODUCT_BUNDLE_IDENTIFIER = "app.drawslop.ipad"; INFOPLIST_FILE = Info.plist; GENERATE_INFOPLIST_FILE = NO;
+			CODE_SIGN_STYLE = Automatic; TARGETED_DEVICE_FAMILY = 2; CLANG_CXX_LANGUAGE_STANDARD = "c++20"; CLANG_ENABLE_OBJC_ARC = YES; GCC_OPTIMIZATION_LEVEL = 2; DEAD_CODE_STRIPPING = YES;
+			OTHER_LDFLAGS = ("$(SRCROOT)/../../target/$(DRAWSLOP_OUT)/libdrawslop.a", "-framework", UIKit, "-framework", Metal, "-framework", QuartzCore, "-framework", CoreText, "-framework", ImageIO, "-framework", CoreGraphics, "-framework", Foundation, "-framework", UniformTypeIdentifiers, "-framework", PhotosUI, );
+		}; };
+		F00000000000000000000004 = {isa = XCBuildConfiguration; name = Release; buildSettings = {SDKROOT = iphoneos; ARCHS = arm64; IPHONEOS_DEPLOYMENT_TARGET = 17.0; }; };
+	};
+	rootObject = E00000000000000000000002;
+}

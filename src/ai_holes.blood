@@ -1,0 +1,257 @@
+/// Slits in artwork that was made from a stroke. It is laid straight and bent back along the line; where passes lie side by side or the line turns, the
+/// least that is off opens a gap between them. Those are found by laying the artwork down here first.
+namespace drawslop
+
+/// Spots of the canvas that are painted in the app and open in the artwork, a little wider than they are. share: how much of the painted canvas that is.
+pub struct Holes { w: u64 = 0, h: u64 = 0, lo: P = P {}, k: f32 = 1.0, on: Vec<bool> = [], share: f32 = 0.0 }
+fn Holes.at(o: Holes, p: P) -> bool {
+    if o.w == 0 { return false }
+    let x = (p.x - o.lo.x) * o.k
+    let y = (p.y - o.lo.y) * o.k
+    x >= 0.0 && y >= 0.0 && x < o.w.to_f32() && y < o.h.to_f32() && o.on[y.to_u64() * o.w + x.to_u64()]
+}
+/// painted: how strong the paint is in every pixel of `got`, without the grain of its paper. Those found before stay: closing one must not open another.
+pub fn holes_in(painted: Vec<u8>, got: Seen, before: Holes) -> Holes {
+    let o = Holes { w: got.w, h: got.h, lo: got.lo, k: got.k, on: Vec.filled(got.w * got.h, false) }
+    if painted.len() != got.w * got.h { return o }
+    let top: u8 = 0
+    for e in painted { if e > top { top = e } }
+    let least = fmax(top.to_f32() * 0.3, 12.0)
+    let open: f32 = 0.0
+    let all: f32 = 0.0
+    let wide = fmax(std.f32.round(2.0 * got.k), 1.0).to_u64()
+    for y in 0..got.h { for x in 0..got.w {
+        let i = y * got.w + x
+        if before.w == got.w && before.h == got.h && before.on[i] { o.on[i] = true }
+        if painted[i].to_f32() < least { continue }
+        all += 1.0
+        // The very rim is where a pixel is rounded one way or the other, not a slit.
+        if x == 0 || y == 0 || x + 1 == got.w || y + 1 == got.h { continue }
+        // Open is what has next to nothing where there should be a good deal. Hardly any is, so that is asked first.
+        if got.a[i].to_f32() > painted[i].to_f32() * 0.35 { continue }
+        let rim = false
+        for v in (y - 1)..=(y + 1) { for u in (x - 1)..=(x + 1) { if painted[v * got.w + u].to_f32() < least { rim = true } } }
+        if rim { continue }
+        open += 1.0
+        for v in (if y > wide { y - wide } else { 0 })..=(if y + wide < got.h { y + wide } else { got.h - 1 }) { for u in (if x > wide { x - wide } else { 0 })..=(if x + wide < got.w { x + wide } else { got.w - 1 }) { o.on[v * got.w + u] = true } }
+    } }
+    o.share = open / fmax(all, 1.0)
+    o
+}
+/// What artwork is meant to have in every pixel of `z`: the paint `m` of the stroke laid straight, `u`, where the nearest part of its line `r` has it. A gap
+/// between two bristles is meant; one between two passes is not.
+/// n: which part of that line is nearest to every pixel of it.
+fn meant_paint(n: Near, u: Shot, m: Vec<u8>, r: Vec<R>, z: Seen) -> Vec<u8> {
+    let len = r[r.len() - 1].s
+    // Places on the line, one after another, so that each is found in one go.
+    let spots: Vec<R> = []
+    let step = len / fmax((n.v.len() - 1).to_f32(), 1.0)
+    let at: u64 = 0
+    for i in 0..n.v.len() { spots.push(along(r, i.to_f32() * step, mut at)) }
+    let out: Vec<u8> = []
+    for y in 0..z.h { for x in 0..z.w {
+        let id = n.id[y * z.w + x]
+        if id == 4294967295 {
+            out.push(0)
+            continue
+        }
+        let i = id.to_u64()
+        let e = spots[i]
+        let d = pt(z.lo.x + (x.to_f32() + 0.5) / z.k, z.lo.y + (y.to_f32() + 0.5) / z.k).sub(e.p)
+        // Past both ends it goes on straight.
+        let ends = i == 0 || i + 1 == n.v.len()
+        let past = if ends { d.dot(e.d) } else { 0.0 }
+        // In a sharp turn no place on the line looks straight at it: how far off it is counts, not how far to the side.
+        let side = d.dot(e.d.perp())
+        if !ends { side = d.len() * (if side < 0.0 { -1.0 } else { 1.0 }) }
+        let a = (i.to_f32() * step + past - u.x) * u.k
+        let b = (side - u.y) * u.k
+        out.push(if a < 0.0 || b < 0.0 || a >= u.w.to_f32() || b >= u.h.to_f32() { 0 } else { m[b.to_u64() * u.w + a.to_u64()] })
+    } }
+    out
+}
+/// Where a line turns within the width of its stroke: from where to where, and to which side its outside lies.
+struct Fold { from: f32 = 0.0, to: f32 = 0.0, out: f32 = 1.0 }
+/// `half`: how wide the paint is to one side.
+fn folds_of(r: Vec<R>, half: f32) -> Vec<Fold> {
+    let v: Vec<Fold> = []
+    // Parts of a turn that is sharper than a circle of two thirds of that; one right after another is the same turn.
+    let from: f32 = 0.0
+    let to: f32 = -1.0
+    let turn: f32 = 0.0
+    for i in 1..=r.len() {
+        let past = i == r.len()
+        let e: f32 = 0.0
+        let sharp = false
+        if !past {
+            e = if r[i].d.len() > 0.5 && r[i - 1].d.len() > 0.5 { std.f32.atan2(r[i - 1].d.cross(r[i].d), r[i - 1].d.dot(r[i].d)) } else { 0.0 }
+            sharp = std.f32.abs(e) * half > fmax(r[i].s - r[i - 1].s, 0.0001) * 1.5
+        }
+        let open = to >= 0.0
+        if open && (past || r[i - 1].s - to > half * 0.35 || sharp && e * turn < 0.0 && std.f32.abs(turn) > 0.5) {
+            if std.f32.abs(turn) > 0.5 { v.push(Fold { from: from, to: to, out: if turn > 0.0 { -1.0 } else { 1.0 } }) }
+            open = false
+            to = -1.0
+        }
+        if sharp {
+            if !open {
+                from = r[i - 1].s
+                turn = 0.0
+            }
+            turn += e
+            to = r[i].s
+        }
+    }
+    v
+}
+/// The same outline, running the other way round when `up` says so.
+fn run_like(q: Path, up: bool) -> Path {
+    let ring: Vec<P> = []
+    for c in q.a { ring.push(c.p) }
+    if (area(ring) > 0.0) == up { return q.clone() }
+    let back: Vec<P> = []
+    for i in 0..ring.len() { back.push(ring[ring.len() - 1 - i]) }
+    poly_path(back)
+}
+/// Which way round most of these outlines run. Where two of one object overlap they have to run the same way, or they cancel each other.
+fn runs_up(v: Vec<Path>) -> bool {
+    let sum: f32 = 0.0
+    for q in v {
+        let ring: Vec<P> = []
+        for c in q.a { ring.push(c.p) }
+        sum += area(ring)
+    }
+    sum > 0.0
+}
+/// How far the paint is at least this strong (0 to 255) outside a turn, at place `e` of its line.
+fn Weave.reach_out(o: Weave, e: R, out: f32, half: f32, least: f32) -> f32 {
+    let step = 1.0 / fmax(o.k, 0.01)
+    let far: f32 = 0.0
+    let gap: f32 = 0.0
+    let d: f32 = 0.0
+    while d < half * 1.4 && gap < 2.5 {
+        d += step
+        let q = e.p.add(e.d.perp().mul(out * d))
+        let x = (q.x - o.lo.x) * o.k
+        let y = (q.y - o.lo.y) * o.k
+        let v: f32 = if x < 0.0 || y < 0.0 || x >= o.w.to_f32() || y >= o.h.to_f32() { 0.0 } else { o.even[y.to_u64() * o.w + x.to_u64()].to_f32() }
+        if v < least { gap += step } else {
+            gap = 0.0
+            far = d
+        }
+    }
+    far
+}
+const FOLD_STEPS: u64 = 14
+/// The same in a scribble of so many turns that they would take the points of the paint: half a round in six steps is 3 parts in a hundred off.
+const FOLD_FEW: u64 = 6
+/// Place `i` of `n` of a turn; it begins and ends a little on the straight line on both sides, so that no seam shows.
+fn Fold.place(f: Fold, r: Vec<R>, half: f32, i: u64, n: u64, mut at: u64) -> R { along(r, mixf(fmax(f.from - half * 0.15, 0.0), fmin(f.to + half * 0.15, r[r.len() - 1].s), i.to_f32() / n.to_f32()), mut at) }
+/// The turns that can have an outline of their own. Not where the line trembles within its turn: an outline that goes back over itself would cut away what
+/// it lies on.
+fn Weave.clean_folds(o: Weave, r: Vec<R>, half: f32) -> Vec<Fold> {
+    let out: Vec<Fold> = []
+    let top: u8 = 0
+    for e in o.even { if e > top { top = e } }
+    for f in folds_of(r, half) {
+        let at: u64 = 0
+        let back = false
+        let last: Option<(P, P)> = .None
+        for i in 0..=FOLD_STEPS {
+            let e = f.place(r, half, i, FOLD_STEPS, mut at)
+            // As wide as the stroke is, and as far as the paint goes: both only ever get on.
+            let rim = e.p.add(e.d.perp().mul(f.out * fmax(o.reach_out(e, f.out, half, top.to_f32() * 0.4), half)))
+            if last is .Some(q) { if rim.sub(q.0).dot(e.d.add(q.1)) < 0.0 { back = true } }
+            last = .Some((rim, e.d))
+        }
+        if !back { out.push(f.clone()) }
+    }
+    out
+}
+/// The outside of a turn as an outline of its own, in the measures of artwork that is as long as the line: at every step of the turn as far as the paint is
+/// at least this strong there. Laid straight a turn is a few pixels, and each of them a wedge of the round it makes.
+fn Weave.fold_cap(o: Weave, r: Vec<R>, half: f32, f: Fold, least: f32, steps: u64) -> Option<Path> {
+    let at: u64 = 0
+    let first = f.place(r, half, 0, steps, mut at)
+    let ring: Vec<P> = [pt(first.s, 0.0)]
+    let most: f32 = 0.0
+    let s: f32 = 0.0
+    for i in 0..=steps {
+        let e = f.place(r, half, i, steps, mut at)
+        let far = o.reach_out(e, f.out, half, least)
+        most = fmax(most, far)
+        s = e.s
+        ring.push(pt(s, f.out * far))
+    }
+    ring.push(pt(s, 0.0))
+    if most > 0.5 { .Some(poly_path(ring)) } else { .None }
+}
+/// Takes the outside of these turns out of paint that lies straight: their own outlines are there instead, and a few pixels of it would fan out past them.
+fn clear_folds(mut m: Vec<u8>, u: Shot, v: Vec<Fold>) {
+    for f in v {
+        let a = clampf((f.from - u.x) * u.k, 0.0, u.w.to_f32()).to_u64()
+        let b = clampf(std.f32.ceil((f.to - u.x) * u.k), 0.0, u.w.to_f32()).to_u64()
+        for y in 0..u.h {
+            if (u.y + (y.to_f32() + 0.5) / u.k) * f.out < 2.5 { continue }
+            for x in a..b { m[y * u.w + x] = 0 }
+        }
+    }
+}
+/// Paint that is even by itself, without paper: the same as a stroke whose paper was taken out. .None when it has specks or bristles, whose holes belong.
+fn even_weave(z: Shot) -> Option<Weave> {
+    let a = alpha_of(z)
+    let top: u8 = 0
+    for e in a { if e > top { top = e } }
+    let least = fmax(top.to_f32() * 0.35, 8.0)
+    // Spots with little paint between two with a good deal, across or up and down: specks and gaps between bristles. The rim is none.
+    let far: u64 = fmax(std.f32.round(6.0 * z.k), 3.0).to_u64()
+    // How near the last good deal of paint is, coming from each side: nothing when that is too far off, or for that paint itself. Down and up the picture
+    // all columns go along together, sixteen at a time.
+    let bare: Vec<u8> = []
+    for e in a { bare.push(if e.to_f32() >= least { 0 } else { 255 }) }
+    let past: u8 = (far + 1).to_u8()
+    let near: Vec<u8> = Vec.filled(a.len(), 0)
+    let one: Vec<u8> = Vec.filled(z.w, 0)
+    for y in 0..z.h {
+        let row = y * z.w
+        let since = past
+        for x in 0..z.w {
+            since = if bare[row + x] == 0 { 0 } else { if since < past { since + 1 } else { past } }
+            one[x] = if bare[row + x] == 0 { 0 } else { past - since }
+        }
+        since = past
+        for k in 0..z.w {
+            let x = z.w - 1 - k
+            since = if bare[row + x] == 0 { 0 } else { if since < past { since + 1 } else { past } }
+            if bare[row + x] != 0 && since < past && one[x] > 0 { near[row + x] = 1 }
+        }
+    }
+    let down: Vec<u8> = Vec.filled(a.len(), 0)
+    for way in 0..2u64 {
+        let since: Vec<u8> = Vec.filled(z.w, past)
+        for k in 0..z.h {
+            let row = (if way == 0 { k } else { z.h - 1 - k }) * z.w
+            let x: u64 = 0
+            while x + 16 <= z.w {
+                let b = std.simd.u8x16.load_slice(bare, row + x)
+                let s = std.simd.u8x16.load_slice(since, x).sat_add(std.simd.u8x16.splat(1)).min(b).min(std.simd.u8x16.splat(past))
+                s.store_slice(mut since, x)
+                let v = std.simd.u8x16.splat(past).sat_sub(s).min(b)
+                if way == 0 { v.store_slice(mut down, row + x) } else { v.min(std.simd.u8x16.load_slice(down, row + x)).max(std.simd.u8x16.load_slice(near, row + x)).store_slice(mut near, row + x) }
+                x += 16
+            }
+            while x < z.w {
+                let b = bare[row + x]
+                since[x] = if b == 0 { 0 } else { if since[x] < past { since[x] + 1 } else { past } }
+                let v = if b == 0 { 0 } else { past - since[x] }
+                if way == 0 { down[row + x] = v } else { if v > 0 && down[row + x] > 0 { near[row + x] = 1 } }
+                x += 1
+            }
+        }
+    }
+    let open: f32 = 0.0
+    let all: f32 = 0.0
+    for i in 0..a.len() { if bare[i] == 0 { all += 1.0 } else { if near[i] > 0 { open += 1.0 } } }
+    if all < 20.0 || open > all * 0.04 { return .None }
+    .Some(Weave { w: z.w, h: z.h, lo: pt(z.x, z.y), k: z.k, even: move a })
+}

@@ -1,0 +1,137 @@
+namespace drawslop
+
+priv fn trim_desk() -> App needs { Host } {
+    let a = App {}
+    a.presets = presets()
+    a.brush = a.presets[0].b
+    a.w = 1200.0
+    a.h = 800.0
+    a.font = Vec.filled(380, Glyph {})
+    Host.glyphs(mut a.font)
+    a.sync_dirty()
+    a.reset()
+    a.fit_view()
+    a
+}
+priv fn rod(u: P, v: P, size: f32) -> Shape { Shape { paths: [Path { a: [corner_at(u), corner_at(v)] }], brush: Brush { size: size, min_size: 1.0 } } }
+priv fn blot(x: f32, y: f32, s: f32) -> Shape { Shape { paths: [poly_path([pt(x, y), pt(x + s, y), pt(x + s, y + s), pt(x, y + s)])], fill: true, stroke: false } }
+priv fn slice_at(mut a: App, u: P, v: P) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    a.sync_circle()
+    for i in 0..=10u64 {
+        let p = a.screen(u.mix(v, i.to_f32() / 10.0))
+        let _ = a.event(Ev { kind: if i == 0 { 1 } else { 2 }, x: p.x, y: p.y, p: 0.5, dev: 1, id: 7 })
+    }
+    let p = a.screen(v)
+    let _ = a.event(Ev { kind: 3, x: p.x, y: p.y, dev: 1, id: 7 })
+}
+priv fn tap_circle(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    let c = a.circle_at()
+    let _ = a.event(Ev { kind: 1, dev: 2, id: 3, x: c.x, y: c.y })
+    a.now += 60.0
+    let _ = a.event(Ev { kind: 3, dev: 2, id: 3, x: c.x, y: c.y })
+    a.now += 120.0
+}
+test "double tap on the circle trims, one tap goes back, and a single tap still locks the eraser" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = trim_desk()
+        a.now = 5000.0
+        let _ = a.add(rod(pt(100.0, 500.0), pt(1100.0, 500.0), 8.0))
+        let _ = a.add(rod(pt(300.0, 200.0), pt(300.0, 800.0), 8.0))
+        a.build_ui()
+        tap_circle(mut a)
+        assert a.circ_lock && a.circle && !a.trimming()
+        tap_circle(mut a)
+        assert !a.circ_lock && !a.circle && a.trimming() && a.tool == .Brush
+        slice_at(mut a, pt(200.0, 450.0), pt(200.0, 550.0))
+        assert a.trimming() && a.doc.layers[0].items.len() == 2 && !a.lent
+        assert std.f32.abs(a.pool[a.doc.layers[0].items[0]].sh.paths[0].a[0].p.x - 300.0) < 0.1
+        a.now += 2000.0
+        tap_circle(mut a)
+        assert !a.trimming() && !a.circ_lock
+        tap_circle(mut a)
+        assert !a.trimming() && !a.circ_lock
+        a.now += 2000.0
+        tap_circle(mut a)
+        assert a.circ_lock
+        a.now += 2000.0
+        tap_circle(mut a)
+        assert !a.circ_lock && !a.trimming()
+        // The key does the same, from any tool; another tool lets go of it.
+        a.tool = .Select
+        let _ = a.event(Ev { kind: 5, key: 84 })
+        assert a.trimming()
+        a.tool = .Select
+        a.sync_circle()
+        a.tool = .Brush
+        a.sync_circle()
+        assert !a.trimming()
+    }
+}
+test "one swipe through many tails is one step, and lines that rest on another leave no crumbs" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = trim_desk()
+        for i in 0..8u64 { let _ = a.add(rod(pt(200.0, 200.0 + i.to_f32() * 100.0), pt(900.0, 200.0 + i.to_f32() * 100.0), 10.0)) }
+        let _ = a.add(rod(pt(300.0, 100.0), pt(300.0, 1000.0), 10.0))
+        a.tool = .Cut
+        let n = a.undo.len()
+        slice_at(mut a, pt(250.0, 120.0), pt(250.0, 980.0))
+        assert a.undo.len() == n + 1 && a.doc.layers[0].items.len() == 9
+        // The tails are gone; the rest starts at the crossing, and so does the next cut.
+        slice_at(mut a, pt(600.0, 120.0), pt(600.0, 980.0))
+        assert a.undo.len() == n + 2 && a.doc.layers[0].items.len() == 1
+        a.do_undo()
+        a.do_undo()
+        assert a.doc.layers[0].items.len() == 9
+    }
+}
+test "a swipe just past a short tail takes it, and a wide line stops where a thin one covers its end" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = trim_desk()
+        let _ = a.add(rod(pt(290.0, 500.0), pt(900.0, 500.0), 30.0))
+        let _ = a.add(rod(pt(300.0, 300.0), pt(300.0, 700.0), 6.0))
+        a.tool = .Cut
+        slice_at(mut a, pt(288.0, 450.0), pt(288.0, 550.0))
+        let id = a.doc.layers[0].items[0]
+        // Half its width is 15 and the thin line reaches 3 to each side: the round end stays behind it.
+        assert std.f32.abs(a.pool[id].sh.paths[0].a[0].p.x - 312.0) < 0.2
+        assert a.pool[id].lo.x > 296.9
+    }
+}
+test "a line that crosses itself loses its loop or its tail" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = trim_desk()
+        let q = Path { a: [corner_at(pt(200.0, 500.0)), corner_at(pt(700.0, 500.0)), corner_at(pt(700.0, 200.0)), corner_at(pt(400.0, 200.0)), corner_at(pt(400.0, 600.0))] }
+        let _ = a.add(Shape { paths: [move q], brush: Brush { size: 6.0, min_size: 1.0 } })
+        a.tool = .Cut
+        slice_at(mut a, pt(350.0, 560.0), pt(450.0, 560.0))
+        assert a.doc.layers[0].items.len() == 1
+        let e = a.pool[a.doc.layers[0].items[0]].sh.paths[0].clone()
+        assert e.a[e.a.len() - 1].p.dist(pt(400.0, 500.0)) < 0.1
+        slice_at(mut a, pt(650.0, 350.0), pt(750.0, 350.0))
+        assert a.doc.layers[0].items.len() == 1 && a.pool[a.doc.layers[0].items[0]].hi.x < 410.0
+    }
+}
+test "a swipe takes a fill only when it meets no line, and the Fill tool can take one away" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = trim_desk()
+        let _ = a.add(blot(300.0, 300.0, 400.0))
+        let _ = a.add(rod(pt(200.0, 500.0), pt(800.0, 500.0), 8.0))
+        let _ = a.add(rod(pt(250.0, 200.0), pt(250.0, 800.0), 8.0))
+        a.tool = .Cut
+        slice_at(mut a, pt(500.0, 450.0), pt(500.0, 550.0))
+        // The line crossed there ends the piece, not the borders of the colour.
+        assert a.doc.layers[0].items.len() == 3 && a.pool[a.doc.layers[0].items[0]].sh.fill
+        slice_at(mut a, pt(400.0, 600.0), pt(600.0, 650.0))
+        assert a.doc.layers[0].items.len() == 2 && a.toast == "Fill taken away"
+        a.do_undo()
+        a.tool = .Fill
+        a.fill_off = true
+        slice_at(mut a, pt(400.0, 600.0), pt(400.0, 600.0))
+        assert a.doc.layers[0].items.len() == 2
+        // An outline with a colour of its own keeps its line.
+        let _ = a.add(Shape { paths: [ellipse_path(pt(1200.0, 500.0), 100.0, 100.0)], fill: true, brush: Brush { size: 8.0 } })
+        slice_at(mut a, pt(1200.0, 500.0), pt(1200.0, 500.0))
+        let id = a.doc.layers[0].items[2]
+        assert !a.pool[id].sh.fill && a.pool[id].sh.stroke
+    }
+}

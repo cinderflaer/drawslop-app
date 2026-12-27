@@ -1,0 +1,718 @@
+/// Everything that leaves the app: one sheet to choose in, and the work behind it.
+namespace drawslop
+
+pub const OUT_PNG: u64 = 0
+pub const OUT_JPG: u64 = 1
+pub const OUT_SVG: u64 = 2
+pub const OUT_PDF: u64 = 3
+pub const OUT_AI: u64 = 4
+pub const OUT_SLOP: u64 = 5
+/// What is exported and how. area: 0 the canvas, 1 what is painted, 2 the selection. how: see DETAILS. page: see PAGES. one: only the layer in use.
+/// hidden: hidden layers go along, switched off. both: an Illustrator file other apps can open too. strokes: Illustrator gets every stroke as a live line
+/// with a brush, see ai_strokes.blood, or else the exact look; twin: with those, other apps still see the exact look. look: see LOOK_QUICK.
+@derive(Copy, std.Json)
+pub struct ExportSet { kind: u64 = 0, scale: f32 = 1.0, dpi: u64 = 300, quality: f32 = 0.9, area: u64 = 0, one: bool = false, paper: bool = true, sheet: bool = true, how: u64 = 1, page: u64 = 0, hidden: bool = false, both: bool = true, more: bool = false, strokes: bool = true, twin: bool = false, look: u64 = 0 }
+/// How much work goes into live strokes. LOOK_AUTO: nobody chose yet, so quick on a tablet and the best on a computer. Quick: every stroke has the
+/// artwork of its brush. Best: strokes that look better with artwork of their own get that, which takes several times as long.
+pub const LOOK_AUTO: u64 = 0
+pub const LOOK_QUICK: u64 = 1
+pub const LOOK_BEST: u64 = 2
+const OUT_NAMES: [str; 6] = ["PNG", "JPG", "SVG", "PDF", "Illustrator", "Drawslop"]
+const OUT_ENDS: [str; 6] = ["png", "jpg", "svg", "pdf", "ai", "slop"]
+const OUT_ASKS: [u32; 6] = [3, 9, 2, 8, 10, 0]
+const OUT_SAYS: [str; 12] = [
+    "A picture that looks exactly like this.", "For sharing, web and chat."
+    "A small picture without see-through parts.", "For mail, web and print shops."
+    "Shapes, for web and other drawing apps.", "Soft blends can show steps."
+    "Shapes only, sharp at any size.", "For print, and to send a finished drawing."
+    "Layers with their names, to go on with", "in Illustrator."
+    "The drawing itself, to go on with on another iPad", "or Windows PC. Brushes and photos travel along."
+]
+const PAGES: [str; 5] = ["As drawn", "A5", "A4", "A3", "Letter"]
+const PAGE_W: [f32; 5] = [0.0, 419.53, 595.28, 841.89, 612.0]
+const PAGE_H: [f32; 5] = [0.0, 595.28, 841.89, 1190.55, 792.0]
+const DPIS: [u64; 4] = [72, 150, 300, 600]
+const LONGS: [u64; 4] = [1080, 1920, 3000, 4096]
+/// The longest side a picture may have: more does not fit on the graphics card of every iPad.
+pub const OUT_MOST: f32 = 8192.0
+
+pub fn App.keep_export(a: App) needs { std.sys.Fs } { if !a.data.is_empty() { let _ = try std.sys.Fs.write_atomic("${a.data}/export.json", std.json.encode(a.out)) } }
+pub fn App.load_export(mut a: App) needs { std.sys.Fs } {
+    if (try std.sys.Fs.read_text("${a.data}/export.json")).ok() is .Some(t) { if (try std.json.decode<ExportSet>(t)).ok() is .Some(s) { a.out = ExportSet { kind: if s.kind > OUT_SLOP { 0 } else { s.kind }, page: if s.page > 4 { 0 } else { s.page }, how: if s.how > 3 { 1 } else { s.how }, look: if s.look > LOOK_BEST { LOOK_AUTO } else { s.look }, area: 0, one: false, more: false, ..s } } }
+}
+/// The part of the canvas that is exported, in whole units and never outside the canvas.
+pub fn App.export_area(a: App, s: ExportSet) -> Zone {
+    let all = Zone { x: a.doc.x, y: a.doc.y, w: std.f32.floor(a.doc.w), h: std.f32.floor(a.doc.h) }
+    if s.area == 0 { return all }
+    let lo = pt(1.0e9, 1.0e9)
+    let hi = pt(-1.0e9, -1.0e9)
+    let base = a.doc.layers.len()
+    for l in 0..a.doc.layers.len() {
+        if !a.doc.layers[l].clip { base = l }
+        if s.area == 1 && !(if s.one { l == a.cur } else { a.leaves(l, base) }) { continue }
+        for i in a.doc.layers[l].items {
+            if s.area == 2 && !a.sel.contains(i) || a.pool[i].sh.wipe { continue }
+            if a.pool[i].hi.x <= a.pool[i].lo.x || a.pool[i].hi.y <= a.pool[i].lo.y { continue }
+            lo = pt(fmin(lo.x, a.pool[i].lo.x), fmin(lo.y, a.pool[i].lo.y))
+            hi = pt(fmax(hi.x, a.pool[i].hi.x), fmax(hi.y, a.pool[i].hi.y))
+        }
+    }
+    let x = clampf(std.f32.floor(lo.x), all.x, all.x + all.w)
+    let y = clampf(std.f32.floor(lo.y), all.y, all.y + all.h)
+    let z = Zone { x: x, y: y, w: clampf(std.f32.ceil(hi.x), all.x, all.x + all.w) - x, h: clampf(std.f32.ceil(hi.y), all.y, all.y + all.h) - y }
+    if lo.x > hi.x || z.w < 1.0 || z.h < 1.0 { all } else { z }
+}
+/// How many pixels the picture gets.
+fn App.export_size(a: App, s: ExportSet) -> (u32, u32) {
+    let z = a.export_area(s)
+    let k = fmin(s.scale, OUT_MOST / fmax(z.w, z.h))
+    (fmax(std.f32.round(z.w * k), 1.0).to_u32(), fmax(std.f32.round(z.h * k), 1.0).to_u32())
+}
+/// Size of the page a vector file gets, in points; turned the way the drawing lies.
+fn page_of(s: ExportSet, w: f32, h: f32, k: f32) -> P {
+    if s.page == 0 || s.page > 4 || s.kind != OUT_PDF { return pt(w * k, h * k) }
+    if w > h { pt(PAGE_H[s.page], PAGE_W[s.page]) } else { pt(PAGE_W[s.page], PAGE_H[s.page]) }
+}
+fn tail_name(p: str) -> str {
+    let v = p.replace("\\", "/").split("/")
+    v[v.len() - 1].clone()
+}
+/// The name to propose: that of the drawing when it has one.
+pub fn App.own_name(a: App) -> str {
+    let n = tail_name(if a.path.is_empty() { if a.named.is_empty() { a.kept_as } else { a.named } } else { a.path })
+    if n.ends_with(".slop") { n = n[0..n.len() - 5].clone() }
+    if n.is_empty() { "Untitled" } else { n }
+}
+/// A file in the folder that is only for handing things on; what was handed on before goes.
+fn App.share_place(a: App, end: str) -> str needs { Host, std.sys.Fs } {
+    let dir = "${a.data}/Shared"
+    let _ = try std.sys.Fs.create_dir(dir)
+    let b: Vec<u8> = Vec.filled(65536, 0)
+    let n = Host.files(dir, mut b)
+    if n > 0 {
+        b.truncate(n.to_u64())
+        for f in ((try std.text.from_utf8(b)).ok() ?? "").split("\n") { if !f.is_empty() && !f.contains("/") { let _ = try std.sys.Fs.remove("$dir/$f") } }
+    }
+    "$dir/${a.own_name()}.$end"
+}
+/// Starts what was asked for in the sheet, and works on it bit by bit between the frames.
+pub fn App.export_run(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    if a.out_go > 0 {
+        let share = a.out_go == 2
+        let s = a.out
+        s.look = look_of(s, share_here())
+        a.out_go = 0
+        a.keep_export()
+        let name = a.own_name()
+        let p = if !a.errand.to.is_empty() { a.errand.to.clone() } else { if share { a.share_place(OUT_ENDS[s.kind]) } else { a.ask_as(OUT_ASKS[s.kind], name) ?? "" } }
+        if p.is_empty() { return }
+        Host.export_log("", "")
+        a.frames = 3
+        // These two paint nothing.
+        if s.kind != OUT_SLOP && !(s.kind == OUT_SVG && s.how == 3) { Host.exporting(1) }
+        if s.kind == OUT_PNG || s.kind == OUT_JPG {
+            a.job = SvgJob { on: true, path: move p, share: share, set: s }
+            return a.shot_on(1.0)
+        }
+        if s.kind == OUT_SLOP {
+            let t = a.encode(true)
+            let mb = (t.len() + 99999) / 100000
+            let ok = (try std.sys.Fs.write_atomic(p, t)).is_ok()
+            a.job = SvgJob { path: move p, share: share, set: s }
+            return a.svg_told(if ok { "Exported" } else { "Export failed" }, if ok { "${mb / 10}.${mb % 10} MB, with its brushes" } else { "The file could not be written" })
+        }
+        if s.kind == OUT_SVG && s.how == 3 {
+            let t = a.svg_flat(s)
+            let ok = (try std.sys.Fs.write_atomic(p, t)).is_ok()
+            a.job = SvgJob { path: move p, share: share, set: s }
+            return a.svg_told(if ok { "Exported" } else { "Export failed" }, if ok { "Flat: without texture" } else { "The file could not be written" })
+        }
+        if s.kind == OUT_AI && s.strokes {
+            a.pens = a.pens_begin(s)
+            a.job = SvgJob { on: true, path: move p, share: share, set: s }
+            return
+        }
+        a.job = a.export_begin(s)
+        a.job.path = move p
+        a.job.share = share
+        return
+    }
+    if !a.job.on { return }
+    a.frames = 3
+    if a.job.shot > 0 { return a.shot_on(2.0) }
+    let info = GInfo {}
+    Host.info(mut info)
+    let until = info.ms + 60.0
+    if a.job.last {
+        // Live strokes are written bit by bit, so the bar goes on and it can be stopped until the very end.
+        if a.job.live && a.job.set.strokes && a.job.pdf && !a.job.bad {
+            let more = true
+            while more && info.ms < until {
+                more = a.write_bit()
+                Host.info(mut info)
+            }
+            if more { return }
+        }
+        a.job.on = false
+        return a.export_write()
+    }
+    if a.pens.on && a.job.set.strokes && a.job.set.kind == OUT_AI {
+        if !a.job.begun {
+            // First the screen is finished, or it would stay as it is until the end; but not for long.
+            a.job.since += 1.0
+            if info.tick > 1.0 && a.job.since < SCREEN_ROUNDS { return }
+            a.job.begun = true
+        }
+        let q = std.mem.replace(mut a.pens, StrokeJob {})
+        while q.on && info.ms < until {
+            a.part_told(q.doing())
+            q.on = a.pens_step(mut q)
+            // Said while it was waiting for the chip.
+            if a.job.stopped { return a.export_ends() }
+            // The bar as it will show next.
+            a.job.bar = fmax(a.job.bar, q.part() * (if a.job.set.twin { 0.3 } else { 1.0 - WRITE_PART }))
+            Host.info(mut info)
+        }
+        a.pens = move q
+        if a.pens.on { return }
+        if !a.pens.notes.is_empty() { let _ = try std.sys.write_text("${a.data}/pens.log", a.pens.notes) }
+        let s = a.job.set
+        let to = a.job.path.clone()
+        let share = a.job.share
+        let bar = a.job.bar
+        if s.twin { a.job = a.export_begin(ExportSet { both: true, ..s }) } else {
+            let z = a.export_area(s)
+            a.job = SvgJob { on: true, last: true, pdf: true, live: true, set: s, x: z.x, y: z.y, w: z.w, h: z.h }
+        }
+        a.job.path = move to
+        a.job.share = share
+        a.job.begun = true
+        a.job.bar = bar
+        return
+    }
+    let j = std.mem.replace(mut a.job, SvgJob {})
+    a.part_told("pieces")
+    while j.on && info.ms < until {
+        a.svg_step(mut j)
+        Host.info(mut info)
+    }
+    a.job = move j
+    if a.job.on { return }
+    if a.job.pdf && !a.job.bad {
+        // Writing a large file takes a while in one go: say so first.
+        a.job.on = true
+        a.job.last = true
+        return
+    }
+    a.export_write()
+}
+/// A PNG or JPG: begins it (1) or does the next bit of it (2). Between the bits the bar moves, and it can be stopped.
+fn App.shot_on(mut a: App, how: f32) needs { Host } {
+    let s = a.job.set
+    let z = a.export_area(s)
+    let q = a.export_size(s)
+    a.sync_sheet(true)
+    a.part_told("picture")
+    let r = Host.export_as(a.job.path, q.0, q.1, [z.x, z.y, z.w, z.h, if s.paper && !a.doc.clear || s.kind == OUT_JPG { 0.0 } else { 1.0 }, if s.one { a.cur.to_f32() } else { -1.0 }, s.dpi.to_f32(), if s.kind == OUT_JPG { s.quality } else { 0.0 }, if s.sheet { 0.0 } else { 1.0 }, 0.0, how])
+    if r > 1 {
+        a.job.shot = r.to_u64()
+        a.job.last = r > 100
+        return
+    }
+    a.job.shot = 0
+    a.job.on = false
+    a.touch()
+    a.svg_told(if r != 0 { "Exported" } else { "Export failed" }, if r != 0 { "${q.0} x ${q.1} pixels" } else { "Not enough memory, or the file could not be written. Try a smaller size" })
+}
+/// Only for exports by script: which part of the work begins, so the time of each can be told.
+fn App.part_told(mut a: App, s: str) needs { Host } {
+    if a.errand.v.len() == 0 || a.errand.part == s { return }
+    a.errand.part = s.clone()
+    Host.title(s)
+}
+/// The next bit of writing live strokes; false when only the file itself is left to be made.
+fn App.write_bit(mut a: App) -> bool needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    let z = Zone { x: a.job.x, y: a.job.y, w: a.job.w, h: a.job.h }
+    let page = page_of(a.job.set, a.job.w, a.job.h, 1.0)
+    let j = std.mem.replace(mut a.pens, StrokeJob {})
+    let more = true
+    match a.job.at_write {
+        0 => {
+            a.part_told("outlines")
+            a.drawn_ahead(mut j, !a.job.set.twin)
+            a.writing = a.writing_of(a.job.set, z)
+            a.job.at_write = 1
+        }
+        1 => {
+            a.part_told("words")
+            let q = std.mem.replace(mut a.writing, Writing {})
+            if !a.writing_step(mut q, j, page.x, page.y) { a.job.at_write = 2 }
+            a.writing = move q
+        }
+        2 => {
+            // What other apps show in place of the strokes.
+            a.job.plain = if a.job.set.twin { [] } else { a.plain_page(j, a.job.set, z) }
+            a.job.at_write = 3
+        }
+        _ => { more = false }
+    }
+    a.pens = move j
+    more
+}
+/// Everything is there: makes the file.
+fn App.export_write(mut a: App) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    a.touch()
+    if a.job.bad { return a.svg_told("Export failed", "Not enough memory. Try hiding some layers") }
+    let o = std.mem.replace(mut a.job.o, std.bytes.Bytes.new())
+    let told = ""
+    if a.job.pdf {
+        let how = PdfHow { x: a.job.x, y: a.job.y, w: a.job.w, h: a.job.h }
+        for l in a.doc.layers {
+            how.names.push(l.name.clone())
+            how.off.push(!l.visible)
+        }
+        let page = page_of(a.job.set, a.job.w, a.job.h, if a.job.live { 1.0 } else { page_scale(a.doc) })
+        how.pw = page.x
+        how.ph = page.y
+        let ts = std.mem.replace(mut a.job.tiles, [])
+        let v = std.bytes.Bytes.into_vec(move o)
+        let pens = a.job.live && a.job.set.strokes
+        if pens {
+            how.ai = std.mem.replace(mut a.writing.packed, [])
+            a.writing = Writing {}
+            if !a.job.set.twin { v = std.mem.replace(mut a.job.plain, []) }
+            told = a.pens.told()
+            a.pens = StrokeJob {}
+        } else { if a.job.live { how.ai = a.ai_blocks(v, std.mem.replace(mut a.job.flats, []), a.job, page.x, page.y) } }
+        if a.job.bare {
+            // Only Illustrator can show it; other apps get an empty page.
+            ts.clear()
+            v = std.bytes.of_str("<svg>\n</svg>\n")
+        } else { how.pap = std.mem.replace(mut a.job.pap, PaperTrace {}) }
+        a.part_told("pdf")
+        o = std.bytes.Bytes.from_vec(pdf_with(v, ts, how))
+    }
+    a.part_told("saving")
+    let mb = (o.len() + 99999) / 100000
+    if (try std.sys.Fs.write_atomic(a.job.path, std.bytes.Bytes.into_vec(move o))).is_ok() { a.svg_told("Exported", "${mb / 10}.${mb % 10} MB${if told.is_empty() { "" } else { ", $told" }}") } else { a.svg_told("Export failed", "The file could not be written") }
+}
+/// What was hidden and so did not come along.
+fn without(layers: u64, groups: u64) -> str {
+    if layers + groups == 0 { return "" }
+    let l = if layers > 0 { "$layers hidden layer${if layers == 1 { "" } else { "s" }}" } else { "" }
+    let g = if groups > 0 { "$groups hidden group${if groups == 1 { "" } else { "s" }}" } else { "" }
+    ", without $l${if layers > 0 && groups > 0 { " and " } else { "" }}$g"
+}
+/// What was exported and how, for the log.
+fn out_words(s: ExportSet) -> str {
+    let how = if s.kind == OUT_SVG { " ${DETAILS[if s.how < DETAILS.len() { s.how } else { 1 }]}" } else { if s.kind == OUT_AI { if s.strokes { if s.twin { " strokes and exact look" } else { " strokes" } } else { " exact look" } } else { "" } }
+    "${OUT_NAMES[s.kind]}$how"
+}
+/// The result stays on screen until it was read. What was to be shared goes to the share menu right away.
+pub fn App.svg_told(mut a: App, s: str, how: str) needs { Host } {
+    Host.exporting(0)
+    let out: u64 = 0
+    for l in a.doc.layers { if (!l.visible || l.ghost) && l.items.len() > 0 { out += 1 } }
+    // Hidden groups in layers that are there.
+    let away: u64 = 0
+    for l in a.doc.layers { if l.visible && !l.ghost { for g in l.groups { if g.hide { away += 1 } } } }
+    let good = s == "Exported"
+    Host.export_log("${out_words(a.job.set)}${if good { "" } else { " (failed)" }}", if good { a.job.path } else { "" })
+    let k = a.job.set.kind
+    if k == OUT_SLOP || a.job.set.one || a.job.set.hidden && (k == OUT_PDF || k == OUT_AI) { out = 0 }
+    if k == OUT_SLOP || a.job.set.hidden && k == OUT_AI && a.job.set.strokes { away = 0 }
+    let name = tail_name(a.job.path)
+    let share = a.job.share
+    let path = a.job.path.clone()
+    if good && share { let _ = Host.share(path) }
+    a.job = SvgJob { done: if good { "${if share { "Ready to share: " } else { "Exported " }}$name" } else { s.clone() }, more: if good { "$how${without(out, away)}" } else { how.clone() }, path: if good { move path } else { "" } }
+    a.frames = 3
+}
+/// While it works, and until the result was read, everything else waits.
+pub fn App.svg_event(mut a: App, e: Ev) -> bool needs { Host } {
+    if !a.job.on && a.job.done.is_empty() || e.kind == 8 || e.kind == 9 || e.kind == 12 || (e.kind == 3 || e.kind == 11) && a.touches.len() > 0 { return false }
+    let g = a.job.go
+    if e.kind == 1 && !a.job.on && !a.job.path.is_empty() && e.x >= g.x && e.y >= g.y && e.x < g.x + g.w && e.y < g.y + g.h {
+        let _ = Host.share(a.job.path)
+        return true
+    }
+    if a.stops(e) { a.export_ends() }
+    true
+}
+/// Whether this is the button of the panel, or the key for it.
+fn App.stops(a: App, e: Ev) -> bool {
+    let z = a.job.stop
+    e.kind == 1 && e.x >= z.x && e.y >= z.y && e.x < z.x + z.w && e.y < z.y + z.h || e.kind == 5 && (e.key == 27 || e.key == 13 && !a.job.on)
+}
+fn App.export_ends(mut a: App) needs { Host } {
+    if a.job.on {
+        if a.job.shot > 0 { let _ = Host.export_as("", 0, 0, []) }
+        let j = std.mem.replace(mut a.job, SvgJob {})
+        a.svg_end(mut j)
+        Host.exporting(0)
+        Host.export_log("${out_words(j.set)} (stopped)", "")
+        a.say("Not exported")
+    }
+    a.job = SvgJob {}
+    // What it had is not needed any more, and it can be hundreds of megabytes.
+    a.pens = StrokeJob {}
+    a.writing = Writing {}
+    a.touch()
+    a.frames = 3
+}
+/// How many rounds an export waits for the screen to be finished: some two seconds.
+const SCREEN_ROUNDS: f32 = 200.0
+/// How long an export may be deaf at most, in ms, when there is a chance to look up.
+const DEAF_MS: f32 = 120.0
+/// Between two portions of work for the chip: looks whether somebody wants it to stop, and shows how far it is. Only while live strokes are exported, and only when
+/// nothing is under way on the chip: it takes everything in turn, so this would have to wait for it. What else happens is kept for later.
+fn App.listens(mut a: App) needs { Host } {
+    if !a.job.on || !a.job.set.strokes || a.job.set.kind != OUT_AI || a.job.stopped { return }
+    let i = GInfo {}
+    Host.info(mut i)
+    // A clock that went back, as that of the tests does, must not make it deaf.
+    let past = i.ms - a.job.looked
+    if past >= 0.0 && past < DEAF_MS { return }
+    a.job.looked = i.ms
+    let v: Vec<Ev> = Vec.filled(64, Ev {})
+    // Not pump: that may wait for the screen, and the screen for this.
+    let n = Host.peek(mut v)
+    if n > 0 { for k in 0..n.to_u64() { if a.stops(v[k]) { a.job.stopped = true } else { if v[k].kind == 8 || v[k].kind == 9 || v[k].kind == 12 || (v[k].kind == 3 || v[k].kind == 11) && a.touches.len() > 0 { a.while_busy.push(v[k]) } } } }
+    if a.job.stopped { return }
+    // The panel anew, between what lies under it and over it.
+    let q = a.panel_at
+    if q[1] < q[0] || q[1] > a.ui.len() || q[3] > a.cmds.len() { return }
+    let over: Vec<Vtx> = []
+    for k in q[1]..a.ui.len() { over.push(a.ui[k]) }
+    let cmds: Vec<GUi> = []
+    for k in q[3]..a.cmds.len() { cmds.push(a.cmds[k]) }
+    a.ui.truncate(q[0])
+    a.cmds.truncate(q[2])
+    a.run = q[0]
+    a.export_panel()
+    let up = a.ui.len().to_i64() - q[1].to_i64()
+    for e in over { a.ui.push(e) }
+    for c in cmds { a.cmds.push(GUi { start: (c.start.to_i64() + up).to_u32(), ..c }) }
+    a.run = a.ui.len()
+    show(mut a)
+}
+/// Draws the panel, and remembers where in the interface it is.
+pub fn App.export_panel(mut a: App) needs { Host } {
+    a.end_ui()
+    a.panel_at[0] = a.ui.len()
+    a.panel_at[2] = a.cmds.len()
+    a.export_told()
+    a.end_ui()
+    a.panel_at[1] = a.ui.len()
+    a.panel_at[3] = a.cmds.len()
+}
+/// Which part of the bar is for writing live strokes.
+const WRITE_PART: f32 = 0.1
+/// How far the export is, 0 to 1.
+fn App.export_part(a: App) -> f32 {
+    if a.job.shot > 0 { return (a.job.shot - 2).to_f32() / 99.0 }
+    let twin = a.job.set.twin
+    if a.pens.on { return a.pens.part() * (if twin { 0.3 } else { 1.0 - WRITE_PART }) }
+    if !a.job.last { return a.svg_part(a.job) }
+    if !a.job.live || !a.job.set.strokes { return 1.0 }
+    1.0 - WRITE_PART + WRITE_PART * (match a.job.at_write { 0 => 0.0, 1 => a.writing.part(a.pens), _ => 1.0 })
+}
+/// How far it is, and afterwards what came of it.
+pub fn App.export_told(mut a: App) needs { Host } {
+    if !a.job.on && a.job.done.is_empty() { return }
+    let d = a.dpi
+    let t = a.theme()
+    // It never goes back: more brushes may turn up on the way.
+    if a.job.on { a.job.bar = fmax(a.job.bar, a.export_part()) }
+    let part = if a.job.on { a.job.bar } else { 1.0 }
+    let head = if a.job.on { "Exporting ${OUT_NAMES[a.job.set.kind]}: ${fmin(part * 100.0, 99.0).to_i64()}%" } else { a.job.done.clone() }
+    let note = if a.job.last { if a.job.live && a.job.set.strokes { "Writing the file" } else { "Writing the file, this can take a minute" } } else { if a.job.on { "Large parts can take a while" } else { a.job.more.clone() } }
+    let w = clampf(fmax(a.text_w(1, head), fmin(a.text_w(0, note), 460.0 * d)) + 40.0 * d, 340.0 * d, a.w - 20.0 * d)
+    let notes = a.lines_of(0, note, w - 38.0 * d)
+    let tall = fmax(notes.len().to_f32() - 1.0, 0.0) * 20.0 * d
+    let x = (a.w - w) * 0.5
+    let y = a.h * 0.5 - 79.0 * d - tall * 0.5
+    a.panel(x, y, w, 154.0 * d + tall)
+    a.text(1, x + 20.0 * d, y + 28.0 * d, head, t.ink)
+    if a.job.on {
+        a.box(x + 20.0 * d, y + 48.0 * d, w - 40.0 * d, 6.0 * d, 3.0 * d, t.field)
+        a.box(x + 20.0 * d, y + 48.0 * d, fmax((w - 40.0 * d) * part, 6.0 * d), 6.0 * d, 3.0 * d, t.on)
+    }
+    for i in 0..notes.len() { a.text(0, x + 20.0 * d, y + (if a.job.on { 74.0 } else { 56.0 }) * d + i.to_f32() * 20.0 * d, notes[i], t.dim) }
+    let s = Zone { x: x + w - 120.0 * d, y: y + 94.0 * d + tall, w: 100.0 * d, h: 44.0 * d }
+    a.job.stop = s
+    a.box(s.x, s.y, s.w, s.h, 9.0 * d, if a.job.on { t.field } else { t.on })
+    a.text_mid(1, s.x + s.w * 0.5, s.y + s.h * 0.5, if a.job.on { "Cancel" } else { "OK" }, if a.job.on { t.ink } else { rgb(0xffffff) })
+    a.job.go = Zone {}
+    if a.job.on || a.job.path.is_empty() { return }
+    let g = Zone { x: x + 20.0 * d, y: s.y, w: 150.0 * d, h: s.h }
+    a.job.go = g
+    a.box(g.x, g.y, g.w, g.h, 9.0 * d, t.field)
+    a.text_mid(1, g.x + g.w * 0.5, g.y + g.h * 0.5, if Host.share("") != 0 { "Share..." } else { "Show in folder" }, t.ink)
+}
+fn svg_words(s: Shape) -> Vec<u8> {
+    let o = std.bytes.Bytes.new()
+    put_shape(mut o, s)
+    std.bytes.Bytes.into_vec(move o)
+}
+/// Whether a stroke is drawn with artwork in its own colours.
+fn App.in_own(a: App, i: u64) -> bool { a.pool[i].sh.stroke && has_own(a.pool[i].sh.brush, a.art) }
+/// The same shapes without texture.
+pub fn App.svg_flat(a: App, set: ExportSet) -> str needs { std.tasks.Tasks } {
+    let o = std.bytes.Bytes.new()
+    let z = a.export_area(set)
+    let w = z.w.to_u64()
+    let h = z.h.to_u64()
+    o.push_str("<svg xmlns=\"http://www.w3.org/2000/svg\"$SVG_NAMES viewBox=\"${whole_or(z.x)} ${whole_or(z.y)} $w $h\" width=\"$w\" height=\"$h\">\n")
+    for l in 0..a.doc.layers.len() {
+        if a.doc.layers[l].ghost || !(if set.one { l == a.cur } else { a.doc.layers[l].visible }) { continue }
+        o.push_str("<g ${a.layer_tag(l)} opacity=\"${a.doc.layers[l].opacity}\">\n")
+        let open: u64 = 0
+        let items: view Vec<u64> = a.doc.layers[l].items
+        let at: u64 = 0
+        while at < items.len() {
+            // Outlines take milliseconds each: a handful at a time, every core takes the next one.
+            let to = if at + 240 < items.len() { at + 240 } else { items.len() }
+            let v: Vec<Shape> = []
+            for k in at..to { if !is_gap(a.pool[items[k]].sh) && !a.in_own(items[k]) { v.push(a.pool[items[k]].sh.clone()) } }
+            let done = std.tasks.par_map_dynamic(v, 1, { s => svg_words(s) })
+            let n: u64 = 0
+            for k in at..to {
+                let i = items[k]
+                if is_gap(a.pool[i].sh) { continue }
+                a.group_turn(mut o, mut open, l, [i])
+                if a.in_own(i) { put_own(mut o, a.pool[i].sh, a.art) } else {
+                    o.push_bytes(done[n])
+                    n += 1
+                }
+            }
+            at = to
+        }
+        a.group_turn(mut o, mut open, l, [])
+        o.push_str("</g>\n")
+    }
+    o.push_str("</svg>\n")
+    o.to_str() ?? ""
+}
+
+// ---- The sheet
+/// The ways to make an SVG that the sheet offers, see DETAILS, and what each is for. "Fine" (2: "Keeps what lies under other paint; larger file.") is
+/// left out until it is known how long an iPad takes for it: it paints four times the dots of Normal.
+const SVG_HOWS: [u64; 3] = [0, 1, 3]
+const SVG_SAYS: [str; 3] = ["A small file. Fine texture gets simpler.", "Looks like this. For most uses.", "Without texture: one shape for each stroke."]
+fn svg_chip(how: u64) -> u64 {
+    for i in 0..SVG_HOWS.len() { if SVG_HOWS[i] == how { return i } }
+    1
+}
+/// A row of choices; returns the one that is on.
+fn App.chips(mut a: App, id: u64, x: f32, y: f32, w: f32, names: [str], on: u64) -> u64 {
+    let d = a.dpi
+    let cw = (w + 6.0 * d) / names.len().to_f32()
+    let r = on
+    for i in 0..names.len() { if a.btn(id + i, x + cw * i.to_f32(), y, cw - 6.0 * d, 44.0 * d, names[i], on == i) { r = i } }
+    r
+}
+/// A switch as high as a finger.
+fn App.tall_switch(mut a: App, id: u64, x: f32, y: f32, w: f32, s: str, on: bool) -> bool {
+    let t = a.theme()
+    let d = a.dpi
+    a.text(0, x, y + 22.0 * d, s, t.ink)
+    let bx = x + w - 42.0 * d
+    a.box(bx, y + 10.5 * d, 42.0 * d, 23.0 * d, 12.0 * d, if on { t.on } else { t.field.mix(t.ink, 0.1) })
+    a.dot(pt(bx + (if on { 30.0 } else { 12.0 }) * d, y + 22.0 * d), 9.0 * d, rgb(0xffffff))
+    if a.tap(id, x, y, w, 44.0 * d) { !on } else { on }
+}
+/// Whether this is a tablet: those hand files on to other apps.
+fn share_here() -> bool needs { Host } { Host.share("") != 0 }
+fn look_of(s: ExportSet, tablet: bool) -> u64 { if s.look != LOOK_AUTO { s.look } else { if tablet { LOOK_QUICK } else { LOOK_BEST } } }
+/// About how many seconds live strokes take. Counted in millions of brush pixels, as they were for a drawing of 186 strokes and a page of 250: every stroke is
+/// looked at (4.5), with grain also its paper (22), what smudges or mixes takes 35, each different brush up to 250; the best look some 40 more for every stroke
+/// that may get a brush of its own. An iPad of 2017 does a hundred million a second, a computer about eight times as many. Rather too long than too short.
+fn App.strokes_time(a: App, s: ExportSet, tablet: bool) -> f32 {
+    let sum: f32 = 200.0
+    let brushes: Map<u64, bool> = Map.new()
+    let base = a.doc.layers.len()
+    for l in 0..a.doc.layers.len() {
+        if !a.doc.layers[l].clip { base = l }
+        if !(if s.one { l == a.cur } else { a.leaves(l, base) }) { continue }
+        for i in a.doc.layers[l].items {
+            let e: view Shape = a.pool[i].sh
+            if !e.stroke || e.wipe { continue }
+            sum += 4.5
+            let mixes = e.brush.mode == MODE_DAB && (e.brush.dab.tool == 1 || e.brush.dab.tool == 2)
+            if mixes { sum += 35.0 } else {
+                if e.brush.grainy() { sum += 22.0 }
+                if look_of(s, tablet) == LOOK_BEST { sum += 40.0 }
+            }
+            brushes.insert(kind_word(e.brush), true)
+        }
+    }
+    (sum + brushes.len().to_f32() * 250.0) / (if tablet { 100.0 } else { 800.0 })
+}
+/// Tells most brushes apart, and takes no time: this is asked for in every frame while the sheet is open.
+fn kind_word(b: Brush) -> u64 {
+    let d = b.dab
+    let h = b.mode * 31 + b.look.mat
+    for e in [d.tool, d.main.tip, d.main.grain, d.second.tip, d.dual, (d.main.spacing * 500.0).to_u64(), (d.main.flow * 100.0).to_u64(), (d.main.depth * 100.0).to_u64()] { h = (h * 1009 + e) % 1000000007 }
+    h
+}
+/// Such a time in words, rounded up.
+fn told_time(t: f32) -> str {
+    if t <= 50.0 { return "About ${fmax(std.f32.ceil(t / 10.0) * 10.0, 10.0).to_i64()} seconds" }
+    if t <= 60.0 { return "About 1 minute" }
+    let half = std.f32.ceil(t / 30.0).to_i64()
+    if half >= 10 { return "About ${(half + 1) / 2} minutes" }
+    "About ${half / 2}${if half % 2 == 1 { ".5" } else { "" }} minutes"
+}
+fn tenths(v: f32) -> str {
+    let q = std.f32.round(v * 10.0).to_i64()
+    "${q / 10}.${q % 10}"
+}
+pub fn App.export_sheet(mut a: App) needs { Host } {
+    let d = a.dpi
+    let t = a.theme()
+    let s = a.out
+    let share = share_here()
+    let pic = s.kind == OUT_PNG || s.kind == OUT_JPG
+    let page = s.kind == OUT_PDF || s.kind == OUT_AI
+    let sheet = a.doc.sheet.kind > 0 && s.kind != OUT_SLOP && !(s.kind == OUT_SVG && s.how == 3) && !(s.kind == OUT_AI && s.strokes && !s.twin)
+    let deep = s.kind != OUT_SLOP
+    // How tall it gets, before anything is drawn.
+    let tall: f32 = 40.0 + 100.0 + 50.0 + 66.0
+    if pic { tall += 74.0 }
+    if s.kind == OUT_SVG { tall += 94.0 }
+    if s.kind == OUT_PDF { tall += 70.0 }
+    if s.kind == OUT_AI { tall += if s.strokes { 210.0 } else { 104.0 } }
+    if s.kind == OUT_PNG { tall += 44.0 }
+    if deep {
+        tall += 44.0
+        if s.more {
+            tall += 70.0 + 44.0
+            if pic { tall += 140.0 }
+            if s.kind == OUT_JPG { tall += 48.0 }
+            if s.kind == OUT_SVG && s.how != 3 || page { tall += 44.0 }
+            if sheet { tall += 44.0 }
+            if page { tall += 44.0 }
+            if s.kind == OUT_AI { tall += 44.0 }
+        }
+    }
+    let w = 400.0 * d
+    let x = a.w - 62.0 * d - w
+    let y = 62.0 * d
+    a.panel(x, y, w, tall * d)
+    let ix = x + 18.0 * d
+    let iw = w - 36.0 * d
+    a.text(2, ix, y + 25.0 * d, "Export", t.ink)
+    let q = y + 46.0 * d
+    let up: [str; 3] = [OUT_NAMES[0], OUT_NAMES[1], OUT_NAMES[2]]
+    let low: [str; 3] = [OUT_NAMES[3], OUT_NAMES[4], OUT_NAMES[5]]
+    let k = a.chips(4900, ix, q, iw, up, if s.kind < 3 { s.kind } else { 9 })
+    if k < 3 { s.kind = k }
+    k = a.chips(4903, ix, q + 50.0 * d, iw, low, if a.out.kind > 2 { a.out.kind - 3 } else { 9 })
+    if k < 3 && s.kind == a.out.kind { s.kind = k + 3 }
+    q += 100.0 * d
+    a.text(3, ix, q + 12.0 * d, OUT_SAYS[a.out.kind * 2], t.dim)
+    a.text(3, ix, q + 28.0 * d, OUT_SAYS[a.out.kind * 2 + 1], t.dim)
+    q += 44.0 * d
+    if pic {
+        let z = a.export_area(s)
+        let most = fmin(4.0, OUT_MOST / fmax(z.w, z.h))
+        s.scale = a.slider(4910, ix, q, iw, "Size", fmin(s.scale, most), 0.1, most, 1.6, 0)
+        if std.f32.abs(s.scale - 1.0) < 0.02 { s.scale = 1.0 }
+        let n = a.export_size(s)
+        a.text(0, ix, q + 54.0 * d, "${n.0} x ${n.1} pixels", t.ink)
+        if s.more {
+            let c = "${tenths(n.0.to_f32() / s.dpi.to_f32() * 2.54)} x ${tenths(n.1.to_f32() / s.dpi.to_f32() * 2.54)} cm in print"
+            a.text(0, ix + iw - a.text_w(0, c), q + 54.0 * d, c, t.dim)
+        }
+        q += 74.0 * d
+    }
+    if s.kind == OUT_PNG {
+        if a.doc.clear { a.text(3, ix, q + 14.0 * d, "The canvas has no background: see-through", a.theme().dim) } else { s.paper = !a.tall_switch(4911, ix, q, iw, "See-through background", !s.paper) }
+        q += 44.0 * d
+    }
+    if s.kind == OUT_SVG && a.out.kind == OUT_SVG {
+        a.text(0, ix, q + 8.0 * d, "Painted strokes", t.ink)
+        s.how = SVG_HOWS[a.chips(4912, ix, q + 20.0 * d, iw, [DETAILS[SVG_HOWS[0]], DETAILS[SVG_HOWS[1]], DETAILS[SVG_HOWS[2]]], svg_chip(s.how))]
+        a.text(3, ix, q + 76.0 * d, SVG_SAYS[svg_chip(s.how)], t.dim)
+        q += 94.0 * d
+    }
+    if s.kind == OUT_PDF && a.out.kind == OUT_PDF {
+        a.text(0, ix, q + 8.0 * d, "Page", t.ink)
+        s.page = a.chips(4915, ix, q + 20.0 * d, iw, PAGES, s.page)
+        q += 70.0 * d
+    }
+    if s.kind == OUT_AI && a.out.kind == OUT_AI {
+        s.strokes = a.chips(4917, ix, q, iw, ["Editable strokes", "Exact look"], if s.strokes { 0 } else { 1 }) == 0
+        a.text(3, ix, q + 62.0 * d, if s.strokes { "Every stroke is a line with an Illustrator brush, to" } else { "Looks just like this, but rough paint comes as" }, t.dim)
+        a.text(3, ix, q + 78.0 * d, if s.strokes { "reshape or swap. Texture looks a little different." } else { "small filled shapes, not as strokes." }, t.dim)
+        q += 104.0 * d
+        if s.strokes && a.out.strokes {
+            let now = look_of(s, share)
+            let to = a.chips(4942, ix, q, iw, ["Quick", "Best look"], if now == LOOK_BEST { 1 } else { 0 }) + 1
+            if to != now { s.look = to }
+            let time = told_time(a.strokes_time(s, share))
+            a.text(3, ix, q + 62.0 * d, if to == LOOK_BEST { "Many strokes get a brush of their own, so grain and" } else { "Strokes share their brushes: a small file, and each" }, t.dim)
+            a.text(3, ix, q + 78.0 * d, if to == LOOK_BEST { "rough edges come out as drawn. $time." } else { "brush is easy to change. $time." }, t.dim)
+            q += 106.0 * d
+        } else { if s.strokes { q += 106.0 * d } }
+    }
+    if deep {
+        a.text(0, ix, q + 22.0 * d, if s.more { "Less" } else { "More" }, t.on)
+        a.icon(if s.more { I_UP } else { I_DOWN }, ix + a.text_w(0, "More") + 14.0 * d, q + 22.0 * d, 18.0 * d, t.on)
+        if a.tap(4920, ix, q, iw, 44.0 * d) { s.more = !s.more }
+        q += 44.0 * d
+    }
+    if deep && a.out.more {
+        a.text(0, ix, q + 8.0 * d, "Which part", t.ink)
+        let any = a.sel.len() > 0
+        if !any && s.area == 2 { s.area = 0 }
+        s.area = if any { a.chips(4921, ix, q + 20.0 * d, iw, ["Canvas", "What is drawn", "Selection"], s.area) } else { a.chips(4921, ix, q + 20.0 * d, iw, ["Canvas", "What is drawn"], s.area) }
+        q += 70.0 * d
+        s.one = a.tall_switch(4924, ix, q, iw, "Only this layer: ${a.doc.layers[a.cur].name}", s.one)
+        q += 44.0 * d
+        if pic {
+            a.text(0, ix, q + 8.0 * d, "Longest side in pixels", t.ink)
+            let z = a.export_area(s)
+            let n = a.export_size(s)
+            let long = if n.0 > n.1 { n.0 } else { n.1 }
+            let now: u64 = 9
+            for i in 0..4u64 { if LONGS[i].to_u32() == long { now = i } }
+            let to = a.chips(4925, ix, q + 20.0 * d, iw, ["1080", "1920", "3000", "4096"], now)
+            if to != now { s.scale = LONGS[to].to_f32() / fmax(z.w, z.h) }
+            q += 70.0 * d
+            a.text(0, ix, q + 8.0 * d, "Pixels per inch, for print", t.ink)
+            now = 9
+            for i in 0..4u64 { if DPIS[i] == s.dpi { now = i } }
+            to = a.chips(4930, ix, q + 20.0 * d, iw, ["72", "150", "300", "600"], now)
+            if to < 4 { s.dpi = DPIS[to] }
+            q += 70.0 * d
+        }
+        if s.kind == OUT_JPG {
+            s.quality = a.slider(4935, ix, q, iw, "Quality", s.quality, 0.3, 1.0, 1.0, 0)
+            q += 48.0 * d
+        }
+        if s.kind == OUT_SVG && s.how != 3 || page {
+            if a.doc.clear { a.text(3, ix, q + 14.0 * d, "The canvas has no background", a.theme().dim) } else { s.paper = a.tall_switch(4936, ix, q, iw, "Colour of the paper", s.paper) }
+            q += 44.0 * d
+        }
+        if sheet {
+            s.sheet = a.tall_switch(4937, ix, q, iw, "Paper on top: ${PAPERS[a.doc.sheet.kind - 1]}", s.sheet)
+            q += 44.0 * d
+        }
+        if page {
+            s.hidden = a.tall_switch(4938, ix, q, iw, "Hidden layers too, switched off", s.hidden)
+            q += 44.0 * d
+        }
+        if s.kind == OUT_AI {
+            if s.strokes { s.twin = a.tall_switch(4939, ix, q, iw, "Exact look in other apps (larger file)", s.twin) } else { s.both = a.tall_switch(4939, ix, q, iw, "Other apps can open it too (larger file)", s.both) }
+            q += 44.0 * d
+        }
+    }
+    let b = y + tall * d - 60.0 * d
+    let half = (iw - 8.0 * d) * 0.5
+    if share && a.btn(4940, ix, b, half, 44.0 * d, "Share...", false) { a.out_go = 2 }
+    if a.btn(4941, if share { ix + half + 8.0 * d } else { ix }, b, if share { half } else { iw }, 44.0 * d, if share { "Save in Files" } else { "Save as..." }, true) { a.out_go = 1 }
+    a.out = s
+    if a.out_go > 0 { a.pop = .None }
+}

@@ -1,0 +1,266 @@
+/// "Print it": one tap turns the drawing into a print. Every colour gets a plate of its own with its own grain, the plates lie on each other
+/// as inks do, and one of them sits a little off. What lies on top of a colour is left open in that colour's plate, unless it is dark enough
+/// to be printed over it, so white eyes stay white and black lines stay black.
+namespace drawslop
+
+const PLATES: u64 = 6
+struct Plate { c: Col = Col {}, area: f32 = 0.0, items: Vec<u64> = [] }
+/// One shape of the drawing with a single colour. plate: PLATES or more is paper white. rub: an eraser stroke.
+struct Patch { id: u64 = 0, c: Col = Col {}, area: f32 = 0.0, plate: u64 = 0, rub: bool = false }
+
+fn lum(c: Col) -> f32 { c.r * 0.3 + c.g * 0.59 + c.b * 0.11 }
+fn hue_gap(a: Col, b: Col) -> f32 { fmax(std.f32.abs(a.r - b.r), fmax(std.f32.abs(a.g - b.g), std.f32.abs(a.b - b.b))) }
+fn paperish(c: Col) -> bool { fmin(c.r, fmin(c.g, c.b)) > 0.92 }
+/// Whether ink `top` printed over `under` still looks like itself.
+pub fn overprints(top: Col, under: Col) -> bool { hue_gap(top, Col { r: top.r * under.r, g: top.g * under.g, b: top.b * under.b }) < (if lum(top) < 0.2 { 0.2 } else { 0.07 }) }
+/// Paint that lives off what lies under it cannot be taken apart into colours.
+fn tied(s: Shape) -> bool {
+    if s.atop || s.burn.len() > 0 { return true }
+    if !s.stroke { return false }
+    let b = s.brush
+    b.mode == MODE_WATER || b.mode == MODE_OIL || (b.mode == MODE_DAB && (b.dab.tool == 1 || b.dab.tool == 2 || (b.dab.tool != 3 && b.dab.blend > 0)))
+}
+fn rubs(s: Shape) -> bool { s.wipe || (s.stroke && s.brush.mode == MODE_DAB && s.brush.dab.tool == 3) }
+/// The same shape as an opening in another plate.
+fn opening(s: Shape) -> Shape {
+    let o = s.clone()
+    if o.stroke && o.brush.mode == MODE_DAB { o.brush.dab.tool = 3 } else { o.wipe = true }
+    o
+}
+fn App.can_part(a: App, l: u64) -> bool {
+    let k = a.doc.layers[l].clone()
+    if k.blend != 0 || k.clip || k.opacity < 0.995 || k.grain > 0 { return false }
+    if l + 1 < a.doc.layers.len() && a.doc.layers[l + 1].clip { return false }
+    for i in k.items { if tied(a.pool[i].sh) { return false } }
+    true
+}
+fn App.has_rubs(a: App, l: u64) -> bool {
+    for i in a.doc.layers[l].items { if rubs(a.pool[i].sh) { return true } }
+    false
+}
+fn App.bits(mut a: App, ids: [u64], mut out: Vec<Patch>) needs { Host } {
+    for id in ids {
+        let s = a.pool[id].sh.clone()
+        let d = a.pool[id].hi.sub(a.pool[id].lo)
+        if rubs(s) {
+            out.push(Patch { id: id, rub: true })
+            continue
+        }
+        if s.fill && s.stroke && hue_gap(s.fc, s.sc) > 0.08 {
+            let f = a.alloc(Shape { stroke: false, ..s.clone() })
+            out.push(Patch { id: f, c: s.fc, area: d.x * d.y })
+            let q = a.alloc(Shape { fill: false, ..s.clone() })
+            out.push(Patch { id: q, c: s.sc, area: d.len() * s.brush.size })
+            continue
+        }
+        if s.fill { out.push(Patch { id: id, c: s.fc, area: d.x * d.y }) } else { out.push(Patch { id: id, c: s.sc, area: d.len() * s.brush.size }) }
+    }
+}
+/// Which plate each bit goes to: colours close to each other share one, and there are never more than a print shop would use.
+fn plan(mut v: Vec<Patch>) -> Vec<Plate> {
+    let p: Vec<Plate> = []
+    for i in 0..v.len() {
+        if v[i].rub { continue }
+        if paperish(v[i].c) {
+            v[i].plate = 1000
+            continue
+        }
+        let at = p.len()
+        for k in 0..p.len() { if at == p.len() && hue_gap(p[k].c, v[i].c) < 0.09 { at = k } }
+        if at == p.len() { p.push(Plate { c: v[i].c }) }
+        p[at].area += v[i].area
+        v[i].plate = at
+    }
+    while p.len() > PLATES {
+        // The smallest gives way, but never the dark one: it holds the lines.
+        let k: u64 = 0
+        for j in 1..p.len() { if lum(p[k].c) < 0.2 || (p[j].area < p[k].area && lum(p[j].c) >= 0.2) { k = j } }
+        let to = if k == 0 { 1 } else { 0 }
+        for j in 0..p.len() { if j != k && hue_gap(p[j].c, p[k].c) < hue_gap(p[to].c, p[k].c) { to = j } }
+        p[to].area += p[k].area
+        let _ = p.remove(k) ?? Plate {}
+        for i in 0..v.len() {
+            if v[i].rub || v[i].plate >= 1000 { continue }
+            if v[i].plate == k { v[i].plate = to }
+            if v[i].plate > k { v[i].plate -= 1 }
+        }
+    }
+    p
+}
+fn App.boxes_meet(a: App, i: u64, j: u64) -> bool { a.pool[i].lo.x < a.pool[j].hi.x && a.pool[i].hi.x > a.pool[j].lo.x && a.pool[i].lo.y < a.pool[j].hi.y && a.pool[i].hi.y > a.pool[j].lo.y }
+/// Takes the bits apart into plates. With `sheet`, the first plate that comes back is plain paper under them all.
+/// `ground`: the first one is the coloured paper, which an eraser brings back.
+fn App.plates(mut a: App, mut v: Vec<Patch>, sheet: bool, ground: bool) -> Vec<Plate> needs { Host } {
+    let p = plan(mut v)
+    let base = Plate { c: rgb(0xffffff) }
+    for i in 0..v.len() {
+        let open: Option<u64> = .None
+        if sheet && v[i].rub { base.items.push(v[i].id) }
+        if sheet && !v[i].rub {
+            let s = a.pool[v[i].id].sh.clone()
+            s.fc = a.doc.bg.fade(s.fc.a)
+            s.sc = a.doc.bg.fade(s.sc.a)
+            s.flook = Look {}
+            s.grad = Grad {}
+            base.items.push(a.alloc(move s))
+        }
+        for k in 0..p.len() {
+            if v[i].rub {
+                if ground && v[0].plate == k {
+                    let s = a.pool[v[i].id].sh.clone()
+                    s.wipe = false
+                    s.fc = v[0].c.fade(s.fc.a)
+                    s.sc = v[0].c.fade(s.sc.a)
+                    if s.brush.mode == MODE_DAB { s.brush.dab.tool = 0 }
+                    p[k].items.push(a.alloc(move s))
+                } else { p[k].items.push(v[i].id) }
+                continue
+            }
+            if v[i].plate == k {
+                p[k].items.push(v[i].id)
+                continue
+            }
+            if v[i].plate < 1000 && overprints(v[i].c, p[k].c) { continue }
+            let hit = false
+            for q in p[k].items { if a.boxes_meet(q, v[i].id) {
+                hit = true
+                break
+            } }
+            if !hit { continue }
+            // One opening serves every plate that needs it.
+            let id = open ?? a.alloc(opening(a.pool[v[i].id].sh))
+            open = .Some(id)
+            p[k].items.push(id)
+        }
+    }
+    if sheet { p.insert(0, move base) ?? () }
+    p
+}
+fn free_tex(ls: [Layer]) -> u64 {
+    let t: u64 = 0
+    while t < 63 {
+        let used = false
+        for l in ls { if l.tex == t { used = true } }
+        if !used { break }
+        t += 1
+    }
+    t
+}
+/// One tap. True when there was something to print.
+pub fn App.print_it(mut a: App) -> bool needs { Host } {
+    let any = false
+    let done = true
+    for l in a.doc.layers { if l.visible && l.items.len() > 0 {
+        any = true
+        if l.run == 0 { done = false }
+    } }
+    if !any {
+        a.say("Draw something first")
+        return false
+    }
+    if done {
+        a.say("Already printed. Undo brings your drawing back")
+        return false
+    }
+    a.mark()
+    a.sel.clear()
+    let was = a.doc.layers.clone()
+    let out: Vec<Layer> = []
+    let fine = clampf(2400.0 / fmax(fmax(a.doc.w, a.doc.h), 1.0), 0.4, 2.5)
+    // Colours keep their run numbers through the whole drawing.
+    let runs: Vec<Col> = []
+    let light: Option<u64> = .None
+    let best: f32 = 0.0
+    let inks: u64 = 0
+    let solid = false
+    let l: u64 = 0
+    let dark_sheet = !paperish(a.doc.bg) && lum(a.doc.bg) < 0.8
+    let flood = a.doc.bg
+    a.doc.bg = if dark_sheet || hue_gap(a.doc.bg, rgb(0xffffff)) < 0.02 { rgb(0xf8f4ea) } else { a.doc.bg }
+    while l < was.len() {
+        if !was[l].visible || was[l].items.len() == 0 {
+            out.push(was[l].clone())
+            l += 1
+            continue
+        }
+        if !a.can_part(l) || out.len() + was.len() > 50 {
+            // Painted together or blended on purpose: it stays one plate, as grain.
+            let k = was[l].clone()
+            if k.grain == 0 {
+                k.grain = 1
+                k.grain_size = fine
+                k.grain_ink = 0.94
+            }
+            k.run = 9 + l % 6
+            out.push(move k)
+            solid = true
+            l += 1
+            continue
+        }
+        let v: Vec<Patch> = []
+        let ground = dark_sheet && !solid && inks == 0
+        let under = solid || inks > 0
+        if ground {
+            let r = Shape { paths: [poly_path([a.doc.corner(), pt(a.doc.x + a.doc.w, a.doc.y), a.doc.far(), pt(a.doc.x, a.doc.y + a.doc.h)])], fill: true, stroke: false, fc: flood }
+            v.push(Patch { id: a.alloc(move r), c: flood, area: a.doc.w * a.doc.h })
+        }
+        a.bits(was[l].items, mut v)
+        let own = a.has_rubs(l)
+        l += 1
+        while l < was.len() && !own && was[l].visible && a.can_part(l) && !a.has_rubs(l) {
+            a.bits(was[l].items, mut v)
+            l += 1
+        }
+        let ps = a.plates(mut v, under, ground)
+        let big: u64 = 0
+        for i in 0..ps.len() { if ps[i].area > ps[big].area { big = i } }
+        // Light inks go on first.
+        let order: Vec<u64> = []
+        for i in 0..ps.len() { order.push(i) }
+        for i in 0..order.len() { for j in i + 1..order.len() { if lum(ps[order[j]].c) > lum(ps[order[i]].c) { order.swap(i, j) } } }
+        for i in order {
+            if ps[i].items.len() == 0 { continue }
+            let sheet = under && i == 0
+            let run = runs.len()
+            for k in 0..runs.len() { if hue_gap(runs[k], ps[i].c) < 0.09 { run = k } }
+            if !sheet && run == runs.len() { runs.push(ps[i].c) }
+            let dark = lum(ps[i].c) < 0.35
+            let k = Layer { name: if sheet { "Paper" } else { "Ink ${run + 1}" }, tex: 0, items: ps[i].items.clone(), run: run + 1 }
+            if !sheet {
+                k.blend = 1
+                k.grain = 1
+                k.grain_size = fine * (if run % 3 == 1 { 1.2 } else { if run % 3 == 2 { 0.9 } else { 1.0 } })
+                k.grain_ink = if dark { 0.97 } else { 0.91 }
+                inks += 1
+                // The ground is no use for the slip: nothing shows at its edges.
+                let far = lum(ps[i].c) + (if i == big && ps.len() > 2 { 0.05 } else { 2.0 })
+                if far > best {
+                    best = far
+                    light = .Some(out.len())
+                }
+            }
+            // Numbers for the pictures behind the layers: free in the old drawing as well as in the new one.
+            let all = was.clone()
+            for q in out { all.push(q.clone()) }
+            k.tex = free_tex(all)
+            if k.tex > 62 { k.tex = free_tex(out) }
+            out.push(move k)
+        }
+    }
+    // One ink sits a little off: the lightest, so the eye finds the slip at the edges and not in the lines.
+    if inks > 1 { if light is .Some(z) {
+        let by = Mat.shift(fmax(a.doc.w, a.doc.h) * 0.0021, fmax(a.doc.w, a.doc.h) * 0.0014)
+        for i in 0..out[z].items.len() {
+            let s = a.pool[out[z].items[i]].sh.clone()
+            s.map(by)
+            out[z].items[i] = a.alloc(move s)
+        }
+    } }
+    a.doc.layers = move out
+    a.cur = a.doc.layers.len() - 1
+    a.nodes.clear()
+    a.sync_dirty()
+    a.touch()
+    a.say(if inks > 0 { "Printed in $inks ${if inks == 1 { "ink" } else { "inks" }}. Undo brings your drawing back" } else { "Printed. Undo brings your drawing back" })
+    true
+}

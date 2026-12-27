@@ -1,0 +1,100 @@
+/// Plain geometry of strokes in the Illustrator file: their width on the whole, and where a flat nib has to stop.
+namespace drawslop
+
+/// How wide a stroke is to either side on the whole: every piece counts as much as it is long.
+fn middle_half(r: Vec<R>) -> f32 {
+    if r.len() == 0 { return 0.0 }
+    let sum: f32 = 0.0
+    let len: f32 = 0.0
+    for i in 1..r.len() {
+        let l = fmax(r[i].s - r[i - 1].s, 0.0)
+        sum += (r[i].h + r[i - 1].h) * 0.5 * l
+        len += l
+    }
+    if len > 0.0 { sum / len } else { r[r.len() / 2].h }
+}
+/// What a nib that is `far` long to either side covers past both ends of its line, as outlines for a mask. .None where the stroke itself comes there.
+fn nib_ends(r: Vec<R>, far: f32) -> Option<Vec<AiBit>> {
+    let n = r.len()
+    if n < 2 || far <= 0.0 { return .None }
+    let big = far * 1.08
+    let len = r[n - 1].s
+    let out: Vec<AiBit> = []
+    for last in [false, true] {
+        let e = if last { r[n - 1] } else { r[0] }
+        let d = e.d.unit()
+        if d.len() < 0.5 { return .None }
+        if !last { d = d.mul(-1.0) }
+        let side = d.perp()
+        for q in r {
+            let away = if last { len - q.s } else { q.s }
+            if away < far * 1.5 { continue }
+            let g = q.p.sub(e.p)
+            let x = g.dot(d)
+            if x > 0.0 - q.h && x < big + q.h && std.f32.abs(g.dot(side)) < big + q.h { return .None }
+        }
+        out.push(AiBit { q: [poly_path([e.p.add(side.mul(big)), e.p.add(side.mul(big)).add(d.mul(big)), e.p.sub(side.mul(big)).add(d.mul(big)), e.p.sub(side.mul(big))])], op: 1.0 })
+    }
+    .Some(out)
+}
+/// Shorter than so many of its half widths a stroke is one patch of paint, and nobody sees the way the pen went in it; and which share of it has to turn on
+/// the spot for its line to be of no use.
+const BLOB_LONG: f32 = 6.0
+const BLOB_TURNS: f32 = 0.1
+/// A calmer line for the artwork of a stroke that went to and fro within its own width. Illustrator swings artwork about at every such turn: a bumpy
+/// rim becomes a smooth arch with a hole in it. The paint is the same, as the artwork is taken off along the line it gets.
+fn blob_line(q: Path, b: Brush) -> Option<(Path, Vec<R>)> {
+    if q.closed || q.a.len() < 3 { return .None }
+    let r = paint_run(q, b)
+    if r.len() < 3 { return .None }
+    let big: f32 = 0.0
+    for e in r { big = fmax(big, e.h) }
+    let len = r[r.len() - 1].s
+    if len < big * 0.7 || len > middle_half(r) * BLOB_LONG || on_the_spot(r) < BLOB_TURNS { return .None }
+    let w = calm_way(q, r)
+    // Where no line through its places is calm, a straight one the way it lies is as good, as for a tap.
+    let on = if w.q.a.len() > 1 && w.r.len() > 1 && on_the_spot(w.r) <= 0.03 && hairpins(w.r).len() == 0 { w.q.clone() } else { laid_straight(r, big) }
+    let o = own_line(on, Brush { size: big * 2.0, min_size: 0.0 }, false)
+    if o.1.len() < 2 { return .None }
+    .Some((o.0.clone(), o.1.clone()))
+}
+/// A straight line through the middle of a patch along its longer side: as long as the way the pen went there, but no shorter than half as long as it is wide.
+fn laid_straight(r: Vec<R>, big: f32) -> Path {
+    let mid = P {}
+    let all: f32 = 0.0
+    for i in 1..r.len() {
+        let l = r[i].s - r[i - 1].s
+        mid = mid.add(r[i].p.add(r[i - 1].p).mul(l * 0.5))
+        all += l
+    }
+    mid = mid.mul(1.0 / fmax(all, 0.0001))
+    // The way it lies: angles count double, so up and down are one.
+    let axis = P {}
+    for i in 1..r.len() {
+        let g = r[i].p.sub(mid)
+        axis = axis.add(pt(g.x * g.x - g.y * g.y, 2.0 * g.x * g.y).mul(r[i].s - r[i - 1].s))
+    }
+    let turn = if axis.len() > 0.0001 { std.f32.atan2(axis.y, axis.x) * 0.5 } else { 0.0 }
+    let d = pt(std.f32.cos(turn), std.f32.sin(turn))
+    let lo: f32 = 0.0
+    let hi: f32 = 0.0
+    for e in r {
+        let x = e.p.sub(mid).dot(d)
+        lo = fmin(lo, x)
+        hi = fmax(hi, x)
+    }
+    let less = fmax(big - (hi - lo), 0.0) * 0.5
+    let a = corner_at(mid.add(d.mul(lo - less)))
+    let b = corner_at(mid.add(d.mul(hi + less)))
+    a.w = 1.0
+    b.w = 1.0
+    Path { a: [a, b] }
+}
+/// Whether a piece that was cut off a stroke has no paint: the dabs go on as they lay in the whole one, and none of them falls in so short a piece.
+fn leaves_nothing(s: Shape, q: Path, art: Vec<Art>) -> bool {
+    if q.whole.len() == 0 || s.brush.mode != MODE_DAB || s.brush.dab.tool != 0 { return false }
+    let r = paint_run(q, s.brush)
+    if r.len() == 0 { return true }
+    if r[r.len() - 1].s > s.brush.size { return false }
+    marks_of(Shape { paths: [q.clone()], ..s.clone() }, art).len() == 0
+}

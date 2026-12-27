@@ -1,0 +1,22 @@
+/// A drawing read in parts is the one read in one go.
+namespace drawslop
+
+pub test "a drawing read on every core is the same drawing" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = App {}
+        a.sync_dirty()
+        a.reset()
+        a.doc.layers[0].name = "a \"shapes\":[{ and }],\"areas\":[ in a name"
+        for i in 0..40u64 { let _ = a.add(Shape { paths: [poly_path([pt(i.to_f32(), 0.0), pt(90.0, 40.0)]), poly_path([pt(1.0, 2.0), pt(3.0, i.to_f32())])], fill: i % 2 == 0, tex: if i == 7 { "},{\"paths\":" } else { "" } }) }
+        let t = a.encode(true)
+        let .Some(f) = read_doc(t) else { assert false }
+        assert f.shapes.len() == 40 && std.json.encode(f) == t
+        // Cut between any two strokes.
+        let b: [u8] = t
+        let .Some(z) = strokes_in(b) else { assert false }
+        let n: u64 = 0
+        for c in cuts_in(b, z.0, z.1, 10) { if (try some_strokes(b[c.0..c.1])).ok() is .Some(v) { n += v.len() } }
+        assert n == 40
+        assert read_doc("{\"v\":1,\"shapes\":[{\"paths\":[]},{\"pa").is_none() && read_doc("").is_none()
+    }
+}

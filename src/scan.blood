@@ -1,0 +1,129 @@
+/// A texture shape from a photo or a scan: only for those who have one, the shelf is full without it.
+namespace drawslop
+
+const SCAN_KEY: u64 = 5900
+/// The picture in greys, large for the shape itself and small for the preview. ink and speck run 0 .. 1.
+pub struct Take { px: Vec<u8> = [], w: u64 = 0, h: u64 = 0, small: Vec<u8> = [], sw: u64 = 0, sh: u64 = 0, ink: f32 = 0.5, speck: f32 = 0.15, flip: bool = false, name: str = "" }
+
+/// Where a picture splits best into light and dark (Otsu): the two halves differ most from each other.
+pub fn best_split(px: Vec<u8>) -> f32 {
+    let n: Vec<f64> = Vec.filled(256, 0.0)
+    for c in px { n[c.to_u64()] += 1.0 }
+    let all: f64 = 0.0
+    let sum: f64 = 0.0
+    for i in 0..256u64 {
+        all += n[i]
+        sum += n[i] * i.to_f64()
+    }
+    let w: f64 = 0.0
+    let m: f64 = 0.0
+    let best: f64 = -1.0
+    let from: f32 = 127.0
+    let to = from
+    for i in 0..255u64 {
+        w += n[i]
+        m += n[i] * i.to_f64()
+        if w <= 0.0 || w >= all { continue }
+        let d = m / w - (sum - m) / (all - w)
+        let v = w * (all - w) * d * d
+        // Between two clear heaps every place is as good as the next: the middle of those.
+        if v > best * 1.000001 {
+            best = v
+            from = i.to_f32()
+            to = from
+        } else { if v > best * 0.999999 { to = i.to_f32() } }
+    }
+    (from + to) * 0.5 + 0.5
+}
+/// How strongly each spot is ink, 127.5 on the border.
+pub fn scan_ink(px: Vec<u8>, ink: f32, flip: bool) -> Vec<u8> {
+    let at = ink * 255.0
+    let o: Vec<u8> = []
+    for c in px { o.push(clampf(127.5 + (if flip { c.to_f32() - at } else { at - c.to_f32() }) * 5.0, 0.0, 255.0).to_u8()) }
+    o
+}
+/// Asks for a photo and opens the window for it.
+pub fn App.scan_photo(mut a: App) needs { Host, std.sys.Fs } {
+    let .Some(p) = a.ask(5) else { return }
+    let s = Take { name: plain(file_name(p)) }
+    let size: Vec<f32> = [0.0, 0.0]
+    for k in 0..2u64 {
+        let most: u64 = if k == 0 { 1600 } else { 560 }
+        let px: Vec<u8> = Vec.filled(most * most, 0)
+        if Host.grey(p, most.to_u32(), mut px, mut size) == 0 || size[0] < 8.0 || size[1] < 8.0 { return a.say("Could not read that photo") }
+        let w = size[0].to_u64()
+        let h = size[1].to_u64()
+        px.truncate(w * h)
+        if k == 0 {
+            s.w = w
+            s.h = h
+            s.px = move px
+        } else {
+            s.sw = w
+            s.sh = h
+            s.small = move px
+        }
+    }
+    s.ink = best_split(s.small) / 255.0
+    // Whatever runs along the edge of the photo is most likely the ground.
+    let dark: u64 = 0
+    for x in 0..s.sw { if s.small[x].to_f32() < s.ink * 255.0 { dark += 1 } }
+    for y in 0..s.sh { if s.small[y * s.sw].to_f32() < s.ink * 255.0 { dark += 1 } }
+    s.flip = dark * 2 > s.sw + s.sh
+    a.scan = move s
+    a.scan_new()
+    a.pop = .Scan
+}
+/// Has the preview made again. The old one stays in sight until then.
+fn App.scan_new(mut a: App) {
+    let key = LITTLE + SCAN_KEY
+    for w in a.want { if w.kind == 0 && w.key == key { return } }
+    for i in 0..a.tip_at.len() { if a.tip_at[i].key == key { a.want.push(Want { kind: 0, slot: i, key: key }) } }
+}
+/// Pixels along the side of the preview.
+pub const SCAN_SIDE: u64 = 560
+fn Take.least(s: Take, w: u64) -> f32 {
+    let e = s.speck * 26.0 * w.to_f32() / 1600.0
+    fmax(e * e, 0.5)
+}
+pub fn scan_tile(s: Take) -> Vec<u8> {
+    if s.sw == 0 || s.sh == 0 { return Vec.filled(SCAN_SIDE * SCAN_SIDE * 2, 0) }
+    mine_tile(Keepsake { tex: trace_px(scan_ink(s.small, s.ink, s.flip), s.sw, s.sh, s.least(s.sw)), aspect: s.sw.to_f32() / s.sh.to_f32() }, SCAN_SIDE * 2)
+}
+pub const SCAN_TILE: u64 = SCAN_KEY
+pub fn App.scan_window(mut a: App) needs { Host, std.sys.Fs } {
+    let d = a.dpi
+    let t = a.theme()
+    let w = 380.0 * d
+    let h = 624.0 * d
+    let x = (a.w - 52.0 * d - w) * 0.5
+    let y = a.tall_panel(x, fmax((a.h - h) * 0.5, a.top() + 8.0 * d), w, h)
+    let ix = x + 18.0 * d
+    let iw = w - 36.0 * d
+    a.text(2, ix, y + 28.0 * d, "Shape from a photo", t.ink)
+    a.box(ix, y + 52.0 * d, iw, iw, 10.0 * d, rgb(0xffffff))
+    a.little = true
+    a.stamp_ui(SCAN_KEY - STAMP_KEY, ix + iw * 0.5, y + 52.0 * d + iw * 0.5, iw * 0.5 - 6.0 * d, rgb(0x17191f))
+    a.little = false
+    let q = y + 62.0 * d + iw
+    let ink = a.slider(4250, ix, q, iw, "How much ink", a.scan.ink, 0.02, 0.98, 1.0, 0)
+    let speck = a.slider(4251, ix, q + 48.0 * d, iw, "Smallest speck", a.scan.speck, 0.0, 1.0, 1.0, 0)
+    let turn = a.switch(4252, ix, q + 96.0 * d, iw, "Light parts are the ink", a.scan.flip)
+    if ink != a.scan.ink || speck != a.scan.speck || turn {
+        a.scan.ink = ink
+        a.scan.speck = speck
+        if turn { a.scan.flip = !a.scan.flip }
+        a.scan_new()
+    }
+    let half = iw * 0.5
+    if a.btn(4253, ix, q + 142.0 * d, half - 4.0 * d, 44.0 * d, "Done", true) {
+        let s = std.mem.replace(mut a.scan, Take {})
+        a.pop = .None
+        let tex = trace_px(scan_ink(s.px, s.ink, s.flip), s.w, s.h, s.least(s.w))
+        if unpack_parts(tex).len() == 0 || tex.len() < 24 { return a.say("There is no ink in that: move the slider") }
+        let aspect = s.w.to_f32() / s.h.to_f32()
+        a.keep_shape(tex, aspect, s.name)
+        a.place_ink(tex, aspect, STAMP_NAMES.len())
+    }
+    if a.btn(4254, ix + half + 4.0 * d, q + 142.0 * d, half - 4.0 * d, 44.0 * d, "Cancel", false) { a.pop = .None }
+}

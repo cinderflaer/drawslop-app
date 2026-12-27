@@ -1,0 +1,159 @@
+/// The grain of a layer in an Illustrator file. In the app such a layer is a print plate: paint shows only where a tile of noise, laid over and over,
+/// lies below the amount of ink; that goes for all that was there when the grain was burnt in, or for the whole layer while it is switched on.
+/// In the file that is one mask over those items, filled with one swatch. Fills and strokes under it stay the paths they are, in their own colours.
+/// Every pattern with every amount of ink is one swatch, whatever its size, place and turn: those are how it is laid down.
+namespace drawslop
+
+/// How many points one swatch may have.
+const SCREEN_POINTS: u64 = 9000
+/// How large the piece in the swatch is, in units of the canvas. Rows of dots have so many cells to a side.
+const SCREEN_WIDE: f32 = 200.0
+const SCREEN_CELLS: u64 = 8
+
+/// What grain_code() packed: pattern, size, which run, screen angle, and the share that gets ink.
+pub struct Screen { kind: u64 = 0, size: f32 = 1.0, run: u64 = 0, turn: u64 = 0, ink: f32 = 1.0 }
+pub fn screen_of(code: u64) -> Option<Screen> {
+    if code % 16 == 0 { return .None }
+    let s = Screen { kind: code % 16 - 1, size: std.f32.exp2(((code / 16 % 128).to_f32() - 64.0) / 8.0), run: code / 2048 % 16, turn: code / 32768 % 4, ink: (code / 131072 % 32).to_f32() / 31.0 }
+    // All ink: a plate without grain.
+    if s.ink > 0.998 || s.kind > 10 { .None } else { .Some(s) }
+}
+fn Screen.rows(s: Screen) -> bool { s.kind > 7 }
+/// The name of its swatch, the same for all that can share it.
+pub fn Screen.word(s: Screen) -> str {
+    let name = "Print"
+    for i in 0..8u64 { if ink_look(i).kind == s.kind { name = INK_NAMES[i].clone() } }
+    "$name grain ${s.kind + 1}, ${std.f32.round(s.ink * 100.0).to_u64()}% ink"
+}
+/// From the swatch to the canvas. `to`: from the canvas to where the grain was made.
+pub fn Screen.laid(s: Screen, to: Mat) -> Mat {
+    let z = s.size * (if s.rows() { 0.11 } else { 0.0047 })
+    let f = if s.rows() { [0.2617994f32, 1.3089969, 0.0, 0.7853982][s.turn] } else { 0.0 }
+    // The swatch is SCREEN_WIDE for one round of the tile, or for so many cells.
+    let k = SCREEN_WIDE / (if s.rows() { SCREEN_CELLS.to_f32() } else { 1.0 })
+    let c = std.f32.cos(f) * z * k
+    let n = std.f32.sin(f) * z * k
+    let off = if s.rows() { P {} } else { pt(frac_of(s.run.to_f32() * 0.618034 + 0.13) * k, frac_of(s.run.to_f32() * 0.754878 + 0.29) * k) }
+    let m = to.then(Mat { a: c, b: n, c: 0.0 - n, d: c, e: off.x, f: off.y })
+    let det = m.a * m.d - m.b * m.c
+    if std.f32.abs(det) < 1.0e-12 { return Mat {} }
+    Mat { a: m.d / det, b: 0.0 - m.b / det, c: 0.0 - m.c / det, d: m.a / det, e: (m.c * m.f - m.d * m.e) / det, f: (m.b * m.e - m.a * m.f) / det }
+}
+/// Where the grain burnt into a layer lies now.
+fn burn_way(s: Shape) -> Mat {
+    let g = burn_row(s)
+    Mat { a: g.r1, b: g.b1, c: g.g1, d: g.a1, e: g.scale, f: g.amount }
+}
+/// What lies in the swatch: outlines, whether they are what gets ink or what stays bare, and how wide and high it is.
+pub fn Screen.pieces(s: Screen) -> (Vec<Path>, bool, f32, f32) {
+    let out: Vec<Path> = []
+    if s.rows() {
+        let cell = SCREEN_WIDE / SCREEN_CELLS.to_f32()
+        // Dots that reach into the next cell come from there as well.
+        for y in 0..SCREEN_CELLS + 2 { for x in 0..SCREEN_CELLS + 2 {
+            let c = pt((x.to_f32() - 0.5) * cell, (y.to_f32() - 0.5) * cell)
+            match s.kind {
+                8 => {
+                    let h = cell * (if s.ink < 0.7854 { std.f32.sqrt(s.ink / 3.1415927) } else { 0.7071 - std.f32.sqrt((1.0 - s.ink) / 5.0) })
+                    out.push(ellipse_path(c, h, h))
+                }
+                9 => if x == 0 {
+                    let h = cell * s.ink * 0.5
+                    out.push(poly_path([pt(-2.0, c.y - h), pt(SCREEN_WIDE + 2.0, c.y - h), pt(SCREEN_WIDE + 2.0, c.y + h), pt(-2.0, c.y + h)]))
+                }
+                _ => {
+                    let h = cell * std.f32.sqrt(s.ink) * 0.5
+                    out.push(poly_path([pt(c.x - h, c.y - h), pt(c.x + h, c.y - h), pt(c.x + h, c.y + h), pt(c.x - h, c.y + h)]))
+                }
+            }
+        } }
+        return (out, true, SCREEN_WIDE, SCREEN_WIDE)
+    }
+    // The tile of noise, as the graphics card reads it. The rarer of the two is outlined: specks of paper in ink, or of ink on paper.
+    let px = ink_pattern(s.kind % 4)
+    let n = INK_SIDE
+    let gain = [1.025f32, 1.05, 1.015, 1.07][s.kind % 4]
+    let edge = clampf((s.ink - 0.5) / gain + 0.5, 0.004, 0.996)
+    let inked = s.ink < 0.5
+    let full: Vec<u8> = []
+    for i in 0..n * n {
+        let v = px[i * 4 + s.kind % 4]
+        if s.kind > 3 { v = 255 - v }
+        full.push(if inked { 255 - v } else { v })
+    }
+    let at = clampf((if inked { 1.0 - edge } else { edge }) * 255.0, 1.0, 254.0)
+    let want = if inked { s.ink } else { 1.0 - s.ink }
+    let k = SCREEN_WIDE / n.to_f32()
+    let whole = screen_trace(full, n, n, at, want, k)
+    if whole.1 <= SCREEN_POINTS { return (whole.0, inked, SCREEN_WIDE, SCREEN_WIDE) }
+    // Fine grain would take too many points: a smaller piece of it then, that repeats without a seam as well.
+    let c = clampf(n.to_f32() * std.f32.sqrt(SCREEN_POINTS.to_f32() / whole.1.to_f32()), 110.0, n.to_f32() * 0.85).to_u64()
+    let m: Vec<u8> = []
+    for y in 0..c { for x in 0..c { m.push(full[y * n + x]) } }
+    let lap = c / 9
+    let w = best_repeat(m, c, c, lap, false)
+    let h = best_repeat(m, c, c, lap, true)
+    let two = flipped_over(wound(flipped_over(wound(m, c, c, w, lap), w, c), c, w, h, lap), h, w)
+    (screen_trace(two, w, h, at, want, k).0, inked, w.to_f32() * k, h.to_f32() * k)
+}
+/// Outlines around what is above `at` in a picture that repeats, so many that they cover `want` of it; and how many points they have.
+fn screen_trace(v: Vec<u8>, w: u64, h: u64, from: f32, want: f32, k: f32) -> (Vec<Path>, u64) {
+    // With a rim of what comes next, so nothing ends where the piece does.
+    let rim: u64 = 4
+    let pw = w + rim * 2
+    let ph = h + rim * 2
+    let m: Vec<u8> = []
+    for y in 0..ph { for x in 0..pw { m.push(v[(y + h - rim) % h * w + (x + w - rim) % w]) } }
+    let out: Vec<Path> = []
+    let points: u64 = 0
+    let at = from
+    for _ in 0..7u64 {
+        out = []
+        points = 0
+        let sum: f32 = 0.0
+        let r = borders(over_tone(m, pw, ph, at), m, Shot { w: pw, h: ph }, Tinted {}, 2.0)
+        let begin: u64 = 0
+        for e in r.ends {
+            let ring: Vec<P> = []
+            for i in begin..e { ring.push(r.p[i]) }
+            begin = e
+            let thin = thin_ring(ring, 0.35)
+            if thin.len() < 3 { continue }
+            sum += area(thin)
+            points += thin.len()
+            let q = poly_path(thin)
+            q.map(Mat { a: k, d: k, e: 0.0 - rim.to_f32() * k, f: 0.0 - rim.to_f32() * k })
+            out.push(move q)
+        }
+        // The smallest specks are left out: the others make up for them, so that as much stays bare as should.
+        let off = want - std.f32.abs(sum) / (pw * ph).to_f32()
+        if std.f32.abs(off) < 0.004 { break }
+        at = clampf(at - off * 255.0, 1.0, 254.0)
+    }
+    (out, points)
+}
+/// The swatch, for the Swatches panel.
+fn AiFile.put_screen(mut w: AiFile, s: Screen) {
+    let v = s.pieces()
+    let ground: f64 = if v.1 { 0.0 } else { 1.0 }
+    w.put_swatch(s.word(), v.2, v.3, ground, [(1.0 - ground, v.0)])
+}
+/// Every swatch is there once.
+fn AiFile.need_screen(mut w: AiFile, s: Screen) {
+    if w.screens.contains(s.word()) { return }
+    w.screens.push(s.word())
+    w.put_screen(s)
+}
+/// The mask at the end of a group: all in it is seen through the grain. Past the canvas nothing is hidden.
+fn AiFile.put_screen_mask(mut w: AiFile, s: Screen, to: Mat, blend: u64) {
+    w.o.push_str("$MASK_OPEN%_0 /Bool (Clipping) ,\n%_0 /Bool (Disabled) ,\n%_X=\n%_0 Ae\n%_u\n%_4 As\n")
+    w.put_piece(s.word(), s.laid(to), far_around(w.zone))
+    w.need_screen(s)
+    w.mask_shut_as("Grain", blend)
+}
+/// The canvas and a quarter of it more on every side.
+fn far_around(z: Zone) -> Vec<P> {
+    let more = fmax(z.w, z.h) * 0.25
+    [pt(z.x - more, z.y - more), pt(z.x + z.w + more, z.y - more), pt(z.x + z.w + more, z.y + z.h + more), pt(z.x - more, z.y + z.h + more)]
+}
+fn burnt_screen(s: Shape) -> Option<Screen> { if s.burn.len() < 9 { .None } else { screen_of(s.burn[0].to_u64()) } }

@@ -1,0 +1,1852 @@
+/// Pointer, touch and keyboard input, and what each tool does with it.
+namespace drawslop
+
+/// Splits a cubic at t and returns the middle piece between two parameters.
+pub fn piece(a: P, b: P, c: P, d: P, t0: f32, t1: f32) -> (P, P, P, P) {
+    let p0 = cubic(a, b, c, d, t0)
+    let p3 = cubic(a, b, c, d, t1)
+    let k = (t1 - t0) / 3.0
+    (p0, p0.add(slope(a, b, c, d, t0).mul(k)), p3.sub(slope(a, b, c, d, t1).mul(k)), p3)
+}
+pub fn slope(a: P, b: P, c: P, d: P, t: f32) -> P {
+    let m = 1.0 - t
+    b.sub(a).mul(3.0 * m * m).add(c.sub(b).mul(6.0 * m * t)).add(d.sub(c).mul(3.0 * t * t))
+}
+/// Cuts out of a path what the eraser, a disc of radius `r` moving from e0 to e1, runs over. `.None` means it was not touched.
+/// `ends` is the drawn half width at factor 1: the round ends a cut leaves then stop at the eraser's edge instead of filling the gap.
+pub fn cut_path(q: Path, e0: P, e1: P, r: f32, ends: f32) -> Option<Vec<Path>> {
+    let n = q.a.len()
+    let m = q.segs()
+    if m == 0 { return if n > 0 && seg_dist(q.a[0].p, e0, e1) < r { .Some([]) } else { .None } }
+    // Stretches that disappear, in segment numbers. Only those the eraser really crosses count.
+    let gone: Vec<(f64, f64)> = []
+    let from: f64 = -1.0
+    let deep = false
+    let last: f64 = 0.0
+    let most: f32 = 0.0
+    for e in q.ws { most = fmax(most, e.w) }
+    if !way_near(q, e0, e1, r, ends) { return .None }
+    let rule = if q.marked() { ruler(q) } else { Ruler {} }
+    for k in 0..m {
+        let a = q.a[k]
+        let b = q.a[(k + 1) % n]
+        let wide = r + ends * (if q.ws.len() > 0 { most } else { fmax(a.w, b.w) })
+        // The handles hold the curve in, so a segment far from the eraser is skipped whole.
+        let lo = pt(fmin(fmin(a.p.x, a.o.x), fmin(b.i.x, b.p.x)), fmin(fmin(a.p.y, a.o.y), fmin(b.i.y, b.p.y)))
+        let hi = pt(fmax(fmax(a.p.x, a.o.x), fmax(b.i.x, b.p.x)), fmax(fmax(a.p.y, a.o.y), fmax(b.i.y, b.p.y)))
+        let away = lo.x - wide > fmax(e0.x, e1.x) || hi.x + wide < fmin(e0.x, e1.x) || lo.y - wide > fmax(e0.y, e1.y) || hi.y + wide < fmin(e0.y, e1.y)
+        let len = a.p.dist(a.o) + a.o.dist(b.i) + b.i.dist(b.p)
+        let steps: u64 = if away { 1 } else { clampf(len / fmax(r * 0.4, 0.002), 8.0, 1200.0).to_u64() }
+        for j in 0..=steps {
+            if j == 0 && k > 0 { continue }
+            let t = j.to_f32() / steps.to_f32()
+            let g = k.to_f64() + t.to_f64()
+            let s = if away { S {} } else { path_in(q, rule, k, t) }
+            let d = if away { 1.0e9 } else { seg_dist(s.p, e0, e1) }
+            let now = d < r + ends * s.w
+            if now != (from >= 0.0) {
+                let u = last
+                let v = g
+                let kk = k
+                for _ in 0..18u64 {
+                    let mid = (u + v) * 0.5
+                    let z = path_in(q, rule, kk, (mid - k.to_f64()).to_f32())
+                    if (seg_dist(z.p, e0, e1) < r + ends * z.w) == now { v = mid } else { u = mid }
+                }
+                if now {
+                    from = if g == 0.0 { 0.0 } else { (u + v) * 0.5 }
+                    deep = false
+                } else {
+                    if deep { gone.push((from, (u + v) * 0.5)) }
+                    from = -1.0
+                }
+            }
+            if d < r { deep = true }
+            last = g
+        }
+    }
+    let end = m.to_f64()
+    if from >= 0.0 {
+        // On a closed path the last stretch may only be shallow because its deep part comes after the seam.
+        if deep || (q.closed && gone.len() > 0 && gone[0].0 == 0.0) { gone.push((from, end)) }
+    }
+    if gone.len() == 0 { return .None }
+    let out: Vec<Path> = []
+    let g = gone.len()
+    let least = fmin(r * 0.1, 0.05)
+    let round = q.closed && gone[0].0 > 0.0 && gone[g - 1].1 < end
+    if !round { keep_part(mut out, q, 0.0, gone[0].0, least) }
+    for k in 1..g { keep_part(mut out, q, gone[k - 1].1, gone[k].0, least) }
+    keep_part(mut out, q, gone[g - 1].1, if round { end + gone[0].0 } else { end }, least)
+    .Some(move out)
+}
+/// Whether the eraser comes near any segment at all, so that a line far from it costs next to nothing.
+fn way_near(q: Path, e0: P, e1: P, r: f32, ends: f32) -> bool {
+    let most: f32 = 0.0
+    for e in q.ws { most = fmax(most, e.w) }
+    let lo = pt(fmin(e0.x, e1.x), fmin(e0.y, e1.y))
+    let hi = pt(fmax(e0.x, e1.x), fmax(e0.y, e1.y))
+    if q.segs() == 0 { return true }
+    for k in 0..q.segs() { if seg_near(q, k, lo, hi, r + ends * (if q.ws.len() > 0 { most } else { fmax(q.a[k].w, q.a[if k + 1 < q.a.len() { k + 1 } else { 0 }].w) })) { return true } }
+    false
+}
+priv fn keep_part(mut out: Vec<Path>, q: Path, from: f64, to: f64, least: f32) {
+    let p = sub_path(q, from, to)
+    let len: f32 = 0.0
+    for k in 1..p.a.len() { len += p.a[k].p.dist(p.a[k - 1].p) + p.a[k].p.dist(p.a[k].i) }
+    if len > least { out.push(move p) }
+}
+/// The nearest place on a set of paths: path, segment number plus part, and how far away.
+pub fn nearest_on(ps: Vec<Path>, p: P) -> (u64, f64, f32) {
+    let best: f32 = 1.0e30
+    let at: f64 = 0.0
+    let bj: u64 = 0
+    for j in 0..ps.len() {
+        let e = nearest_in(ps[j], p, best)
+        if e.1 < best {
+            at = e.0
+            best = e.1
+            bj = j
+        }
+    }
+    (bj, at, best)
+}
+/// The same on one path, when there is a place closer than `most`; else that comes back as the distance.
+pub fn nearest_in(q: Path, p: P, most: f32) -> (f64, f32) {
+    let best = most
+    let at: f64 = 0.0
+    let n = q.a.len()
+    for k in 0..q.segs() {
+        let a = q.a[k]
+        let b = q.a[(k + 1) % n]
+        // The handles hold the curve in: a segment whose box is further away than the best so far can't win.
+        let gx = fmax(fmax(fmin(fmin(a.p.x, a.o.x), fmin(b.i.x, b.p.x)) - p.x, p.x - fmax(fmax(a.p.x, a.o.x), fmax(b.i.x, b.p.x))), 0.0)
+        let gy = fmax(fmax(fmin(fmin(a.p.y, a.o.y), fmin(b.i.y, b.p.y)) - p.y, p.y - fmax(fmax(a.p.y, a.o.y), fmax(b.i.y, b.p.y))), 0.0)
+        if gx * gx + gy * gy > best * best { continue }
+        let m = clampf(flat_steps(a.p, a.o, b.i, b.p, 0.5).to_f32() * 2.0, 24.0, 96.0).to_u64()
+        let i: u64 = 0
+        let d = a.p.dist(p)
+        while i <= m {
+            let next = if i < m { cubic(a.p, a.o, b.i, b.p, (i + 1).to_f32() / m.to_f32()).dist(p) } else { 1.0e30 }
+            // On the way down there is no need to look closer yet.
+            if d >= best || next < d {
+                d = next
+                i += 1
+                continue
+            }
+            // Close in on the lowest point between the neighbours.
+            let u = clampf((i.to_f32() - 1.0) / m.to_f32(), 0.0, 1.0)
+            let v = clampf((i.to_f32() + 1.0) / m.to_f32(), 0.0, 1.0)
+            for _ in 0..24u64 {
+                let x = u + (v - u) * 0.382
+                let y = u + (v - u) * 0.618
+                if cubic(a.p, a.o, b.i, b.p, x).dist(p) < cubic(a.p, a.o, b.i, b.p, y).dist(p) { v = y } else { u = x }
+            }
+            let t = (u + v) * 0.5
+            best = fmin(d, cubic(a.p, a.o, b.i, b.p, t).dist(p))
+            at = k.to_f64() + t.to_f64()
+            d = next
+            i += 1
+        }
+    }
+    (at, best)
+}
+/// Opens a closed path, or splits an open one, at one place. Nothing is lost.
+pub fn split_path(q: Path, at: f64) -> Vec<Path> {
+    let m = q.segs().to_f64()
+    if q.closed { return [sub_path(q, at, at + m)] }
+    let out: Vec<Path> = []
+    if at > 0.0001 { out.push(sub_path(q, 0.0, at)) }
+    if at < m - 0.0001 { out.push(sub_path(q, at, m)) }
+    out
+}
+/// Is the point on the shape as drawn? Fills count inside, strokes count within their width.
+pub fn hits(a: App, id: u64, p: P, slack: f32) -> bool { hits_any(a, id, [p], slack) }
+/// Is the point on the painted line, or on the edge of a shape without one?
+pub fn on_line(a: App, id: u64, p: P, slack: f32) -> bool { on_line_any(a, id, [p], slack) }
+pub fn App.pick_shape(a: App, p: P) -> Option<u64> { a.pick_near(p, 7.0 * a.px() * a.dpi) }
+/// The shape whose colour is really under the pen; only when there is none, one close by.
+pub fn App.pick_exact(a: App, p: P) -> Option<u64> { if a.pick_near(p, a.px()) is .Some(id) { .Some(id) } else { a.pick_shape(p) } }
+pub fn App.pick_near(a: App, p: P, slack: f32) -> Option<u64> {
+    let n = a.doc.layers.len()
+    for pass in 0..2u64 {
+        for k in 0..n {
+            let l = n - 1 - k
+            if (pass == 0) != (l == a.cur) || !a.doc.layers[l].visible || a.doc.layers[l].ghost || a.doc.layers[l].locked { continue }
+            let m = a.doc.layers[l].items.len()
+            let no = a.ticked_some(a.fixed(l))
+            for j in 0..m {
+                let id = a.doc.layers[l].items[m - 1 - j]
+                if no.len() > 0 && no[id] { continue }
+                if hits(a, id, p, slack) { return .Some(id) }
+            }
+        }
+    }
+    .None
+}
+/// Plain strokes much wider than the eraser are carved like cut paper; cutting them across would take far more than was touched.
+priv fn carves(a: App, id: u64) -> bool {
+    let b = a.pool[id].sh.brush
+    a.pool[id].sh.stroke && b.mode == MODE_RIBBON && b.look.mat == 0 && b.press_op == 0.0 && a.eraser < b.size * 0.7
+}
+/// Drags that go by where the pen is, not by the way it came.
+pub fn App.only_last(a: App) -> bool { a.drag == .Move || a.drag == .Scale || a.drag == .Turn || a.drag == .Bend || a.drag == .Node || a.drag == .Round || a.drag == .HandleIn || a.drag == .HandleOut || a.drag == .Shape || a.drag == .Grad }
+/// Erases along the part of the way that is new. Once per picture: a line that is cut is worked out once then, however fast the pen reports.
+/// A cut waits until the one before it can be seen: in a heavy painting every new one made the painter start over, and nothing changed on the
+/// screen until the pen lifted. The way itself is kept, so nothing is skipped.
+pub fn App.erase_on(mut a: App, painting: bool) needs { Host, std.tasks.Tasks } {
+    if a.drag != .Erase || a.rub_hard || a.erased >= a.trail.len() { return }
+    let since = a.now - a.cut_at
+    if since >= 0.0 && (painting && since < 400.0 || since < a.cut_took) { return }
+    let info = GInfo {}
+    Host.info(mut info)
+    let from = info.ms
+    erase_way(mut a)
+    Host.info(mut info)
+    // As much time for the rest as this took, so the ring keeps up with the pen.
+    a.cut_took = fmin(info.ms - from, 100.0) * 2.0
+    a.cut_at = from
+}
+priv fn erase_way(mut a: App) needs { Host, std.tasks.Tasks } {
+    let n = a.trail.len()
+    if a.erased >= n { return }
+    let from = if a.erased > 0 { a.erased - 1 } else { 0 }
+    let way = a.trail.slice(from, n)
+    a.erased = n
+    let r = a.eraser * 0.5
+    let lo = way[0]
+    let hi = way[0]
+    for p in way {
+        lo = pt(fmin(lo.x, p.x), fmin(lo.y, p.y))
+        hi = pt(fmax(hi.x, p.x), fmax(hi.y, p.y))
+    }
+    let ids = a.in_reach()
+    // All pieces first, then what they look like, on every core.
+    let cut: Vec<(u64, u64)> = []
+    let made: Vec<Shape> = []
+    for id in ids {
+        if a.pool[id].lo.x - r > hi.x || a.pool[id].hi.x + r < lo.x || a.pool[id].lo.y - r > hi.y || a.pool[id].hi.y + r < lo.y { continue }
+        if !a.erase_cut {
+            if hits_any(a, id, way, r) { cut.push((id, 0)) }
+            continue
+        }
+        if a.pool[id].sh.fill || carves(a, id) {
+            if !a.trail_on && hits_any(a, id, way, r) { a.trail_on = true }
+            continue
+        }
+        if !a.pool[id].sh.stroke { continue }
+        if cut_along(a.pool[id].sh, way, r) is .Some(v) {
+            cut.push((id, v.len()))
+            for z in v { made.push(z.clone()) }
+        }
+    }
+    if cut.len() == 0 { return }
+    a.mark_rub()
+    let by = a.alloc_all(move made)
+    let at: u64 = 0
+    for q in cut {
+        a.swap_cut(q.0, by.slice(at, at + q.1))
+        at += q.1
+    }
+}
+/// What stays of a stroke along a stretch of the eraser's way. .None when it was not touched.
+pub fn cut_along(s: Shape, way: [P], r: f32) -> Option<Vec<Shape>> {
+    let size = s.brush.size
+    // The eraser reaches the painted edge, not just the centre line.
+    let reach = r + size * 0.12
+    let parts: Vec<Shape> = []
+    let hit = false
+    for k in 0..way.len() {
+        if k == 0 && way.len() > 1 { continue }
+        let p0 = way[if k > 0 { k - 1 } else { 0 }]
+        let p1 = way[k]
+        if !hit {
+            let any = false
+            for q in s.paths { if way_near(q, p0, p1, reach, size * 0.38) { any = true } }
+            if !any { continue }
+        }
+        let next: Vec<Shape> = []
+        let now = false
+        for j in 0..(if hit { parts.len() } else { 1 }) {
+            let from: view Shape = if hit { parts[j] } else { s }
+            for q in from.paths {
+                match cut_path(q, p0, p1, reach, size * 0.38) {
+                    .Some(v) => {
+                        now = true
+                        for z in v { next.push(piece_of(from, q, z)) }
+                    }
+                    .None => next.push(Shape { paths: [q.clone()], ..from.to_owned() })
+                }
+            }
+        }
+        if now {
+            parts = move next
+            hit = true
+        }
+    }
+    if hit { .Some(parts) } else { .None }
+}
+/// What the eraser covered, as clean outlines: discs joined by bands.
+pub fn trail_solid(t: [P], size: f32) -> Vec<Path> {
+    let v: Vec<S> = []
+    for p in t { v.push(S { p: p }) }
+    if v.len() == 1 { return [ellipse_path(t[0], size * 0.5, size * 0.5)] }
+    solid_paths(Shape { paths: [fit(v, false, size * 0.01, 9.0)], brush: Brush { size: size, min_size: 1.0 } })
+}
+/// Filled shapes and very wide strokes are cut once, on release, with the whole eraser trail.
+priv fn erase_fills(mut a: App) needs { Host } {
+    if !a.erase_cut || a.trail.len() == 0 || !a.trail_on { return }
+    let cut = trail_solid(a.trail, a.eraser)
+    let all: Vec<P> = []
+    for p in a.trail { all.push(p) }
+    let bb = bounds([move all])
+    let r = a.eraser * 0.5
+    let ids = a.in_reach()
+    for id in ids {
+        let wide = !a.pool[id].sh.fill && carves(a, id)
+        if !a.pool[id].sh.fill && !wide { continue }
+        if a.pool[id].lo.x > bb.1.x + r || a.pool[id].hi.x < bb.0.x - r || a.pool[id].lo.y > bb.1.y + r || a.pool[id].hi.y < bb.0.y - r { continue }
+        let s = a.pool[id].sh.clone()
+        if combine_paths(if wide { solid_paths(s) } else { s.paths.clone() }, cut, .Intersect, true).len() == 0 { continue }
+        if wide {
+            if split_wide(s, a.trail, r) is .Some(v) {
+                let by: Vec<u64> = []
+                for z in v { by.push(a.alloc(z.clone())) }
+                a.mark_rub()
+                a.swap_cut(id, by)
+                continue
+            }
+            a.say("Only its edge was cut, so this line is a shape now. Go right across it to cut it in two")
+            s = s.as_fill(solid_paths(s))
+        }
+        s.paths = combine_paths(s.paths, cut, .Subtract, true)
+        a.mark_rub()
+        if s.paths.len() == 0 {
+            a.swap_cut(id, [])
+            continue
+        }
+        let n = a.alloc(move s)
+        a.swap_cut(id, [n])
+    }
+}
+pub fn App.new_shape(a: App, move ps: Vec<Path>) -> Shape {
+    let from = if ps.len() > 0 && ps[0].a.len() > 0 { ps[0].a[0].p } else { P {} }
+    Shape { wipe: a.wiping(), lie: new_lie(a.brush, from, a.next_seed), paths: move ps, sc: if a.lent { Col { a: 1.0 } } else { a.col }, sc2: if a.lent { Col { a: 1.0 } } else { a.col2 }, brush: a.brush, seed: a.next_seed }
+}
+/// The brush behind the eraser: round, hard, the same width whatever the pressure.
+pub fn rubber(size: f32) -> Brush {
+    Brush { mode: MODE_DAB, size: size, min_size: 1.0, smooth: 0.15, dab: Dab { main: Tip { spacing: 0.04, flow: 1.0, contrast: 0.0 }, ps: .Some(Ps { a: PsTip { hard: 1.0 } }), p_grain: 0.0, tool: 3 } }
+}
+/// The brush in hand as an eraser: the same tip, grain, size and pressure, so what it takes away looks like what it paints.
+/// Dabs have a tool for it; everything else is drawn as always and clears instead of paints (`Shape.wipe`).
+pub fn biting(b: Brush) -> Brush {
+    if b.mode == MODE_DAB { return Brush { dab: Dab { tool: 3, ..b.dab }, ..b } }
+    // Water and oil that flow have nothing to flow with here: their dry looks take over.
+    if b.mode == MODE_WATER { return Brush { mode: MODE_RIBBON, look: Look { mat: 5, ..b.look }, ..b } }
+    if b.mode == MODE_OIL { return Brush { mode: MODE_RIBBON, look: Look { mat: 4, amount: 0.95, scale: 1.0, rough: 0.2 }, ..b } }
+    b
+}
+/// The circle erases with the brush in hand; the Eraser tool does so when set to Brush.
+pub fn App.own_eraser(a: App) -> bool { if a.tool == .Eraser { a.erase_how == 3 } else { (a.tmp_erase || a.circle) && !a.cuts() } }
+/// Whether the stroke being drawn clears by being a shape that clears.
+pub fn App.wiping(a: App) -> bool { a.lent && a.brush.mode != MODE_DAB }
+/// Whether the pointer is erasing right now, in whichever way.
+pub fn App.rubbing(a: App) -> bool { a.drag == .Erase || (a.drag == .Ink && a.lent) }
+/// Puts the painting brush back in the hand after erasing.
+pub fn App.take_back(mut a: App) {
+    if !a.lent { return }
+    a.lent = false
+    a.brush = a.own_brush
+}
+/// The stroke under the pen has its path: it goes into the drawing, or takes away from it.
+pub fn App.stroke_done(mut a: App, q: Path) needs { Host, std.tasks.Tasks } {
+    let made = a.new_shape([q.clone()])
+    made.atop = a.inside_now()
+    if a.area_now() { a.keep_within(mut made) }
+    let kept = false
+    if a.lent && a.picky() {
+        let sel = a.sel.clone()
+        let to = a.rub_place(made)
+        if to is .Some(q) {
+            a.cur = q.0
+            let n = a.doc.layers[q.0].items.len()
+            commit(mut a, made)
+            a.put_after(q.0, a.doc.layers[q.0].items.len() - n, q.1)
+            a.sel = move sel
+        }
+        a.take_back()
+        a.tmp_erase = false
+        return
+    }
+    if a.lent { for m in a.mirrors() {
+        let c = made.clone()
+        for q in mut c.paths { q.map(m) }
+        if a.over_locked(c) { kept = true }
+    } }
+    if kept {
+        a.take_back()
+        a.tmp_erase = false
+        return a.say("This goes over a locked group, so nothing was erased")
+    }
+    // Rubbing where there is no paint takes nothing away, so there is nothing to undo either.
+    if !a.lent || a.rubs_any(made) { commit(mut a, made) }
+    a.take_back()
+}
+/// Mirror image `i` of a stroke, with the colours its bristles met.
+fn App.twin(a: App, s: Shape, m: Mat, i: u64) -> Shape {
+    let c = s.clone()
+    for q in mut c.paths { q.map(m) }
+    if a.carry.len() > 0 { c.oil = a.oil_kept(i, a.ink_len()) }
+    c
+}
+priv fn commit(mut a: App, s: Shape) needs { Host } {
+    // Seeds are three digits, so a saved stroke scatters exactly like the live one did.
+    a.next_seed = std.f32.floor(rand01(a.pool.len() + ((if a.late.when > 0.0 { a.late.when } else { a.now }) * 7.0).to_u64()) * 999.0) / 1000.0 + 0.0002
+    a.mark()
+    a.used_by(s)
+    let id = a.pool.len()
+    let nth: u64 = 0
+    for m in a.mirrors() {
+        let c = if a.late.twins.len() > 0 { a.late.twins.remove(0) ?? Shape {} } else { a.twin(s, m, nth) }
+        nth += 1
+        if a.wet_live {
+            c.wait = if nth == 1 { a.wet_wait } else { 0 }
+            c.ran = if nth == 1 { a.wet_ran } else { 0 }
+            c.soak = soak_text(a.wet_log, nth - 1, a.now.to_u64() * 1000 + id % 1000, soaked(c))
+        }
+        let made = if a.late.whole && a.late.ready.len() > 0 { a.add_ready(move c, a.late.ready.remove(0) ?? Mesh {}) } else { if a.late.ready.len() > 0 { a.add_made(move c, a.late.ready.remove(0) ?? Mesh {}) } else { a.add(move c) } }
+        a.poured(made)
+        a.oil_done(made)
+        a.sel = [made]
+    }
+    a.wet_live = false
+    a.carry.clear()
+    a.sel.clear()
+}
+priv fn raw_of(a: App, e: Ev) -> Raw { Raw { p: a.world(pt(e.x, e.y)), w: e.p, t: e.t.to_f32(), lean: a.on_page(tilt_of(e)) } }
+/// A direction on the screen as it lies on a page that has been turned.
+pub fn App.on_page(a: App, t: P) -> P { Mat.turn_at(pt(0.0, 0.0), 0.0 - a.rot).apply(t) }
+/// Which way the pen leans and how far: 0 upright .. 1 at 75 degrees. The two tilts are the pen's shadow on two upright walls, so
+/// the lean between them is found by their slopes: 40 and 40 degrees are 50 degrees askew, not 57.
+pub fn tilt_of(e: Ev) -> P {
+    let x = std.f32.tan(clampf(e.tx, -89.0, 89.0) * 0.0174532925)
+    let y = std.f32.tan(clampf(e.ty, -89.0, 89.0) * 0.0174532925)
+    let l = std.f32.sqrt(x * x + y * y)
+    let deg = std.f32.atan(l) * 57.29578
+    if deg < 1.0 { pt(0.0, 0.0) } else { pt(x, y).mul(clampf(deg / 75.0, 0.0, 1.0) / l) }
+}
+priv fn lean(e: Ev) -> f32 { clampf((tilt_of(e).len() * 75.0 - 25.0) / 50.0, 0.0, 1.0) }
+
+/// Does a line enter the loop or cross its edge?
+pub fn loop_meets(t: [P], f: [S]) -> bool {
+    let n = t.len()
+    let lo = t[0]
+    let hi = t[0]
+    for p in t {
+        lo = pt(fmin(lo.x, p.x), fmin(lo.y, p.y))
+        hi = pt(fmax(hi.x, p.x), fmax(hi.y, p.y))
+    }
+    for k in 0..f.len() {
+        let b = f[k].p
+        if inside(t, b) { return true }
+        if k == 0 { continue }
+        let a = f[k - 1].p
+        if fmin(a.x, b.x) > hi.x || fmax(a.x, b.x) < lo.x || fmin(a.y, b.y) > hi.y || fmax(a.y, b.y) < lo.y { continue }
+        for j in 0..n {
+            let c = t[j]
+            let d = t[if j + 1 < n { j + 1 } else { 0 }]
+            let s = b.sub(a)
+            let e = d.sub(c)
+            if (s.cross(c.sub(a)) > 0.0) != (s.cross(d.sub(a)) > 0.0) && (e.cross(a.sub(c)) > 0.0) != (e.cross(b.sub(c)) > 0.0) { return true }
+        }
+    }
+    false
+}
+/// Corners that show a grip for rounding: the picked ones, or all of a simple shape when none is picked.
+pub fn App.corner_grips(a: App) -> Vec<(NodeId, P)> {
+    let out: Vec<(NodeId, P)> = []
+    if a.tool != .Node || a.sel.len() == 0 { return out }
+    let ps = a.pool[a.sel[0]].sh.paths.clone()
+    let count: u64 = 0
+    for q in ps { count += q.a.len() }
+    if a.nodes.len() == 0 && count > 40 { return out }
+    for j in 0..ps.len() { for k in 0..ps[j].a.len() {
+        let on = a.nodes.len() == 0
+        for z in a.nodes { if z.path == j && z.at == k { on = true } }
+        if !on || ps[j].a[k].smooth { continue }
+        if corner_open(ps[j], k) is .Some(c) { out.push((NodeId { path: j, at: k }, ps[j].a[k].p.add(c.0.mul(30.0 * a.px() * a.dpi)))) }
+    } }
+    out
+}
+priv fn corner_grip(a: App, p: P) -> Option<NodeId> {
+    let best = 12.0 * a.px() * a.dpi
+    let at: Option<NodeId> = .None
+    for g in a.corner_grips() { if g.1.dist(p) < best {
+        best = g.1.dist(p)
+        at = .Some(g.0)
+    } }
+    at
+}
+priv fn node_near(a: App, p: P, r: f32) -> Option<NodeId> {
+    let best = r
+    let at: Option<NodeId> = .None
+    let ps = a.pool[a.sel[0]].sh.paths.clone()
+    for j in 0..ps.len() {
+        for k in 0..ps[j].a.len() {
+            let d = ps[j].a[k].p.dist(p)
+            if d < best {
+                best = d
+                at = .Some(NodeId { path: j, at: k })
+            }
+        }
+    }
+    at
+}
+/// Adds a node on the nearest curve without changing its shape.
+priv fn insert_node(mut a: App, p: P, r: f32) -> Option<NodeId> {
+    let id = a.sel[0]
+    let at = nearest_on(a.pool[id].sh.paths, p)
+    if at.2 > r { return .None }
+    let j = at.0
+    let k = at.1.to_u64()
+    let t = (at.1 - k.to_f64()).to_f32()
+    a.pool[id].sh.paths[j] = with_node(a.pool[id].sh.paths[j], k, t)
+    .Some(NodeId { path: j, at: k + 1 })
+}
+/// The same path with one more node, at part `t` of segment `k`.
+pub fn with_node(q: Path, k: u64, t: f32) -> Path {
+    let out = q.clone()
+    let n = q.a.len()
+    let u = q.a[k]
+    let v = q.a[(k + 1) % n]
+    let l = piece(u.p, u.o, v.i, v.p, 0.0, t)
+    let h = piece(u.p, u.o, v.i, v.p, t, 1.0)
+    let s = path_at(q, k, t)
+    out.a[k].o = l.1
+    out.a[(k + 1) % n].i = h.2
+    out.a.insert(k + 1, Anchor { p: s.p, i: l.2, o: h.1, w: s.w, f: s.f, t: s.t, v: s.v }) ?? ()
+    out
+}
+/// Leaves nodes out while the line stays as close as it can to what it was. `gone` has one flag per node.
+pub fn without_nodes(q: Path, gone: Vec<bool>) -> Path {
+    let n = q.a.len()
+    let out = Path { closed: q.closed, whole: q.whole.clone() }
+    let left: Vec<u64> = []
+    for k in 0..n { if !gone[k] { left.push(k) } }
+    let m = left.len()
+    if m < 2 { return Path {} }
+    for k in left { out.a.push(q.a[k]) }
+    if q.marked() {
+        // Width and force points stay where they were on what is left of the line.
+        let r = ruler(q)
+        let u0 = r.at(left[0], 0.0)
+        let u1 = if q.closed { u0 + 1.0 } else { if left[m - 1] + 1 == n { 1.0 } else { r.at(left[m - 1], 0.0) } }
+        let v = marks_between(q, u0, u1)
+        out.ws = v.0.clone()
+        out.fs = v.1.clone()
+        if q.closed && out.ws.len() > 1 { out.ws.truncate(out.ws.len() - 1) }
+    }
+    if m == 2 && q.closed && n > 2 { return Path { closed: true, ..out } }
+    for i in 0..m {
+        if i + 1 == m && !q.closed { break }
+        let from = left[i]
+        let to = left[(i + 1) % m] + (if i + 1 == m { n } else { 0 })
+        if to == from + 1 { continue }
+        let f = flatten(sub_path(q, from.to_f64(), to.to_f64()), 0.02, 8)
+        let c = one_curve(f, q.a[from], q.a[to % n])
+        out.a[i].o = c.0
+        out.a[(i + 1) % m].i = c.1
+    }
+    out
+}
+/// The handles of the single curve that runs closest to a line, keeping the direction of its end nodes.
+priv fn one_curve(f: [S], a: Anchor, b: Anchor) -> (P, P) {
+    let n = f.len()
+    let u = a.o.sub(a.p).unit()
+    let v = b.i.sub(b.p).unit()
+    // Without handles on either side it is a straight line.
+    if u.len() < 0.5 && v.len() < 0.5 { return (a.p, b.p) }
+    if u.len() < 0.5 { u = f[1].p.sub(f[0].p).unit() }
+    if v.len() < 0.5 { v = f[n - 2].p.sub(f[n - 1].p).unit() }
+    let ps: Vec<P> = []
+    for e in f { ps.push(e.p) }
+    let c = span_curve(ps, u, v, 12)
+    (c.0, c.1)
+}
+/// One curve through a line's two ends that leaves along `u` and arrives along `v`: its handles, and how far the line strays from it.
+pub fn span_curve(f: [P], u: P, v: P, rounds: u64) -> (P, P, f32) {
+    let n = f.len()
+    let a = f[0]
+    let b = f[n - 1]
+    let off: f32 = 0.0
+    for e in f { off = fmax(off, seg_dist(e, a, b)) }
+    if off <= 0.0005 * a.dist(b) { return (a, b, off) }
+    let len: f32 = 0.0
+    let s: Vec<f32> = [0.0]
+    for k in 1..n {
+        len += f[k].dist(f[k - 1])
+        s.push(len)
+    }
+    let x = len / 3.0
+    let y = len / 3.0
+    for k in 0..n { s[k] = s[k] / fmax(len, 0.000001) }
+    let worst: f32 = 0.0
+    for _ in 0..rounds {
+        let c00: f32 = 0.0
+        let c01: f32 = 0.0
+        let c11: f32 = 0.0
+        let r0: f32 = 0.0
+        let r1: f32 = 0.0
+        for k in 1..n - 1 {
+            let t = s[k]
+            let g = 1.0 - t
+            let v0 = u.mul(3.0 * g * g * t)
+            let v1 = v.mul(3.0 * g * t * t)
+            let d = f[k].sub(a).sub(b.sub(a).mul(t * t * (3.0 - 2.0 * t)))
+            c00 += v0.dot(v0)
+            c01 += v0.dot(v1)
+            c11 += v1.dot(v1)
+            r0 += v0.dot(d)
+            r1 += v1.dot(d)
+        }
+        let det = c00 * c11 - c01 * c01
+        if std.f32.abs(det) >= c00 * c11 * 0.00001 + 1.0e-20 {
+            x = clampf((r0 * c11 - r1 * c01) / det, len * 0.02, len * 1.5)
+            y = clampf((c00 * r1 - c01 * r0) / det, len * 0.02, len * 1.5)
+        }
+        let c = a.add(u.mul(x))
+        let d = b.add(v.mul(y))
+        worst = 0.0
+        for k in 1..n - 1 {
+            let e = cubic(a, c, d, b, s[k]).sub(f[k])
+            let g = slope(a, c, d, b, s[k])
+            s[k] = clampf(s[k] - e.dot(g) / fmax(g.dot(g), 1.0e-12), 0.0, 1.0)
+            worst = fmax(worst, cubic(a, c, d, b, s[k]).dist(f[k]))
+        }
+    }
+    (a.add(u.mul(x)), b.add(v.mul(y)), worst)
+}
+pub fn App.delete_nodes(mut a: App) needs { Host, std.tasks.Tasks } {
+    if a.sel.len() == 0 { return }
+    if a.nodes.len() == 0 { return a.delete_sel() }
+    a.edit_sel()
+    let id = a.sel[0]
+    for j in 0..a.pool[id].sh.paths.len() {
+        let gone: Vec<bool> = Vec.filled(a.pool[id].sh.paths[j].a.len(), false)
+        let some = false
+        for q in a.nodes { if q.path == j && q.at < gone.len() {
+            gone[q.at] = true
+            some = true
+        } }
+        if some { a.pool[id].sh.paths[j] = without_nodes(a.pool[id].sh.paths[j], gone) }
+    }
+    a.pool[id].sh.paths.retain { q => q.a.len() > 1 }
+    a.nodes.clear()
+    if a.pool[id].sh.paths.len() == 0 {
+        a.swap_in(id, [])
+        a.sel.clear()
+        return
+    }
+    a.refresh_sel()
+}
+/// The three things a node can be. Smooth: the line runs through without a kink. Corner: no handles, straight away from it.
+/// Broken: a kink, but both sides keep their curve.
+@derive(Copy, Eq)
+pub enum NodeKind { Smooth, Corner, Broken }
+pub fn node_kind(e: Anchor) -> NodeKind { if e.smooth { .Smooth } else { if e.p.dist(e.i) + e.p.dist(e.o) > 0.01 { .Broken } else { .Corner } } }
+/// Turns one node into another kind. Its place, width, pressure, tilt and speed stay.
+pub fn turn_node(q: Path, k: u64, to: NodeKind) -> Anchor {
+    let n = q.a.len()
+    let e = q.a[k]
+    if to == .Corner { return Anchor { i: e.p, o: e.p, smooth: false, ..e } }
+    // The first and last node of an open path have one neighbour only.
+    let u = if !q.closed && k == 0 { e.p } else { q.a[(k + n - 1) % n].p }
+    let v = if !q.closed && k + 1 == n { e.p } else { q.a[(k + 1) % n].p }
+    if to == .Broken {
+        if e.p.dist(e.i) + e.p.dist(e.o) > 0.01 { return Anchor { smooth: false, ..e } }
+        // Nothing to break yet: each side gets a handle of its own, towards its neighbour.
+        return Anchor { i: e.p.mix(u, 0.3333333), o: e.p.mix(v, 0.3333333), smooth: false, ..e }
+    }
+    if e.smooth { return e }
+    let i = e.i.dist(e.p)
+    let o = e.o.dist(e.p)
+    let d = if i > 0.005 && o > 0.005 { e.o.sub(e.p).unit().sub(e.i.sub(e.p).unit()).unit() } else { v.sub(u).unit() }
+    if d.len() < 0.5 { d = v.sub(u).unit() }
+    Anchor { i: e.p.sub(d.mul(if i > 0.005 { i } else { e.p.dist(u) / 3.0 })), o: e.p.add(d.mul(if o > 0.005 { o } else { e.p.dist(v) / 3.0 })), smooth: true, ..e }
+}
+/// Turns every chosen node into the same kind.
+pub fn App.set_nodes(mut a: App, to: NodeKind) needs { Host, std.tasks.Tasks } {
+    if a.sel.len() == 0 || a.nodes.len() == 0 { return }
+    a.edit_sel()
+    let id = a.sel[0]
+    for q in a.nodes.clone() { a.pool[id].sh.paths[q.path].a[q.at] = turn_node(a.pool[id].sh.paths[q.path], q.at, to) }
+    a.refresh_sel()
+}
+/// Switches nodes between smooth and corner.
+pub fn App.toggle_nodes(mut a: App) needs { Host, std.tasks.Tasks } {
+    if a.sel.len() == 0 || a.nodes.len() == 0 { return }
+    a.edit_sel()
+    let id = a.sel[0]
+    for q in a.nodes.clone() {
+        let was = node_kind(a.pool[id].sh.paths[q.path].a[q.at])
+        a.pool[id].sh.paths[q.path].a[q.at] = turn_node(a.pool[id].sh.paths[q.path], q.at, if was == .Corner { .Smooth } else { .Corner })
+    }
+    a.refresh_sel()
+}
+/// What all chosen nodes are, if they are all the same.
+pub fn App.nodes_kind(a: App) -> Option<NodeKind> {
+    let out: Option<NodeKind> = .None
+    for q in a.nodes {
+        if q.path >= a.pool[a.sel[0]].sh.paths.len() || q.at >= a.pool[a.sel[0]].sh.paths[q.path].a.len() { return .None }
+        let k = node_kind(a.pool[a.sel[0]].sh.paths[q.path].a[q.at])
+        if out is .Some(o) { if o != k { return .None } }
+        out = .Some(k)
+    }
+    out
+}
+pub fn shape_path(kind: u64, u: P, v: P, sides: f32, even: bool) -> Path {
+    let a = u
+    let b = v
+    if even && kind != 4 {
+        let d = v.sub(u)
+        let m = fmax(std.f32.abs(d.x), std.f32.abs(d.y))
+        b = pt(u.x + (if d.x < 0.0 { 0.0 - m } else { m }), u.y + (if d.y < 0.0 { 0.0 - m } else { m }))
+    }
+    let c = a.mix(b, 0.5)
+    let rx = std.f32.abs(b.x - a.x) * 0.5
+    let ry = std.f32.abs(b.y - a.y) * 0.5
+    match kind {
+        0 => poly_path([a, pt(b.x, a.y), b, pt(a.x, b.y)])
+        1 => ellipse_path(c, rx, ry)
+        4 => {
+            let e = b
+            if even {
+                let g = std.f32.round(std.f32.atan2(b.y - a.y, b.x - a.x) / 0.2617994) * 0.2617994
+                e = a.add(pt(std.f32.cos(g), std.f32.sin(g)).mul(a.dist(b)))
+            }
+            Path { a: [corner_at(a), corner_at(e)] }
+        }
+        _ => {
+            let n = std.f32.round(sides).to_u64()
+            let m = if kind == 3 { n * 2 } else { n }
+            let ps: Vec<P> = []
+            for k in 0..m {
+                let g = k.to_f32() / m.to_f32() * 6.2831853 - 1.5707963
+                let q = if kind == 3 && k % 2 == 1 { 0.45 } else { 1.0 }
+                ps.push(pt(c.x + std.f32.cos(g) * rx * q, c.y + std.f32.sin(g) * ry * q))
+            }
+            poly_path(ps)
+        }
+    }
+}
+pub fn App.finish_pen(mut a: App, close: bool) needs { Host } {
+    let old = a.pen_on
+    a.pen_on = .None
+    let q = std.mem.replace(mut a.pen, Path {})
+    a.pen_live = false
+    if q.a.len() < 2 { return }
+    q.closed = close
+    if old is .Some(id) {
+        // The pen went on with a line that was there already.
+        if a.layer_of(id).is_none() { return }
+        let s = a.pool[id].sh.clone()
+        // What was drawn before keeps its width; the new part goes on with the last one.
+        if q.whole.len() > 0 {
+            // It ends where the pen stopped now.
+            let_go(mut q)
+            q.whole[0].rest = 0.0
+        }
+        if q.marked() { shift_marks(mut q, 0.0, ruler(s.paths[0]).len / ruler(q).len) }
+        s.paths = [move q]
+        a.mark()
+        let n = a.alloc(move s)
+        a.swap_in(id, [n])
+        return
+    }
+    let s = a.new_shape([move q])
+    s.fill = close && a.shape_fill
+    s.fc = a.col
+    s.fc2 = a.col2
+    s.flook = a.fill_look
+    s.stroke = !s.fill || a.shape_stroke
+    commit(mut a, s)
+}
+/// Takes back the last point of the path being drawn.
+pub fn App.pen_back(mut a: App) {
+    let n = a.pen.a.len()
+    if n > 0 { a.pen.a.truncate(n - 1) }
+    if n < 2 {
+        a.pen = Path {}
+        a.pen_live = false
+        a.pen_on = .None
+    }
+}
+/// An open line in the current layer that ends here, turned so that its end is at the pen.
+priv fn line_end(a: App, p: P, r: f32) -> Option<(u64, Path)> {
+    let best = r
+    let out: Option<(u64, Path)> = .None
+    for id in a.free_items(a.cur) {
+        if a.pool[id].sh.fill || a.pool[id].sh.paths.len() != 1 || a.pool[id].sh.paths[0].closed || a.pool[id].sh.paths[0].a.len() < 2 { continue }
+        let q = a.pool[id].sh.paths[0].clone()
+        let d = q.a[q.a.len() - 1].p.dist(p)
+        let e = q.a[0].p.dist(p)
+        if d < best {
+            best = d
+            out = .Some((id, q.clone()))
+        }
+        if e < best {
+            best = e
+            flip_path(mut q)
+            out = .Some((id, move q))
+        }
+    }
+    out
+}
+/// With Shift, pen points and handles keep to steps of 45 degrees.
+priv fn squared(a: App, from: P, p: P) -> P {
+    if !a.shift && !a.circle { return p }
+    let d = p.sub(from)
+    let g = std.f32.round(std.f32.atan2(d.y, d.x) / 0.7853982) * 0.7853982
+    let u = pt(std.f32.cos(g), std.f32.sin(g))
+    from.add(u.mul(d.dot(u)))
+}
+priv fn snapped(a: App, p: P) -> P {
+    if !a.snap { return p }
+    pt(std.f32.round(p.x / 50.0) * 50.0, std.f32.round(p.y / 50.0) * 50.0)
+}
+pub fn sample_color(a: App, p: P) -> Option<Col> {
+    if a.pick_exact(p) is .Some(id) {
+        let s = a.pool[id].sh.clone()
+        return .Some(if s.fill && !(s.stroke && on_line(a, id, p, a.px())) { s.fc } else { s.sc })
+    }
+    .None
+}
+/// The freehand lasso, or a box when the drag was more or less straight.
+pub fn App.lasso(a: App) -> Vec<P> {
+    let t = a.trail.clone()
+    if t.len() < 2 { return t }
+    let p = t[0]
+    let q = t[t.len() - 1]
+    let box_area = std.f32.abs((q.x - p.x) * (q.y - p.y))
+    if std.f32.abs(area(t)) > box_area * 0.22 { return t }
+    [p, pt(q.x, p.y), q, pt(p.x, q.y)]
+}
+pub fn App.set_col(mut a: App, c: Col) {
+    if a.second { a.col2 = c } else { a.col = c }
+    let q = c.to_hsv()
+    if q.1 > 0.01 { a.hue = q.0 }
+    a.sat = q.1
+    a.val = q.2
+}
+
+// ---- Pointer on the canvas
+pub fn App.press_canvas(mut a: App, e: Ev, real: bool) needs { Host, std.tasks.Tasks } {
+    let sp = pt(e.x, e.y)
+    let p = a.world(sp)
+    a.from = p
+    a.last = p
+    a.moved = false
+    if a.pop != .None && a.pop != .Layers { a.pop = .None }
+    if (e.flags & 6) != 0 && !real || a.space {
+        a.drag = .Pan
+        a.last = sp
+        return
+    }
+    let grab = 13.0 * a.px() * a.dpi
+    let tool = if a.alt || (real && (e.flags & 2) != 0) { Tool.Pick } else { if (e.flags & 1) != 0 || (a.circle && a.tool == .Brush) { Tool.Eraser } else { if a.trimming() { Tool.Cut } else { a.tool } } }
+    a.tmp_erase = tool == .Eraser && a.tool != .Eraser
+    match tool {
+        .Brush => {
+            if !a.can_draw() { return }
+            a.let_go()
+            a.ink.begin(raw_of(a, e), a.brush, real)
+            a.drag = .Ink
+            a.ask_area(p)
+        }
+        .Eraser => {
+            if a.sel.len() > 0 { a.only.clear() }
+            if !a.can_erase() { return }
+            a.rub_hard = a.picky() && a.erase_how == 0 && a.erase_op > 0.99
+            if a.rub_hard {
+                a.trail = [p]
+                a.trail_on = false
+                a.drag = .Erase
+                return
+            }
+            if !a.cuts() {
+                // An eraser that is a stroke of its own: it clears what lies under it and stays a vector that can be undone.
+                a.take_back()
+                a.own_brush = a.brush
+                a.lent = true
+                a.brush = if a.own_eraser() { biting(a.own_brush) } else { Brush { opacity: a.erase_op, ..rubber(a.eraser) } }
+                a.ink.begin(raw_of(a, e), a.brush, real)
+                a.drag = .Ink
+                return
+            }
+            a.erase_cut = a.erase_how == 1
+            a.rub_marked = false
+            a.trail = [p]
+            a.trail_on = false
+            a.erased = 0
+            a.drag = .Erase
+            erase_way(mut a)
+        }
+        .Pick => {
+            // The colour is taken where the pen lifts; until then the picker shows what it would be.
+            a.pick_ok = false
+            a.drag = .Pick
+        }
+        .Select => {
+            if a.tying && a.sel.len() > 0 { return a.tie_at(p) }
+            if a.grad.on && a.grad_press(p) { return }
+            if a.grab_bend(p, grab * 1.3) {
+                a.drag = .Bend
+                return
+            }
+            if a.sel.len() > 0 && !a.bend.on {
+                let b = a.sel_box()
+                a.box_lo = b.0
+                a.box_hi = b.1
+                let c = b.0.mix(b.1, 0.5)
+                let top = a.screen(pt(c.x, b.0.y))
+                let hs: Vec<P> = [b.0, pt(b.1.x, b.0.y), b.1, pt(b.0.x, b.1.y), pt(c.x, b.0.y), pt(b.1.x, c.y), pt(c.x, b.1.y), pt(b.0.x, c.y)]
+                if sp.dist(top.sub(a.screen(c).sub(top).unit().mul(34.0 * a.dpi))) < 16.0 * a.dpi {
+                    start_edit(mut a)
+                    a.drag = .Turn
+                    return
+                }
+                for h in hs {
+                    if h.dist(p) < grab {
+                        a.grab = h
+                        start_edit(mut a)
+                        a.drag = .Scale
+                        return
+                    }
+                }
+            }
+            match a.pick_shape(p) {
+                .Some(id) => {
+                    // One tap takes the group, a second one right after it goes in.
+                    if a.inside_of() is .Some(q) { if !a.doc.layers[q.0].groups[q.1].items.contains(id) { a.within = .None } } else { a.within = .None }
+                    let twice = a.now - a.tap_t < 350.0 && sp.dist(a.tap_p) < 12.0 * a.dpi
+                    a.tap_t = a.now
+                    a.tap_p = sp
+                    let set = a.taken_with(id)
+                    if !(twice && !a.shift && !a.circle && a.go_inside(id)) { if a.sel.contains(id) {
+                        if a.shift || a.circle {
+                            let off = a.ticked(set)
+                            a.sel.retain { q => !off[q] }
+                            return
+                        }
+                    } else {
+                        if a.shift || a.circle {
+                            let on = a.ticked(a.sel)
+                            for i in set { if !on[i] { a.sel.push(i) } }
+                        } else { a.sel = set.clone() }
+                    } }
+                    if a.layer_of(id) is .Some(l) { a.cur = l }
+                    a.drag = .Move
+                }
+                .None => {
+                    let within = a.sel.len() > 0 && p.x > a.box_lo.x && p.y > a.box_lo.y && p.x < a.box_hi.x && p.y < a.box_hi.y
+                    if within { a.drag = .Move } else {
+                        a.trail = [p]
+                        a.drag = .Lasso
+                    }
+                }
+            }
+        }
+        .Node => {
+            if a.sel.len() > 0 {
+                a.sel.truncate(1)
+                let id = a.sel[0]
+                for q in a.nodes.clone() {
+                    if q.path >= a.pool[id].sh.paths.len() || q.at >= a.pool[id].sh.paths[q.path].a.len() { continue }
+                    let n = a.pool[id].sh.paths[q.path].a[q.at]
+                    let i = n.i.dist(p) < grab && n.i.dist(n.p) > 0.01
+                    if i || (n.o.dist(p) < grab && n.o.dist(n.p) > 0.01) {
+                        a.edit_sel()
+                        a.node = q
+                        a.drag = if i { .HandleIn } else { .HandleOut }
+                        return
+                    }
+                }
+                if node_near(a, p, grab) is .Some(q) {
+                    let twice = a.now - a.tap_t < 350.0 && sp.dist(a.tap_p) < 12.0 * a.dpi
+                    a.tap_t = a.now
+                    a.tap_p = sp
+                    let has = false
+                    for z in a.nodes { if z.path == q.path && z.at == q.at { has = true } }
+                    if !has { if a.shift || a.circle { a.nodes.push(q) } else { a.nodes = [q] } }
+                    if twice { return a.toggle_nodes() }
+                    a.node = q
+                    a.grab = a.pool[id].sh.paths[q.path].a[q.at].p.sub(p)
+                    a.drag = .Node
+                    return
+                }
+                if corner_grip(a, p) is .Some(q) {
+                    a.node = q
+                    a.base = [a.pool[id].sh.clone()]
+                    a.drag = .Round
+                    return
+                }
+                let reach = grab * 0.7 + (if a.pool[id].sh.stroke { a.pool[id].sh.brush.size * 0.5 } else { 0.0 })
+                if on_line(a, id, p, grab * 0.6) && nearest_on(a.pool[id].sh.paths, p).2 < reach {
+                    a.edit_sel()
+                    if insert_node(mut a, p, reach) is .Some(q) {
+                        a.nodes = [q]
+                        a.node = q
+                        a.grab = pt(0.0, 0.0)
+                        a.refresh_sel()
+                        a.drag = .Node
+                        a.moved = true
+                    }
+                    return
+                }
+            }
+            let on = a.pick_shape(p)
+            if on is .Some(id) { if !a.sel.contains(id) {
+                a.sel = [id]
+                a.nodes.clear()
+                return
+            } }
+            if a.sel.len() == 0 { return }
+            // A drag beside the line picks nodes; a tap lets go.
+            a.trail = [p]
+            a.drag = .Lasso
+        }
+        .Width => a.press_width(p, e.dev)
+        .Fill => if a.fill_off { a.remove_fill(p) } else { a.pour_tap(p) }
+        .Cut => {
+            // A tap cuts; a swipe takes away what it crosses, see trim.blood.
+            a.trail = [p]
+            a.drag = .Trim
+        }
+        .Shape => {
+            if !a.can_draw() { return }
+            a.from = snapped(a, p)
+            a.drag = .Shape
+        }
+        .Pen => {
+            if !a.can_draw() { return }
+            let q = snapped(a, p)
+            let n = a.pen.a.len()
+            if n > 1 && a.pen.a[0].p.dist(p) < grab { return a.finish_pen(true) }
+            if n > 0 && a.pen.a[n - 1].p.dist(p) < grab * 0.6 {
+                // A tap on the last point takes its handle away, so the line can leave as a corner.
+                let e = a.pen.a[n - 1]
+                a.pen.a[n - 1] = Anchor { o: e.p, smooth: false, ..e }
+                return
+            }
+            if n == 0 { if line_end(a, p, grab) is .Some(e) {
+                a.pen_on = .Some(e.0)
+                a.pen = e.1.clone()
+                a.pen_live = true
+                return a.say("Going on with this line")
+            } }
+            let near: Anchor = if n > 0 { a.pen.a[n - 1] } else { Anchor { p: q } }
+            if n > 0 { q = squared(a, near.p, q) }
+            a.pen.a.push(Anchor { w: near.w, ..corner_at(q) })
+            a.pen_live = true
+            a.drag = .PenPt
+        }
+    }
+}
+/// A tap with the Cut tool: the path opens there.
+priv fn cut_tap(mut a: App, p: P) needs { Host } {
+    if a.pick_shape(p) is .Some(id) {
+        let at = nearest_on(a.pool[id].sh.paths, p)
+        let q = a.pool[id].sh.paths[at.0].clone()
+        if q.segs() == 0 { return }
+        let parts = split_path(q, at.1)
+        if parts.len() == 1 && !q.closed { return a.say("Tap between the ends to cut a path") }
+        a.mark()
+        let by: Vec<u64> = []
+        if a.pool[id].sh.paths.len() > 1 && a.pool[id].sh.fill {
+            // A shape with holes stays one shape.
+            let s = a.pool[id].sh.clone()
+            s.paths = []
+            for j in 0..a.pool[id].sh.paths.len() { if j == at.0 { for z in parts { s.paths.push(z.clone()) } } else { s.paths.push(a.pool[id].sh.paths[j].clone()) } }
+            by.push(a.alloc(move s))
+        } else {
+            for j in 0..a.pool[id].sh.paths.len() {
+                if j == at.0 { for z in parts { by.push(a.alloc(piece_of(a.pool[id].sh, q, z))) } } else { by.push(a.alloc(Shape { paths: [a.pool[id].sh.paths[j].clone()], ..a.pool[id].sh.clone() })) }
+            }
+        }
+        a.swap_in(id, by)
+        a.sel = move by
+        a.say(if q.closed { "Path opened" } else { "Path cut" })
+    }
+}
+priv fn start_edit(mut a: App) needs { Host, std.tasks.Tasks } {
+    if a.lift_up() { return }
+    a.edit_sel_soon()
+    let v: Vec<Shape> = []
+    for i in a.sel { v.push(a.pool[i].sh.clone()) }
+    a.base = move v
+}
+priv fn apply_base(mut a: App, m: Mat, k: f32) needs { Host, std.tasks.Tasks } {
+    if a.lift.on {
+        a.lift.m = m
+        a.hand.m = m
+        a.lift.k = k
+        return
+    }
+    for j in 0..a.sel.len() {
+        let id = a.sel[j]
+        let s = a.base[j].clone()
+        s.map(m)
+        s.brush.size = s.brush.size * k
+        a.pool[id].sh = move s
+        a.moved_by(id, m, false)
+    }
+    a.refresh_sel()
+}
+pub fn App.move_canvas(mut a: App, e: Ev, real: bool) needs { Host, std.tasks.Tasks } {
+    let sp = pt(e.x, e.y)
+    let p = a.world(sp)
+    let far = a.screen(a.from).dist(sp) > 4.0 * a.dpi
+    match a.drag {
+        .Pan => {
+            a.pan = a.pan.add(sp.sub(a.last))
+            a.loose = true
+            a.last = sp
+            a.view_new = true
+        }
+        .Ink => {
+            if a.ink.snapped {
+                a.pull_snap(p)
+                return
+            }
+            a.ink.add(raw_of(a, e), a.brush, real, if real { lean(e) } else { 0.0 }, a.px())
+        }
+        .Erase => {
+            if p.dist(a.last) < a.eraser * 0.08 { return }
+            a.trail.push(p)
+            a.last = p
+        }
+        .Lasso | .Trim => {
+            if p.dist(a.last) > (if a.drag == .Trim { 1.0 } else { 3.0 }) * a.px() {
+                a.trail.push(p)
+                a.last = p
+            }
+        }
+        .Move => {
+            if !a.moved && !far { return }
+            if !a.moved {
+                start_edit(mut a)
+                a.moved = true
+            }
+            let by = p.sub(a.from)
+            // Put down on whole dots its picture can stay as it is.
+            if a.lift.split { by = a.whole_dots(by) }
+            apply_base(mut a, Mat.shift(by.x, by.y), 1.0)
+        }
+        .Bend => if a.moved || far { a.drag_bend(p) }
+        .Scale => {
+            let c = a.box_lo.mix(a.box_hi, 0.5)
+            let o = pt(c.x * 2.0 - a.grab.x, c.y * 2.0 - a.grab.y)
+            let sx = if std.f32.abs(a.grab.x - o.x) > 0.01 { (p.x - o.x) / (a.grab.x - o.x) } else { 1.0 }
+            let sy = if std.f32.abs(a.grab.y - o.y) > 0.01 { (p.y - o.y) / (a.grab.y - o.y) } else { 1.0 }
+            let corner = std.f32.abs(a.grab.x - c.x) > 0.01 && std.f32.abs(a.grab.y - c.y) > 0.01
+            if corner && !a.shift {
+                let k = fmax(std.f32.abs(sx), std.f32.abs(sy))
+                sx = if sx < 0.0 { 0.0 - k } else { k }
+                sy = if sy < 0.0 { 0.0 - k } else { k }
+            }
+            if std.f32.abs(sx) < 0.01 { sx = 0.01 }
+            if std.f32.abs(sy) < 0.01 { sy = 0.01 }
+            apply_base(mut a, Mat.scale_at(o, sx, sy), std.f32.sqrt(std.f32.abs(sx * sy)))
+        }
+        .Turn => {
+            let c = a.box_lo.mix(a.box_hi, 0.5)
+            let g = std.f32.atan2(p.y - c.y, p.x - c.x) + 1.5707963 + a.rot
+            if a.shift || a.circle { g = std.f32.round(g / 0.2617994) * 0.2617994 }
+            apply_base(mut a, Mat.turn_at(c, g), 1.0)
+        }
+        .Node => {
+            if !a.moved && !far { return }
+            if !a.moved {
+                a.edit_sel()
+                a.moved = true
+            }
+            let id = a.sel[0]
+            let g = a.grab
+            let q = snapped(a, p.add(g))
+            let d = q.sub(a.pool[id].sh.paths[a.node.path].a[a.node.at].p)
+            for z in a.nodes.clone() {
+                let n = a.pool[id].sh.paths[z.path].a[z.at]
+                a.pool[id].sh.paths[z.path].a[z.at] = Anchor { p: n.p.add(d), i: n.i.add(d), o: n.o.add(d), ..n }
+            }
+            a.refresh_sel()
+        }
+        .Round => {
+            if !a.moved && !far { return }
+            if !a.moved {
+                a.edit_sel()
+                a.moved = true
+            }
+            let id = a.sel[0]
+            let q = a.base[0].paths[a.node.path].clone()
+            if corner_open(q, a.node.at) is .Some(c) {
+                let r = fmax(p.sub(a.from).dot(c.0) * c.1, 0.0)
+                for j in 0..a.base[0].paths.len() {
+                    let pick: Vec<bool> = Vec.filled(a.base[0].paths[j].a.len(), a.nodes.len() == 0)
+                    for z in a.nodes { if z.path == j { pick[z.at] = true } }
+                    a.pool[id].sh.paths[j] = round_corners(a.base[0].paths[j], pick, r)
+                }
+                a.refresh_sel()
+                a.say("Corner radius ${std.f32.round(r).to_u64()}")
+            }
+        }
+        .HandleIn | .HandleOut => {
+            let id = a.sel[0]
+            let n = a.pool[id].sh.paths[a.node.path].a[a.node.at]
+            let out = a.drag == .HandleOut
+            let keep = if out { n.i.dist(n.p) } else { n.o.dist(n.p) }
+            let far_side = n.p.sub(p.sub(n.p).unit().mul(keep))
+            let tied = n.smooth && !a.alt && !a.circle
+            let i = if out { if tied { far_side } else { n.i } } else { p }
+            let o = if out { p } else { if tied { far_side } else { n.o } }
+            a.pool[id].sh.paths[a.node.path].a[a.node.at] = Anchor { i: i, o: o, smooth: tied, ..n }
+            a.refresh_sel()
+        }
+        .Width => a.drag_width(p)
+        .Grad => a.grad_move(p)
+        .Shape => a.last = snapped(a, p)
+        .PenPt => {
+            let n = a.pen.a.len() - 1
+            let c = a.pen.a[n].p
+            let o = squared(a, c, p)
+            if far { a.pen.a[n] = Anchor { p: c, o: o, i: c.mul(2.0).sub(o), w: a.pen.a[n].w } }
+        }
+        _ => {}
+    }
+}
+pub fn App.release_canvas(mut a: App, e: Ev, real: bool) needs { Host, std.tasks.Tasks } {
+    a.put_down()
+    a.drop_bend()
+    let d = a.drag
+    a.drag = .None
+    let p = a.world(pt(e.x, e.y))
+    match d {
+        .Pick => {
+            if a.color_under(p) is .Some(c) { a.set_col(c) }
+            a.pick_ok = false
+            if a.tool == .Pick { a.tool = .Brush }
+        }
+        .Ink => {
+            let px = a.px()
+            if !a.lent && !a.find_area(-1.0) {
+                a.ink.on = false
+                return
+            }
+            a.ink.lift(raw_of(a, e), a.brush, px)
+            a.pour()
+            a.oil_on(true)
+            // Dabs that follow the pressure add up along the stroke: a loose fit would move the last ones when the pen lifts.
+            let keep = dab_fit(a.brush)
+            if a.late_start() {
+                a.drag = .Ink
+                return
+            }
+            let q = if a.ink.snapped { fit(a.ink.pts, false, 0.05, 0.05) } else { fit_lean(a.ink.pts, false, fmax(0.6 * px, 0.006), keep, if a.brush.leans() { 0.04 } else { 9.0 }) }
+            if a.ink.snapped && a.ink.pts.len() > 3 {
+                let n = a.ink.pts.len()
+                if a.ink.pts[0].p.dist(a.ink.pts[n - 1].p) < 0.05 { q = fit(a.ink.pts, true, 0.05, 0.05) }
+            }
+            if a.simp.fresh && !a.lent { q = peel_path(q, a.brush, true).at(a.simp.nodes, a.simp.widths) }
+            if !a.ink.snapped && a.late_twins(q) {
+                a.drag = .Ink
+                return
+            }
+            a.stroke_done(q)
+            let _ = real
+        }
+        .Erase => {
+            if a.rub_hard { a.rub_only() } else {
+                erase_way(mut a)
+                erase_fills(mut a)
+            }
+            a.rub_hard = false
+            a.trail.clear()
+        }
+        .Round => if a.moved { a.nodes.clear() }
+        .Trim => {
+            let far = 0.0f32
+            for t in a.trail { far = fmax(far, t.dist(a.from)) }
+            a.trail.push(p)
+            if fmax(far, p.dist(a.from)) < 3.0 * a.px() * a.dpi {
+                if a.trimming() { let _ = a.slice([a.from], true) } else { cut_tap(mut a, a.from) }
+            } else {
+                // A very short swipe across nothing that can go was meant as a tap.
+                if !a.trim_swipe() && !a.trimming() && fmax(far, p.dist(a.from)) < 10.0 * a.px() * a.dpi { cut_tap(mut a, a.from) }
+            }
+            a.trail.clear()
+        }
+        .Width => a.lift_width()
+        .Grad => {
+            a.grad.hold = 99
+            a.styling = false
+        }
+        .Lasso => {
+            if a.tool == .Node && a.sel.len() > 0 {
+                if a.trail.len() > 4 {
+                    let t = a.lasso()
+                    if !a.shift && !a.circle { a.nodes.clear() }
+                    let ps = a.pool[a.sel[0]].sh.paths.clone()
+                    for j in 0..ps.len() { for k in 0..ps[j].a.len() {
+                        let has = false
+                        for z in a.nodes { if z.path == j && z.at == k { has = true } }
+                        if !has && inside(t, ps[j].a[k].p) { a.nodes.push(NodeId { path: j, at: k }) }
+                    } }
+                } else {
+                    a.nodes.clear()
+                    if !hits(a, a.sel[0], p, 0.0) { a.sel.clear() }
+                }
+                a.trail.clear()
+                return
+            }
+            if a.trail.len() > 4 {
+                let t = a.lasso()
+                let hit: Vec<u64> = if a.shift || a.circle { a.sel.clone() } else { [] }
+                let only = a.inside_of()
+                let had = a.ticked(hit)
+                let inside: Vec<bool> = if only is .Some(q) { a.ticked(a.doc.layers[q.0].groups[q.1].items) } else { [] }
+                for k in 0..a.doc.layers.len() {
+                    let l: view Layer = a.doc.layers[k]
+                    if !l.visible || l.ghost || l.locked { continue }
+                    if only is .Some(q) { if q.0 != k { continue } }
+                    let no = a.ticked_some(a.fixed(k))
+                    for id in l.items {
+                        if had[id] || no.len() > 0 && no[id] { continue }
+                        if only.is_some() && !inside[id] { continue }
+                        let some = false
+                        for q in a.pool[id].sh.paths { if loop_meets(t, flatten(q, 0.5, 2)) { some = true } }
+                        if some { for i in a.taken_with(id) { if !had[i] {
+                            had[i] = true
+                            hit.push(i)
+                        } } }
+                    }
+                }
+                a.sel = move hit
+            } else {
+                a.sel.clear()
+                a.within = .None
+            }
+            a.trail.clear()
+        }
+        .Shape => {
+            let q = shape_path(a.shape_kind, a.from, snapped(a, p), a.sides, a.shift || a.circle)
+            if a.from.dist(p) > 3.0 * a.px() {
+                let line = a.shape_kind == 4
+                let s = a.new_shape([move q])
+                s.fill = a.shape_fill && !line
+                s.stroke = a.shape_stroke || !s.fill
+                s.fc = a.col
+                s.fc2 = a.col2
+                s.flook = a.fill_look
+                if s.fill && s.stroke { s.sc = a.col2 }
+                a.grad_fresh(mut s)
+                s.atop = a.inp.layer && (!s.stroke || can_inside(s.brush))
+                if a.inp.area && (!s.stroke || can_area(s.brush)) {
+                    a.fence.asked = true
+                    a.fence.from = a.from
+                    if !a.find_area(-1.0) { return }
+                    a.keep_within(mut s)
+                }
+                commit(mut a, s)
+            }
+        }
+        _ => {}
+    }
+    a.tmp_erase = false
+}
+
+// ---- Events
+priv fn over_ui(a: App, p: P) -> bool {
+    for z in a.zones { if p.x >= z.x && p.y >= z.y && p.x < z.x + z.w && p.y < z.y + z.h { return true } }
+    false
+}
+priv fn over_pad(a: App, p: P) -> bool {
+    let z = a.pad_z
+    let corner = 40.0 * a.dpi
+    if z.w <= 0.0 || p.x < z.x || p.y < z.y || p.x >= z.x + z.w || p.y >= z.y + z.h || a.covered_at(1, p) { return false }
+    // The clear button sits in the top right corner.
+    a.pad.len() == 0 || p.x < z.x + z.w - corner || p.y > z.y + corner
+}
+priv fn pad_raw(a: App, e: Ev) -> Raw { Raw { p: pt(e.x - a.pad_z.x, e.y - a.pad_z.y), w: e.p, t: e.t.to_f32(), lean: tilt_of(e) } }
+/// Keeps a finished pad stroke. Its widths are stored relative to the pressure response, so the
+/// studio's sliders restyle strokes that are already there.
+priv fn pad_done(mut a: App) {
+    let b = a.pad_b
+    a.pad_ink.finish(b)
+    a.pad_on = false
+    a.drag = .None
+    let v: Vec<S> = []
+    for s in a.pad_ink.pts { v.push(S { w: s.w / fmax(b.width_at(s.f), 0.02), ..s }) }
+    if a.pad.len() >= 40 { let _ = a.pad.remove(0) ?? [] }
+    a.pad.push(move v)
+}
+priv fn gesture(mut a: App) {
+    // Two fingers move, zoom and turn the canvas together.
+    let n = a.touches.len()
+    if n < 2 { return }
+    let u = a.touches[0]
+    let v = a.touches[1]
+    let c0 = u.from.mix(v.from, 0.5)
+    let c1 = u.at.mix(v.at, 0.5)
+    let d0 = v.from.sub(u.from)
+    let d1 = v.at.sub(u.at)
+    // Turning on the spot moves neither the middle nor the distance, only the fingers themselves.
+    if !a.gest_moved && c0.dist(c1) < 9.0 * a.dpi && std.f32.abs(d1.len() - d0.len()) < 14.0 * a.dpi && std.f32.abs(d0.cross(d1)) / fmax(d0.len(), 1.0) < 20.0 * a.dpi { return }
+    if a.still {
+        // Said to a hand that means it, not to a palm next to the pen.
+        if !a.gest_moved && a.now - a.pen_t > 4000.0 { a.say("The canvas is locked. Tap the lock on the right to move it") }
+        a.gest_moved = true
+        return
+    }
+    if !a.gest_moved {
+        a.rot_free = a.rot
+        a.gest_k = 1.0
+        a.gest_turn = 0.0
+        a.gest_free = false
+        a.gest_over = false
+    }
+    a.gest_moved = true
+    a.pan = a.pan.add(c1.sub(c0))
+    a.loose = true
+    let k = d1.len() / fmax(d0.len(), 1.0)
+    let g = std.f32.atan2(d0.cross(d1), d0.dot(d1))
+    if !a.gest_free {
+        a.gest_k = a.gest_k * k
+        a.gest_turn += g
+        // The fingers are read one after the other: in a quick swipe the first has moved while the second has not yet, which looks like a zoom
+        // until the next reading. One that is meant is still there then.
+        let over = std.f32.abs(a.gest_k - 1.0) > 0.05 || std.f32.abs(a.gest_turn) > 0.06
+        if over && a.gest_over {
+            // What was held back comes along.
+            a.gest_free = true
+            k *= a.gest_held.x
+            g += a.gest_held.y
+        }
+        a.gest_over = over
+        a.gest_held = pt(k, g)
+    }
+    if a.gest_free {
+        a.zoom_at(c1, k)
+        a.turn_by(c1, g)
+    }
+    for t in mut a.touches { t.from = t.at }
+}
+priv fn cancel(mut a: App) {
+    a.take_back()
+    // A second finger turns a stray first dab into a gesture.
+    if a.drag == .Width { a.drop_width_drag() }
+    if a.drag == .Erase && a.rub_hard {
+        a.drag = .None
+        a.rub_hard = false
+        a.trail.clear()
+    }
+    if a.drag == .Ink || a.drag == .Lasso || a.drag == .Trim || a.drag == .Pan || a.drag == .Shape || a.drag == .Pick {
+        a.drag = .None
+        a.ink.on = false
+        a.trail.clear()
+    }
+}
+/// The screen changes under the hand. A line being drawn is kept as far as it came, a press on the interface is let go,
+/// and fingers that are still down do nothing until they have lifted: their places belong to the old screen.
+pub fn App.hands_off(mut a: App) needs { Host, std.tasks.Tasks } {
+    if a.circ_on { a.circ_used = true }
+    if a.pad_on { pad_done(mut a) }
+    a.touches.clear()
+    a.gest = 0
+    if a.drag == .Ui || a.drag == .Pan {
+        a.drag = .None
+        a.down = false
+        a.press = false
+        a.hot = 0
+        a.scrolling = false
+        a.bar_on = 99
+    }
+    if a.drag == .None { return }
+    let at = a.screen(if a.drag == .Ink { a.ink.last.p } else { a.last })
+    a.release_canvas(Ev { kind: 3, dev: a.own_dev, id: a.own_id, x: at.x, y: at.y }, a.own_dev == 1)
+}
+/// What the corner circle does for a tool; empty when it does nothing.
+pub fn circle_word(t: Tool) -> str {
+    match t {
+        .Brush => "Erase"
+        .Select | .Node => "Add"
+        .Shape => "Even"
+        .Width => "Whole"
+        _ => ""
+    }
+}
+pub fn App.circle_at(a: App) -> P { pt(40.0 * a.dpi, a.h - 44.0 * a.dpi) }
+/// Changing tool, or hiding the interface, always lets go of the lock.
+pub fn App.sync_circle(mut a: App) {
+    if a.tool != a.circ_tool || a.zen {
+        a.circ_lock = false
+        a.circ_trim = false
+    }
+    a.circ_tool = a.tool
+    a.circle = (a.circ_on || a.circ_lock) && circle_word(a.tool).len() > 0 && !a.zen
+}
+/// The circle keeps its own pointer, apart from the one that draws, so either can lift first.
+priv fn circle_event(mut a: App, e: Ev) -> bool {
+    let mine = a.circ_on && e.id == a.circ_id && (e.dev == a.circ_dev || e.kind == 11)
+    match e.kind {
+        1 => {
+            if a.zen || circle_word(a.tool).len() == 0 || pt(e.x, e.y).dist(a.circle_at()) > 30.0 * a.dpi || a.covered(pt(e.x, e.y)) { return false }
+            if a.circ_on && !mine { return true }
+            a.circ_on = true
+            a.circ_id = e.id
+            a.circ_dev = e.dev
+            a.circ_t = a.now
+            // A touch during a stroke is a hold or a resting palm, never a tap.
+            a.circ_used = a.drag != .None
+        }
+        2 => return mine
+        3 | 11 => {
+            if !mine { return false }
+            a.circ_on = false
+            if e.kind == 3 && !a.circ_used && a.now - a.circ_t < 350.0 {
+                let twice = a.now - a.circ_twice < 400.0
+                a.circ_twice = a.now
+                if a.circ_trim {
+                    // One tap goes back to the brush; a second one right after it is only a habit.
+                    a.circ_trim = false
+                    a.circ_lock = false
+                    a.circ_twice = -9999.0
+                    a.circ_off = a.now
+                    a.say("Back to the brush")
+                    a.sync_circle()
+                    return true
+                }
+                if a.now - a.circ_off < 400.0 { return true }
+                if twice && a.tool == .Brush {
+                    a.circ_lock = false
+                    a.circ_trim = true
+                    a.say("Trim: slice off what sticks out. Tap to stop")
+                    a.sync_circle()
+                    return true
+                }
+                a.circ_lock = !a.circ_lock
+                a.say(if a.circ_lock { "${a.round_word()} locked on: tap again to stop" } else { "${circle_word(a.tool)} off" })
+            }
+        }
+        _ => return false
+    }
+    a.sync_circle()
+    true
+}
+/// Handles one event. Returns true when the interface must run before the next one.
+pub fn App.event(mut a: App, e: Ev) -> bool needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    if a.late.on && e.kind != 10 && e.kind != 14 { a.late_step(-1.0) }
+    if a.merge_event(e) || a.svg_event(e) || a.pour_event(e) { return false }
+    if a.home.on { return a.home_event(e) }
+    a.shift = (e.flags & 16) != 0
+    a.ctrl = (e.flags & 8) != 0
+    a.alt = (e.flags & 32) != 0
+    let p = pt(e.x, e.y)
+    let pen = e.dev == 1
+    if a.early is .Some(q) { if e.dev == 2 && e.id == q.id && (e.kind == 3 || e.kind == 11) { a.early = .None } }
+    a.sync_circle()
+    if !a.help && a.naming.what == 0 && circle_event(mut a, e) { return e.kind != 2 }
+    let owner = e.dev == a.own_dev && e.id == a.own_id
+    // A palm that lands while the pen is busy must not take over or cancel its stroke.
+    if e.kind == 1 && e.dev == 2 && a.drag != .None && a.own_dev == 1 { return false }
+    if e.kind == 1 || e.kind == 2 || e.kind == 3 || e.kind == 10 {
+        if pen {
+            a.pen_t = a.now
+            if !a.pen_seen {
+                a.pen_seen = true
+                a.finger = false
+            }
+        } else { if e.dev == 2 && a.now - a.pen_t < 450.0 && a.touches.len() == 0 {
+            if e.kind == 1 { a.early = .Some(Touch { id: e.id, from: p, at: p, first: p, t: e.t, seen: a.now }) }
+            return false
+        } }
+        a.follow_pen(e)
+        // A second finger on the list of layers is not the one that holds it.
+        if owner || !a.book.adding || a.drag != .Ui { a.mouse = p }
+        // A lifted pen is gone until it says that it hovers.
+        a.hover = e.dev != 2 && !(pen && e.kind == 3)
+    }
+    match e.kind {
+        1 => {
+            if e.dev == 2 {
+                a.call_back(e)
+                a.touches.push(Touch { id: e.id, from: p, at: p, first: p, t: e.t, seen: a.now })
+                let n = a.touches.len()
+                // Two fingers on the list of layers are no gesture: the second one adds to what is selected.
+                if n > 1 && a.book_finger(p) { return true }
+                if n == 1 {
+                    a.book.adding = false
+                    a.book.more = .None
+                    a.gest_t = a.now
+                    a.gest_at = e.t
+                    a.gest = 1
+                    a.was_pan = a.pan
+                    a.was_zoom = a.zoom
+                    a.was_rot = a.rot
+                    a.gest_moved = false
+                }
+                if n > a.gest { a.gest = n }
+                a.leave_hand(e)
+                if n == 2 && a.drag != .Ui { cancel(mut a) }
+                if n >= 2 { return false }
+            }
+            if a.drag != .None && !owner {
+                if !pen { return false }
+                // The pen wins over whatever a finger or mouse was doing.
+                if a.pad_on { pad_done(mut a) }
+                if a.drag == .Ui {
+                    a.drag = .None
+                    a.down = false
+                    a.hot = 0
+                }
+                cancel(mut a)
+                if a.drag != .None { a.release_canvas(Ev { x: a.screen(a.last).x, y: a.screen(a.last).y, ..e }, false) }
+            }
+            if pen && a.touches.len() > 0 {
+                // The hand came down just before the pen: put the page back where it was, and leave the hand out of it until it lifts.
+                if a.now - a.gest_t < 600.0 && a.pen_seen {
+                    a.pan = a.was_pan
+                    a.zoom = a.was_zoom
+                    a.rot = a.was_rot
+                    a.view_new = true
+                }
+                a.touches.clear()
+                a.gest = 0
+            }
+            a.own_dev = e.dev
+            a.own_id = e.id
+            a.circ_used = true
+            if over_pad(a, p) {
+                // The studio's drawing pad takes the pen itself; the rest of the interface stays idle.
+                a.drag = .Ui
+                a.pad_on = true
+                a.pad_real = pen
+                a.pad_p = e.p
+                a.pad_ink.begin(pad_raw(a, e), a.pad_b, pen)
+                return false
+            }
+            if over_ui(a, p) {
+                a.drag = .Ui
+                a.down = true
+                a.press = true
+                a.press_at = p
+                a.scrolling = false
+                return true
+            }
+            if e.dev == 2 && !a.finger && a.tool != .Pick {
+                if a.still { return false }
+                a.drag = .Pan
+                a.last = p
+                return false
+            }
+            a.press_canvas(e, pen)
+        }
+        2 => {
+            if e.dev == 2 {
+                for t in mut a.touches { if t.id == e.id { t.at = p } }
+                if a.touches.len() >= 2 {
+                    if a.drag != .Ui && !a.more { gesture(mut a) }
+                    if !a.book.adding { return false }
+                }
+                if a.gest > 1 { return false }
+            }
+            if !owner { return false }
+            if a.pad_on {
+                a.pad_p = e.p
+                a.pad_ink.add(pad_raw(a, e), a.pad_b, a.pad_real, if a.pad_real { lean(e) } else { 0.0 }, 1.0)
+                return false
+            }
+            if a.drag != .Ui && a.drag != .None { a.move_canvas(e, pen) }
+        }
+        3 => {
+            if e.dev == 2 {
+                a.touches.retain { t => t.id != e.id }
+                if a.gest > 1 {
+                    if a.touches.len() == 0 {
+                        if a.pad_on { pad_done(mut a) }
+                        if !a.gest_moved && since(a.gest_at, a.gest_t, e, a.now) < 380.0 {
+                            if a.gest == 2 {
+                                a.do_undo()
+                                a.say("Undo")
+                            } else { if a.gest == 3 {
+                                a.do_redo()
+                                a.say("Redo")
+                            } else { a.zen = !a.zen } }
+                        }
+                        a.gest = 0
+                    }
+                    return false
+                }
+                a.gest = 0
+            }
+            if !owner { return false }
+            if a.pad_on {
+                pad_done(mut a)
+                return false
+            }
+            if a.drag == .Ui {
+                a.drag = .None
+                a.down = false
+                a.rel = true
+                return true
+            }
+            if a.drag != .None { a.release_canvas(e, pen) }
+        }
+        4 => {
+            if over_ui(a, p) {
+                a.mouse = p
+                a.wheel += e.p
+                return true
+            }
+            if a.ctrl || !a.shift { a.zoom_at(p, std.f32.pow(1.18, e.p)) } else {
+                // Steps of the wheel are 5 degrees; with stops they are 15, and land on them.
+                let k: f32 = if a.turn_snap > 0 { 0.2617994 } else { 0.0872665 }
+                let to = a.rot + e.p * k
+                a.turn_view(p, (if a.turn_snap > 0 { std.f32.round(to / k) * k } else { to }) - a.rot)
+            }
+        }
+        5 => {
+            if a.lift.on && (e.key < 16 || e.key > 18) {
+                a.put_down()
+                a.drag = .None
+            }
+            a.key(e)
+            if a.pen_live && a.tool != .Pen { a.finish_pen(false) }
+        }
+        13 => {
+            if a.naming.what > 0 && (e.key == 13 || e.key == 10) {
+                a.name_done(true)
+                return true
+            }
+            return a.type_in(e.key)
+        }
+        6 => if e.key == 32 { a.space = false }
+        8 => {
+            a.resized(e.x, e.y)
+            a.view_new = true
+        }
+        9 => a.quit = true
+        // Nothing hovers over the screen any more.
+        14 => a.hover = false
+        // The app is going to the background: tablets may close it without another word.
+        12 => {
+            a.autosave()
+            a.look_take()
+        }
+        11 => {
+            a.touches.retain { t => t.id != e.id }
+            if a.touches.len() == 0 { a.gest = 0 }
+            // The system took the pointer away and it will never lift. A pen line stays as far as it came; a touch taken back was a palm and leaves nothing.
+            if owner && a.drag != .None {
+                if a.pad_on { pad_done(mut a) }
+                if a.drag == .Ui {
+                    a.drag = .None
+                    a.down = false
+                    a.hot = 0
+                    return true
+                }
+                if a.own_dev == 2 { cancel(mut a) }
+                let at = a.screen(if a.drag == .Ink { a.ink.last.p } else { a.last })
+                if a.drag != .None { a.release_canvas(Ev { x: at.x, y: at.y, ..e }, a.own_dev == 1) }
+            }
+        }
+        _ => {}
+    }
+    false
+}
+priv fn App.key(mut a: App, e: Ev) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    let k = e.key
+    let held = (e.flags & 64) != 0
+    // Letters go to the search field; see type_in.
+    if a.naming.what > 0 {
+        if k == 27 { a.name_done(false) } else { a.name_key(k) }
+        return
+    }
+    if a.typing {
+        if k == 27 {
+            a.typing = false
+            a.form.field = 0
+        }
+        return
+    }
+    if a.ctrl {
+        match k {
+            70 => a.find_brush()
+            90 => if a.shift { a.do_redo() } else { a.do_undo() }
+            89 => a.do_redo()
+            83 => a.save(a.shift)
+            79 => a.open()
+            78 => a.go_home()
+            68 | 74 => if a.sel.len() > 0 { a.duplicate_sel() }
+            71 => if a.shift { a.ungroup_sel() } else { a.group_sel() }
+            65 => {
+                a.within = .None
+                a.sel = a.free_items(a.cur)
+                a.tool = .Select
+            }
+            67 => {
+                a.copy_sel()
+                a.was_cut = false
+                a.clip_layer = if a.sel.len() > 0 { a.layer_of(a.sel[0]) ?? a.cur } else { a.cur }
+            }
+            88 => a.cut_sel()
+            86 => a.paste_sel()
+            48 => a.fit_view()
+            219 => if a.sel.len() > 0 { a.order_sel(false) }
+            221 => if a.sel.len() > 0 { a.order_sel(true) }
+            _ => {}
+        }
+        return
+    }
+    if held && k != 219 && k != 221 { return }
+    match k {
+        32 => a.space = true
+        66 => a.tool = .Brush
+        69 => {
+            a.tool = .Eraser
+            a.tell_eraser()
+        }
+        80 => a.tool = .Pen
+        86 => a.tool = .Select
+        65 => a.tool = .Node
+        87 => a.tool = .Width
+        71 => a.tool = .Fill
+        85 => a.tool = .Shape
+        67 => a.tool = .Cut
+        84 => a.trim_key()
+        73 => a.tool = .Pick
+        88 => {
+            a.swap_colours()
+        }
+        13 => a.finish_pen(false)
+        // F1, as everywhere.
+        112 => a.set_help(!a.help)
+        27 if a.help => a.set_help(false)
+        27 => {
+            if a.pen_live { a.finish_pen(false) } else { if a.step_out() { return }
+                a.only.clear()
+                a.sel.clear()
+                a.nodes.clear()
+                a.pop = .None
+            }
+        }
+        8 | 46 => if a.pen_live { a.pen_back() } else { match a.tool {
+            .Node => a.delete_nodes()
+            .Width => a.drop_width_point()
+            _ => a.delete_sel()
+        } }
+        219 => a.brush.size = fmax(a.brush.size * 0.92, 0.5)
+        221 => a.brush.size = fmin(a.brush.size * 1.08, SIZE_MAX)
+        9 => a.zen = !a.zen
+        122 => a.full_screen()
+        _ => {}
+    }
+}

@@ -1,0 +1,173 @@
+/// For work on many shapes at once. Asking a list whether it holds each of thousands of others takes the one number times the other;
+/// one yes or no for every shape there is takes only their sum.
+namespace drawslop
+
+/// Which shapes are in this list, by their number.
+fn App.ticked(a: App, ids: [u64]) -> Vec<bool> {
+    let v: Vec<bool> = Vec.filled(a.pool.len(), false)
+    for i in ids { if i < v.len() { v[i] = true } }
+    v
+}
+/// The same, but nothing at all for an empty list.
+fn App.ticked_some(a: App, ids: [u64]) -> Vec<bool> { if ids.len() == 0 { [] } else { a.ticked(ids) } }
+/// The layer of every shape plus one, 0 for those that are on none: what layer_of says, for all of them.
+fn App.homes(a: App) -> Vec<u32> {
+    let at: Vec<u32> = Vec.filled(a.pool.len(), 0u32)
+    let n = a.doc.layers.len()
+    for k in 0..n {
+        let l = n - 1 - k
+        let me = (l + 1).to_u32()
+        for i in a.doc.layers[l].items { at[i] = me }
+    }
+    // A copy of a layer shares its shapes: then the layer in use counts.
+    if a.cur < n {
+        let me = (a.cur + 1).to_u32()
+        for i in a.doc.layers[a.cur].items { at[i] = me }
+    }
+    at
+}
+/// The layers these are on have to be painted again.
+fn App.soil_all(mut a: App, ids: [u64]) {
+    if ids.len() < 8 {
+        for i in ids { if a.layer_of(i) is .Some(l) { a.soil(l) } }
+        return
+    }
+    let at = a.homes()
+    for i in ids { if at[i] > 0 { a.soil(at[i].to_u64() - 1) } }
+}
+/// Swaps every shape for one other.
+fn App.swap_ones(mut a: App, ids: [u64], by: [u64]) {
+    let v: Vec<Vec<u64>> = []
+    for i in by { v.push([i]) }
+    a.swap_all(ids, v)
+}
+/// Swaps many shapes, each for its own others at the same depth: what swap_in does one by one, in one go.
+fn App.swap_all(mut a: App, ids: [u64], by: Vec<Vec<u64>>) {
+    if ids.len() < 4 {
+        for k in 0..ids.len() { a.swap_in(ids[k], by[k]) }
+        return
+    }
+    // The place in the list plus one, and the layer plus one where it was swapped.
+    let at: Vec<u32> = Vec.filled(a.pool.len(), 0u32)
+    let done: Vec<u32> = Vec.filled(a.pool.len(), 0u32)
+    let twice = false
+    for k in 0..ids.len() {
+        if at[ids[k]] > 0 { twice = true }
+        at[ids[k]] = (k + 1).to_u32()
+    }
+    // On two layers that share their shapes: each has its turn.
+    if twice {
+        for k in 0..ids.len() { a.swap_in(ids[k], by[k]) }
+        return
+    }
+    for z in 0..=a.doc.layers.len() {
+        let l = if z == 0 { a.cur } else { z - 1 }
+        if l >= a.doc.layers.len() || z > 0 && l == a.cur { continue }
+        let me = (l + 1).to_u32()
+        let any = false
+        let out: Vec<u64> = []
+        for i in a.doc.layers[l].items { if at[i] > 0 && (done[i] == 0 || done[i] == me) {
+            done[i] = me
+            any = true
+            out.append_copy(by[at[i].to_u64() - 1])
+        } else { out.push(i) } }
+        if !any { continue }
+        a.doc.layers[l].items = move out
+        let gone = false
+        for g in mut a.doc.layers[l].groups {
+            if g.hide && g.gap < at.len() && at[g.gap] > 0 && done[g.gap] == me && by[at[g.gap].to_u64() - 1].len() == 1 { g.gap = by[at[g.gap].to_u64() - 1][0] }
+            let some = false
+            for i in g.items { if at[i] > 0 && done[i] == me { some = true } }
+            if !some { continue }
+            let v: Vec<u64> = []
+            for i in g.items { if at[i] > 0 && done[i] == me { v.append_copy(by[at[i].to_u64() - 1]) } else { v.push(i) } }
+            g.items = move v
+            if g.items.len() == 0 { gone = true }
+        }
+        if gone { a.doc.layers[l].groups.retain { g => g.items.len() > 0 } }
+        a.soil(l)
+    }
+    // Open bundles of the layer panel. The list only gets shorter when it is too long already.
+    let runs = a.ticked(a.book.runs)
+    let long = a.book.runs.len() > 600
+    for k in 0..ids.len() { if done[ids[k]] > 0 && (long || runs[ids[k]] || a.book.peek == .Some(ids[k])) { a.book.follow(ids[k], by[k]) } }
+}
+
+/// Whether nothing of a shape is on the screen: not its paint, nor its path, nor what is drawn within `room` around them.
+fn App.out_of_sight(a: App, id: u64, room: f32) -> bool {
+    let e: view Ent = a.pool[id]
+    let lo = e.lo
+    let hi = e.hi
+    for q in e.sh.paths { for n in q.a { for p in [n.p, n.i, n.o] {
+        lo = pt(fmin(lo.x, p.x), fmin(lo.y, p.y))
+        hi = pt(fmax(hi.x, p.x), fmax(hi.y, p.y))
+    } } }
+    if hi.x < lo.x { return false }
+    lo = lo.sub(pt(room, room))
+    hi = hi.add(pt(room, room))
+    let m = a.view()
+    let (l, r, t, b) = (0u64, 0u64, 0u64, 0u64)
+    for p in [lo, pt(hi.x, lo.y), hi, pt(lo.x, hi.y)] {
+        let q = m.apply(p)
+        if q.x < 0.0 { l += 1 }
+        if q.x > a.w { r += 1 }
+        if q.y < 0.0 { t += 1 }
+        if q.y > a.h { b += 1 }
+    }
+    l == 4 || r == 4 || t == 4 || b == 4
+}
+
+// ---- Colour
+/// Whether another colour changes more of a shape than its colour: paint that flows is poured again, artwork that takes the colour over is made
+/// in it, and a gradient has pieces of its own.
+fn App.shaped_by_ink(a: App, i: u64) -> bool {
+    let e: view Ent = a.pool[i]
+    let s: view Shape = e.sh
+    e.bare || s.grad.kind > 0 || !s.tex.is_empty() || s.burn.len() > 0 || s.stroke && (s.brush.mine || s.brush.mode == MODE_WATER || s.brush.mode == MODE_OIL)
+}
+/// These got another colour and nothing else: their triangles and dabs stay as they are.
+fn App.tinted(mut a: App, ids: [u64]) {
+    for i in ids {
+        a.made += 1
+        a.pool[i].ver = a.made
+        a.table_row(i)
+    }
+}
+
+// ---- The lines around what is selected
+/// How they were drawn last: the same again as long as nothing moved. `sig`: what is selected and how it looked, `m`: the view.
+pub struct PickLines { sig: u64 = 0, m: Mat = Mat {}, w: f32 = 0.0, h: f32 = 0.0, wide: f32 = 0.0, ink: u32 = 0, v: Vec<Vtx> = [] }
+
+@overflow(wrap) fn App.traced_sig(a: App) -> u64 {
+    let h: u64 = 1469598103934665603
+    for i in a.sel { h = ((h ^ i) * 1099511628211 ^ a.pool[i].ver.to_u64()) * 1099511628211 }
+    (h ^ a.sel.len()) * 1099511628211 + 1
+}
+/// Draws the path of everything that is selected. Pieces that are off the screen are left out.
+fn App.trace_picked(mut a: App, wide: f32, c: Col) {
+    let sig = a.traced_sig()
+    let m = a.view()
+    let k = a.traced.m
+    if a.traced.sig != sig || a.traced.wide != wide || a.traced.ink != c.pack() || a.traced.w != a.w || a.traced.h != a.h || k.a != m.a || k.b != m.b || k.c != m.c || k.d != m.d || k.e != m.e || k.f != m.f {
+        // `line` adds to what is shown; for a moment that is only these.
+        let was = std.mem.replace(mut a.ui, [])
+        a.ui = std.mem.replace(mut a.traced.v, [])
+        a.ui.clear()
+        for z in 0..a.sel.len() {
+            let id = a.sel[z]
+            for j in 0..a.pool[id].sh.paths.len() {
+                let f = flatten(a.pool[id].sh.paths[j], 0.3 / a.zoom, 1)
+                let p = if f.len() > 0 { m.apply(f[0].p) } else { P {} }
+                for n in 1..f.len() {
+                    let q = m.apply(f[n].p)
+                    let off = p.x < 0.0 - wide && q.x < 0.0 - wide || p.y < 0.0 - wide && q.y < 0.0 - wide || p.x > a.w + wide && q.x > a.w + wide || p.y > a.h + wide && q.y > a.h + wide
+                    if !off { a.line(p, q, wide, c) }
+                    p = q
+                }
+            }
+        }
+        let v = std.mem.replace(mut a.ui, move was)
+        a.traced = PickLines { sig: sig, m: m, w: a.w, h: a.h, wide: wide, ink: c.pack(), v: move v }
+    }
+    a.ui.append_copy(a.traced.v)
+}

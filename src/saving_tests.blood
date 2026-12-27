@@ -1,0 +1,108 @@
+/// Saving: the pieces make the very same file as before, nothing unseen weighs it down, and pictures from a file are written once.
+namespace drawslop
+
+fn small_drawing() -> App needs { Host, std.sys.Fs } {
+    let a = App {}
+    a.sync_dirty()
+    a.reset()
+    // A paper of 64 x 64, as it lies in a file.
+    let px: Vec<u8> = []
+    for i in 0..4096u64 { px.push(((i * 7) % 251).to_u8()) }
+    let raw = std.compress.deflate.deflate_zlib(px)
+    let g = a.take_grain(Pic { name: "Paper", key: 77, data: std.enc.base64_str(raw, .Standard), w: 64, h: 64, nw: 64, nh: 64 })
+    let b = Brush { mode: MODE_DAB }
+    let d = b.dab
+    let m = d.main
+    m.grain = g
+    d.main = m
+    b.dab = d
+    let _ = a.add(Shape { paths: [poly_path([pt(10.0, 10.0), pt(90.0, 40.0)])], brush: b })
+    let _ = a.add(Shape { paths: [poly_path([pt(10.0, 10.0), pt(90.0, 40.0), pt(50.0, 90.0)])], fill: true, stroke: false, brush: b, area: [[pt(0.0, 0.0), pt(9.0, 0.0), pt(9.0, 9.0)]] })
+    a
+}
+pub test "the file is the same as when it was made in one go" {
+    provide { Host, std.sys.Host } {
+        let a = small_drawing()
+        for w in [true, false] {
+            let t = a.encode(w)
+            let f = (try std.json.decode<FileDoc>(t)).ok() ?? FileDoc {}
+            assert f.shapes.len() == 2 && f.areas.len() == 1 && f.shapes[1].area_at == 1 && f.grains.len() == 1
+            assert std.json.encode(f) == t
+        }
+    }
+}
+pub test "a paper nothing shows stays out of a saved file, and in the autosave" {
+    provide { Host, std.sys.Host } {
+        let a = small_drawing()
+        a.doc.layers[0].items = [a.doc.layers[0].items[1]]
+        let f = (try std.json.decode<FileDoc>(a.encode(true))).ok() ?? FileDoc {}
+        assert f.grains.len() == 0 && f.shapes[0].brush.dab.main.grain == 0
+        let q = (try std.json.decode<FileDoc>(a.encode(false))).ok() ?? FileDoc {}
+        assert q.grains.len() == 1 && q.shapes[0].brush.dab.main.grain == USER_GRAIN
+    }
+}
+pub test "a paper from an opened file gets a file of its own and comes back whole" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let t = small_drawing().encode(true)
+        let dir = "${test_room()}/saving-test"
+        let _ = try std.sys.Fs.create_dir(dir)
+        let b = App { data: dir.clone() }
+        b.sync_dirty()
+        assert b.load_text(t)
+        assert b.grains[0].far && b.grains[0].data.is_empty()
+        assert pic_px(b.grains[0], dir).len() == 4096
+        assert b.encode(true) == t && b.encode(false).len() < t.len()
+        // Another picture under the same name is left alone.
+        let p = own_file(Pic { key: 77, data: std.enc.base64_str([1, 2, 3], .Standard), w: 64, h: 64 }, dir)
+        assert !p.far
+    }
+}
+pub test "a picture whose file is missing keeps its name everywhere, and is back when the file is" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let t = small_drawing().encode(true)
+        let dir = "${test_room()}/missing-test"
+        let _ = try std.sys.Fs.create_dir(dir)
+        let a = App { data: dir.clone() }
+        a.sync_dirty()
+        assert a.load_text(t)
+        let key = a.grains[0].key
+        let raw = (try std.sys.Fs.read(pic_path(dir, key))).ok() ?? []
+        assert raw.len() > 0
+        // An empty file counts as missing: that is what a tablet switched off too early leaves.
+        let none: Vec<u8> = []
+        assert (try std.sys.Fs.write(pic_path(dir, key), none)).is_ok()
+        for whole in [true, false] {
+            let f = (try std.json.decode<FileDoc>(a.encode(whole))).ok() ?? FileDoc {}
+            assert f.grains.len() == 1 && f.grains[0].far && f.grains[0].key == key
+        }
+        let p = Preset { name: "x", b: a.pool[a.doc.layers[0].items[0]].sh.brush }
+        assert !a.pack_file([p], true).contains("\"far\":false")
+        let named = a.encode(true)
+        // The real picture arrives inside a file: the empty one is filled, and the drawing saved without it is whole again.
+        let b = App { data: dir.clone() }
+        b.sync_dirty()
+        assert b.load_text(t)
+        let now = (try std.sys.Fs.read(pic_path(dir, key))).ok() ?? []
+        assert now == raw
+        let c = App { data: dir.clone() }
+        c.sync_dirty()
+        assert c.load_text(named) && c.encode(true) == t
+    }
+}
+pub test "a drawing saved with empty pictures by an older version gets their names back" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let t = small_drawing().encode(true)
+        let dir = "${test_room()}/emptied-test"
+        let _ = try std.sys.Fs.create_dir(dir)
+        let a = App { data: dir.clone() }
+        a.sync_dirty()
+        assert a.load_text(t)
+        let f = (try std.json.decode<FileDoc>(t)).ok() ?? FileDoc {}
+        assert f.grains.len() == 1 && !f.grains[0].data.is_empty()
+        f.grains[0].data = ""
+        let b = App { data: dir.clone() }
+        b.sync_dirty()
+        assert b.load_text(std.json.encode(f))
+        assert b.grains[0].far && b.encode(true) == t
+    }
+}

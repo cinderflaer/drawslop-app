@@ -1,0 +1,27 @@
+/// Print looks in the vector export: specks and dots become plain shapes of one full colour.
+namespace drawslop
+
+/// The one tone of a piece of print ink: what most of its paint has. Weaker pixels are borders.
+pub fn full_tone(hist: [f32]) -> f32 {
+    let at: u64 = 255
+    let most: f32 = 0.0
+    for i in 64..hist.len() { if hist[i] >= most {
+        most = hist[i]
+        at = i
+    } }
+    at.to_f32()
+}
+/// Whether all of a shape's paint is print ink.
+pub fn Shape.is_print(s: Shape) -> bool {
+    (!s.fill || s.flook.prints()) && (!s.stroke || (s.brush.mode != MODE_DAB && s.brush.mode != MODE_OIL && s.brush.mode != MODE_WATER && s.brush.look.prints()))
+}
+/// A layer with grain is one plate: the specks run on from one stroke to the next, so it is one object.
+pub fn whole_layer(v: [Piece], items: Vec<u64>) -> Vec<Piece> {
+    if v.len() == 0 { return [] }
+    let p = Piece { ids: items.clone(), lo: v[0].lo, hi: v[0].hi, way: .Alone, whole: true }
+    for q in v {
+        p.lo = pt(fmin(p.lo.x, q.lo.x), fmin(p.lo.y, q.lo.y))
+        p.hi = pt(fmax(p.hi.x, q.hi.x), fmax(p.hi.y, q.hi.y))
+    }
+    [p]
+}

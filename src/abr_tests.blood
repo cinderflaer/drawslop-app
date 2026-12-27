@@ -1,0 +1,317 @@
+/// Builds a small Photoshop library byte by byte and reads it back.
+namespace drawslop
+
+/// Big-endian writing, the other way round from `Cut`.
+priv struct Put { b: Vec<u8> = [] }
+priv fn Put.num(mut p: Put, v: u64, n: u64) { for i in 0..n { p.b.push(((v >> ((n - 1 - i) * 8)) & 255).to_u8()) } }
+priv fn Put.raw(mut p: Put, v: Vec<u8>) { for c in v { p.b.push(c) } }
+priv fn Put.chars(mut p: Put, s: str) { for c in std.bytes.of_str(s) { p.b.push(c) } }
+/// Two bytes a letter with a closing zero; signs outside the first 65536 go in as halves by hand.
+priv fn Put.wide(mut p: Put, s: str) {
+    p.num(s.len() + 1, 4)
+    for c in std.bytes.of_str(s) { p.num(c.to_u64(), 2) }
+    p.num(0, 2)
+}
+priv fn Put.key(mut p: Put, s: str) {
+    p.num(if s.len() == 4 { 0 } else { s.len() }, 4)
+    p.chars(s)
+}
+priv fn Put.id(mut p: Put, s: str) {
+    p.num(s.len(), 1)
+    p.chars(s)
+}
+/// A record with its length in front, filled up to four bytes.
+priv fn Put.rec(mut p: Put, v: Vec<u8>) {
+    p.num(v.len(), 4)
+    p.raw(v)
+    while p.b.len() % 4 != 0 { p.b.push(0) }
+}
+priv fn Put.sect(mut p: Put, name: str, v: Vec<u8>) {
+    p.chars("8BIM$name")
+    p.num(v.len(), 4)
+    p.raw(v)
+}
+priv fn Put.rect(mut p: Put, w: u64, h: u64) {
+    p.num(0, 8)
+    p.num(h, 4)
+    p.num(w, 4)
+}
+/// One setting of the tree: its name, its kind and its value.
+priv fn doub(k: str, v: f64) -> Vec<u8> {
+    let p = Put {}
+    p.key(k)
+    p.chars("doub")
+    p.num(std.f64.to_bits(v), 8)
+    p.b.clone()
+}
+priv fn unit(k: str, v: f64) -> Vec<u8> {
+    let p = Put {}
+    p.key(k)
+    p.chars("UntF#Prc")
+    p.num(std.f64.to_bits(v), 8)
+    p.b.clone()
+}
+priv fn yes(k: str, v: u64) -> Vec<u8> {
+    let p = Put {}
+    p.key(k)
+    p.chars("bool")
+    p.num(v, 1)
+    p.b.clone()
+}
+priv fn long(k: str, v: u64) -> Vec<u8> {
+    let p = Put {}
+    p.key(k)
+    p.chars("long")
+    p.num(v, 4)
+    p.b.clone()
+}
+priv fn text(k: str, v: str) -> Vec<u8> {
+    let p = Put {}
+    p.key(k)
+    p.chars("TEXT")
+    p.wide(v)
+    p.b.clone()
+}
+priv fn pick(k: str, v: str) -> Vec<u8> {
+    let p = Put {}
+    p.key(k)
+    p.chars("enum")
+    p.key("BlnM")
+    p.key(v)
+    p.b.clone()
+}
+priv fn body(class: str, v: Vec<Vec<u8>>) -> Vec<u8> {
+    let p = Put {}
+    p.wide("")
+    p.key(class)
+    p.num(v.len(), 4)
+    for q in v { p.raw(q) }
+    p.b.clone()
+}
+priv fn thing(k: str, class: str, v: Vec<Vec<u8>>) -> Vec<u8> {
+    let p = Put {}
+    p.key(k)
+    p.chars("Objc")
+    p.raw(body(class, v))
+    p.b.clone()
+}
+priv fn many(k: str, v: Vec<Vec<u8>>) -> Vec<u8> {
+    let p = Put {}
+    p.key(k)
+    p.chars("VlLs")
+    p.num(v.len(), 4)
+    for q in v {
+        p.chars("Objc")
+        p.raw(q)
+    }
+    p.b.clone()
+}
+priv fn dyn_of(k: str, c: u64, jit: f64, min: f64) -> Vec<u8> { thing(k, "brVr", [long("bVTy", c), long("fStp", 25), unit("jitter", jit), unit("Mnm ", min)]) }
+priv fn picture_tip(k: str, id: str, size: f64) -> Vec<u8> { thing(k, "sampledBrush", [unit("Dmtr", size), unit("Angl", 90.0), unit("Rndn", 50.0), unit("Spcn", 2000.0), yes("Intr", 1), yes("flipX", 1), text("sampledData", id)]) }
+priv fn round_tip(size: f64) -> Vec<u8> { thing("Brsh", "computedBrush", [unit("Dmtr", size), unit("Hrdn", 40.0), unit("Rndn", 100.0), unit("Spcn", 25.0), yes("Intr", 1)]) }
+priv fn preset_of(name: str, v: Vec<Vec<u8>>) -> Vec<u8> {
+    let q: Vec<Vec<u8>> = [text("Nm  ", name)]
+    for k in v { q.push(k.clone()) }
+    body("brushPreset", q)
+}
+/// One sampled tip. `px` holds one number per dot; `pack` uses run-length rows, `deep` is 8 or 16 bits.
+priv fn samp_rec(id: str, w: u64, h: u64, px: Vec<u8>, deep: u64, pack: bool) -> Vec<u8> {
+    let p = Put {}
+    p.id(id)
+    p.raw(Vec.filled(264, 0))
+    p.rect(w, h)
+    p.num(deep, 2)
+    p.raw(dots(w, h, px, deep, pack))
+    p.b.clone()
+}
+priv fn dots(w: u64, h: u64, px: Vec<u8>, deep: u64, pack: bool) -> Vec<u8> {
+    let p = Put {}
+    p.num(if pack { 1 } else { 0 }, 1)
+    if !pack {
+        for c in px {
+            p.b.push(c)
+            // The low half must not end up in the picture.
+            if deep == 16 { p.b.push(99) }
+        }
+        return p.b.clone()
+    }
+    // Every row: its first two dots as a run, the rest as they are.
+    for _ in 0..h { p.num(2 + 1 + w - 2, 2) }
+    for y in 0..h {
+        p.num(255, 1)
+        p.b.push(px[y * w])
+        p.num(w - 3, 1)
+        for x in 2..w { p.b.push(px[y * w + x]) }
+    }
+    p.b.clone()
+}
+/// One pattern: `mode` 1 grey, 2 by palette, 3 red green blue. Planes past the colours are transparency.
+priv fn patt_rec(id: str, mode: u64, w: u64, h: u64, pal: Vec<u8>, planes: Vec<Vec<u8>>) -> Vec<u8> {
+    let p = Put {}
+    p.num(1, 4)
+    p.num(mode, 4)
+    p.num(h, 2)
+    p.num(w, 2)
+    p.wide("Paper")
+    p.id(id)
+    if mode == 2 {
+        p.raw(pal)
+        p.raw(Vec.filled(772 - pal.len(), 0))
+    }
+    p.num(3, 4)
+    p.num(0, 4)
+    p.rect(w, h)
+    p.num(24, 4)
+    // The slot for the user mask comes empty in the middle, transparency sits behind it.
+    let colours: u64 = if mode == 3 { 3 } else { 1 }
+    for i in 0..planes.len() {
+        if i == colours { p.num(0, 4) }
+        p.num(1, 4)
+        p.num(4 + 16 + 2 + 1 + w * h, 4)
+        p.num(8, 4)
+        p.rect(w, h)
+        p.num(8, 2)
+        p.raw(dots(w, h, planes[i], 8, false))
+    }
+    for _ in planes.len()..26 { p.num(0, 4) }
+    p.b.clone()
+}
+priv fn library(presets: Vec<Vec<u8>>) -> Vec<u8> {
+    let p = Put {}
+    p.num(10, 2)
+    p.num(2, 2)
+    let s = Put {}
+    s.rec(samp_rec("$$tip-a", 4, 2, [0, 0, 128, 255, 7, 7, 200, 1], 8, true))
+    s.rec(samp_rec("$$tip-b", 3, 2, [10, 20, 30, 40, 50, 60], 16, false))
+    s.rec(samp_rec("$$unused", 3, 2, [1, 1, 1, 1, 1, 1], 8, false))
+    p.sect("samp", s.b)
+    let q = Put {}
+    q.rec(patt_rec("pal", 2, 2, 2, [255, 0, 0, 0, 0, 0, 255, 255, 255], [[0, 1, 2, 0]]))
+    q.rec(patt_rec("rgb", 3, 2, 2, [], [[255, 0, 0, 0], [0, 255, 0, 0], [0, 0, 255, 0]]))
+    q.rec(patt_rec("clear", 1, 2, 2, [], [[0, 0, 0, 0], [255, 0, 0, 255]]))
+    p.sect("patt", q.b)
+    let d = Put {}
+    d.num(16, 4)
+    d.raw(body("null", [many("Brsh", presets)]))
+    p.sect("desc", d.b)
+    p.b.clone()
+}
+priv fn read_back(name: str, presets: Vec<Vec<u8>>) -> AbrKit needs { std.sys.Fs, std.tasks.Tasks } {
+    let path = "${test_room()}/test-$name.abr"
+    let _ = try std.sys.Fs.write_atomic(path, library(presets))
+    let k = abr_import(path, "")
+    let _ = try std.sys.Fs.remove(path)
+    k
+}
+priv fn paper_of(id: str) -> Vec<Vec<u8>> { [yes("useTexture", 1), thing("Txtr", "Ptrn", [text("Nm  ", id), text("Idnt", id)]), unit("textureScale", 100.0), pick("textureBlendMode", "linearHeight"), yes("TxtC", 0)] }
+priv fn with(a: Vec<Vec<u8>>, b: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
+    let v = a.clone()
+    for q in b { v.push(q.clone()) }
+    v
+}
+/// Paper is kept in fewer tones than 256, so greys may be a little off.
+priv fn near_px(p: Pic, want: Vec<i64>) -> bool needs { std.sys.Fs } {
+    let got = pic_px(p, "")
+    if got.len() != want.len() { return false }
+    for i in 0..got.len() {
+        let d = got[i].to_i64() - want[i]
+        if d > 6 || d < -6 { return false }
+    }
+    true
+}
+
+test "a Photoshop library: tips come through dot for dot" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let k = read_back("tips", [preset_of("A", [picture_tip("Brsh", "$$tip-a", 40.0)]), preset_of("B", [picture_tip("Brsh", "$$tip-b", 12.0)])])
+        assert k.tips.len() == 2
+        assert k.lost == 0 && k.partly == 0 && k.notes.is_empty()
+        assert pic_px(k.tips[0], "") == [0, 0, 128, 255, 7, 7, 200, 1]
+        assert pic_px(k.tips[1], "") == [10, 20, 30, 40, 50, 60]
+        assert k.tips[0].size() == (4, 2)
+        let b = k.sets[0].presets[0].b
+        let p = b.dab.ps ?? Ps {}
+        assert b.size == 40.0 && b.dab.main.tip == USER_TIP
+        assert b.dab.main.spacing == 10.0 && b.dab.main.round == 0.5
+        assert std.f32.abs(b.dab.main.angle - 1.5707963) < 0.0001
+        assert p.a.fx && !p.a.fy
+    }
+}
+test "a Photoshop library: papers by palette, in colour and see-through" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let k = read_back("papers", [preset_of("Pal", with([round_tip(20.0)], paper_of("pal"))), preset_of("Rgb", with([round_tip(20.0)], paper_of("rgb"))), preset_of("Clear", with([round_tip(20.0)], paper_of("clear"))), preset_of("None", with([round_tip(20.0)], paper_of("gone")))])
+        assert k.grains.len() == 3
+        assert near_px(k.grains[0], [76, 0, 255, 76])
+        assert near_px(k.grains[1], [76, 150, 29, 0])
+        assert near_px(k.grains[2], [0, 255, 255, 0])
+        // A brush whose paper is not in the file still comes in, and says so.
+        assert k.sets[0].presets.len() == 4 && k.lost == 0 && k.partly == 1
+        assert k.notes.contains("Paper missing from the file: left off (1)") && k.notes.contains("    None")
+        let p = k.sets[0].presets[0].b.dab.ps ?? Ps {}
+        assert p.tmode == 8 && !p.each
+    }
+}
+test "a Photoshop library: pen settings, second tip, colour and tools" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let red = thing("FrgC", "RGBC", [doub("Rd  ", 255.0), doub("Grn ", 0.0), doub("Bl  ", 51.0)])
+        let k = read_back("settings", [
+            preset_of("Follows", [round_tip(20.0), yes("useTipDynamics", 1), dyn_of("szVr", 2, 10.0, 0.0), unit("minimumDiameter", 30.0), dyn_of("angleDynamics", 6, 0.0, 0.0), dyn_of("roundnessDynamics", 5, 0.0, 0.0)]),
+            preset_of("Two", [round_tip(20.0), thing("dualBrush", "dualBrush", [yes("useDualBrush", 1), yes("Flip", 1), picture_tip("Brsh", "$$tip-a", 40.0), pick("BlnM", "hardMix"), yes("useScatter", 1), dyn_of("scatterDynamics", 0, 150.0, 0.0), long("Cnt ", 40)])]),
+            preset_of("Half", [round_tip(20.0), thing("dualBrush", "dualBrush", [yes("useDualBrush", 1), picture_tip("Brsh", "$$gone", 40.0), pick("BlnM", "Mltp")])]),
+            preset_of("Paint", [round_tip(20.0), yes("Rpt ", 1), thing("toolOptions", "PbTl", [long("Opct", 60), long("flow", 30), pick("Md  ", "Mltp"), red.clone()])]),
+            preset_of("Mixer", [round_tip(21.0), thing("toolOptions", "MixB", [long("wetness", 80), long("dryness", 40), long("mix", 25), yes("autoFill", 1), yes("autoClean", 1), yes("loadSolidColorOnly", 1)])]),
+            preset_of("Smudge", [round_tip(22.0), thing("toolOptions", "SmTl", [long("Prs ", 70)])]),
+            preset_of("Rubber", [round_tip(23.0), thing("toolOptions", "ErTl", [long("Opct", 100)])]),
+            preset_of("Sharpen", [round_tip(24.0), thing("toolOptions", "ShTl", [long("Prs ", 50)])]),
+            preset_of("Rubber", [round_tip(23.0), thing("toolOptions", "ErTl", [long("Opct", 100)])]),
+            preset_of("Lost", [picture_tip("Brsh", "$$gone", 40.0)]),
+            preset_of("Bristles", [thing("Brsh", "dBrush", [unit("Dmtr", 36.0), long("Shp ", 6), doub("Dnst", 0.4), doub("thickness", 0.05), unit("Spcn", 2.0), yes("Intr", 1)])]),
+        ])
+        let l = k.sets[0].presets
+        assert l.len() == 8 && k.other == 1 && k.same == 1 && k.lost == 1
+        // The file calls direction 6 and initial direction 5; here they are 7 and 6.
+        let p = l[0].b.dab.ps ?? Ps {}
+        assert p.size.c == 2 && p.size.min == 0.3 && p.size.jit == 0.1
+        assert p.ang.c == 7 && p.rnd.c == 6
+        let two = l[1].b.dab
+        let q = two.ps ?? Ps {}
+        assert two.dual == 4 && two.second.tip == USER_TIP && two.second.size == 2.0 && two.second.count == 16.0
+        assert q.dflip && q.b.scat == 1.5
+        assert l[2].b.dab.dual == 0
+        assert l[3].b.opacity == 0.6 && l[3].b.dab.main.flow == 0.3 && l[3].b.dab.blend == 1
+        let saved = l[3].ink ?? Col {}
+        assert saved.r == 1.0 && saved.g == 0.0 && saved.b == 0.2 && l[4].ink is .None
+        assert l[4].b.dab.tool == 2 && l[4].b.dab.wetness == 0.8 && l[4].b.dab.load == 0.4 && l[4].b.dab.blendin == 0.25
+        assert l[5].b.dab.tool == 1 && l[5].b.dab.wetness == 0.7
+        assert l[6].b.dab.tool == 3
+        // A bristle tip is only settings in the file: a picture is drawn for it.
+        let ink: u64 = 0
+        for c in pic_px(k.tips[l[7].b.dab.main.tip - USER_TIP], "") { if c > 127 { ink += 1 } }
+        assert ink > TILE * TILE / 50 && ink < TILE * TILE / 2
+        assert k.partly == 3
+        assert k.notes.contains("Build-up") && k.notes.contains("Second tip missing") && k.notes.contains("Bristle tip")
+    }
+}
+test "a Photoshop library: broken files are turned down, not guessed at" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let whole = library([preset_of("A", [picture_tip("Brsh", "$$tip-a", 40.0)])])
+        let path = "${test_room()}/test-broken.abr"
+        // Cut short at every few bytes: no crash, and never a brush with a tip that is not there.
+        let n: u64 = 0
+        while n < whole.len() {
+            let part = whole.clone()
+            part.truncate(n)
+            let _ = try std.sys.Fs.write_atomic(path, part)
+            let k = abr_import(path, "")
+            for s in k.sets { for q in s.presets { assert q.b.dab.main.tip < USER_TIP + k.tips.len() } }
+            assert k.sets.len() > 0 || !k.why.is_empty() || k.lost > 0
+            n += 37
+        }
+        let _ = try std.sys.Fs.write_atomic(path, [0, 1, 0, 0])
+        assert !abr_import(path, "").why.is_empty()
+        let _ = try std.sys.Fs.remove(path)
+        assert abr_import(path, "").why == "Could not read that file"
+        // Letters outside the first 65536 are stored as two halves.
+        let c = Cut { b: [0, 0, 0, 3, 0xD8, 0x3C, 0xDF, 0x3F, 0, 0] }
+        assert c.wide().len() == 4
+    }
+}

@@ -1,0 +1,49 @@
+/// Two kits of brushes, one for picture stories and one for bold prints, made to act the way illustrators describe theirs in public.
+/// Nothing of theirs is in here: only our own tips, grains and settings. Each says its own medium. What they are called on the screen: kit_names.blood.
+namespace drawslop
+
+priv fn of(name: str, med: u64, group: u64, b: Brush) -> Preset { Preset { name: name.clone(), group: group, med: med, b: b } }
+pub fn named_brushes() -> Vec<Preset> {
+    // The line brush: a taper of 6.5 brush widths at each end, less when the stroke is too short for it; a taper here counts per two widths.
+    // Smoothed for 80%: at the very top a fast stroke starts with a little hook.
+    let line = Brush { size: 5.5, min_size: 1.0, smooth: 0.8, taper_in: 3.25, taper_out: 3.25 }
+    let grit = Look { mat: MAT_INK, kind: 0, grit: 1.0 }
+    let felt = Brush { size: 20.0, min_size: 0.55, smooth: 0.8 }
+    [
+        of("Story Line", 4, 0, line)
+        of("Story Grass", 4, 0, Brush { size: 16.0, ..line })
+        of("Story Fine", 4, 0, Brush { size: 3.0, ..line })
+        Preset { name: "Story Sketch", group: 1, med: 1, b: Brush { mode: MODE_DAB, size: 7.5, min_size: 0.6, smooth: 0.15, dab: Dab {
+            main: Tip { tip: 4, spacing: 0.08, flow: 0.9, turn: 0.5, size_jit: 0.15, flip: 1.0, follow: 0.0, grain: 6, gscale: 0.7, depth: 0.5, contrast: 0.3 }
+            p_flow: 0.8, p_grain: 0.7, t_size: 1.6, t_flow: 0.5, aim: 1.0
+        } } }
+        of("Story Shade", 5, 2, Brush { size: 60.0, min_size: 1.0, press_op: 1.0, smooth: 0.4 })
+        of("Story Crayon", 2, 1, Brush { mode: MODE_DAB, size: 90.0, min_size: 0.8, opacity: 0.35, smooth: 0.2, dab: Dab {
+            main: Tip { tip: 17, spacing: 0.06, flow: 0.7, turn: 0.2, size_jit: 0.12, flip: 1.0, grain: 3, gscale: 1.4, depth: 0.8, contrast: 0.7 }
+            p_grain: 0.8, p_flow: 0.3
+        } })
+        of("Story Steam", 16, 4, Brush { mode: MODE_DAB, size: 190.0, min_size: 0.35, opacity: 0.7, smooth: 0.6, dab: Dab {
+            main: Tip { tip: 20, spacing: 0.04, flow: 0.07, turn: 1.0, size_jit: 0.3, side: 0.05, flip: 1.0 }, p_flow: 0.8, p_grain: 0.0
+        } })
+        of("Poster Sketchy", 1, 1, Brush { mode: MODE_DAB, size: 13.0, min_size: 0.5, smooth: 0.1, dab: Dab {
+            main: Tip { tip: 16, spacing: 0.08, turn: 1.0, size_jit: 0.35, side: 0.05, flip: 1.0, grain: 6, gscale: 0.9, depth: 0.68, contrast: 0.7 }
+            p_flow: 0.35, p_grain: 0.8, bleed: 0.2, t_size: 2.0, aim: 1.0
+        } })
+        of("Poster Inker", 4, 0, Brush { mode: MODE_DAB, dab: Dab { main: Tip { tip: 3, spacing: 0.07, turn: 1.0, size_jit: 0.18, flip: 1.0 }, p_grain: 0.0 }, ..felt })
+        of("Poster Crisp Liner", 4, 0, felt)
+        of("Poster Marker Line", 5, 0, Brush { look: Look { rough: 0.28, scale: 2.0 }, ..felt })
+        of("Poster Grit", 15, 3, Brush { size: 80.0, min_size: 0.9, smooth: 0.2, look: Look { amount: 0.99, scale: 2.0, uneven: 0.15, soft: 0.5, ..grit } })
+        of("Poster Riso", 15, 3, Brush { one_grain: true, size: 600.0, min_size: 1.0, smooth: 0.2, look: Look { mat: MAT_INK, kind: 0, amount: 0.92, scale: 2.0, uneven: 0.25 } })
+        of("Poster Riso Shader", 15, 3, Brush { size: 180.0, min_size: 0.8, smooth: 0.3, look: Look { amount: 0.7, scale: 2.0, uneven: 0.2, soft: 1.0, ..grit } })
+        of("Poster Roller", 15, 3, Brush { mode: MODE_DAB, size: 320.0, min_size: 1.0, smooth: 0.5, dab: Dab {
+            main: Tip { tip: 22, spacing: 0.02, round: 0.1, angle: 1.5708, grain: 4, gscale: 1.0, depth: 0.88, contrast: 0.95 }, p_grain: 0.5
+        } })
+        of("Poster Big Grit", 15, 3, Brush { size: 700.0, min_size: 0.9, look: Look { kind: 3, amount: 0.22, scale: 0.5, uneven: 1.0, soft: 1.0, grit: 0.7, mat: MAT_INK } })
+        of("Poster Distress", 15, 3, Brush { size: 300.0, min_size: 0.8, smooth: 0.2, look: Look { kind: 0, amount: 0.5, scale: 0.7, uneven: 1.0, soft: 0.45, grit: 0.7, mat: MAT_INK } })
+        of("Poster Halftone", 13, 3, Brush { size: 160.0, min_size: 0.9, smooth: 0.3, look: Look { mat: MAT_HALFTONE, print: true, kind: 8, amount: 0.8, scale: 1.0, angle: 0.2618, grit: 1.0 } })
+        of("Poster Spatter", 12, 3, Brush { mode: MODE_DAB, size: 180.0, min_size: 0.5, smooth: 0.2, dab: Dab {
+            main: Tip { tip: 10, size: 0.42, spacing: 0.4, turn: 1.0, size_jit: 0.85, flip: 1.0, side: 0.75, run: 0.5, count: 9.0, count_jit: 0.9 }
+            p_grain: 0.0, v_space: 0.4
+        } })
+    ]
+}

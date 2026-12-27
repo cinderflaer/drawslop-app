@@ -1,0 +1,155 @@
+/// A drawing that comes in at the start, while the app already answers: read, worked out and its tips made on another thread. The app itself only puts
+/// down what is ready, a few milliseconds a frame. Until all of it is there the canvas has no drawing at all; whoever touches anything gets the rest at once.
+namespace drawslop
+
+/// Work for the other thread, and what comes back.
+pub enum Job { Write { q: Save }, Keep { q: Save, to: str }, Read { path: str }, Shape_ { f: FileDoc, l: Lists, art: Vec<Art> }, Bake { v: Vec<Batter> }, Library { path: str, data: str } }
+pub enum Result_ { Wrote { w: Written }, Kept { ok: bool }, Got { f: Option<FileDoc>, text: str, n: u64 }, Shaped { f: FileDoc, all: Vec<Shape>, v: Vec<Worked> }, Cooked { v: Vec<Batter>, px: Vec<Baked> }, Opened { c: Crate } }
+/// on: a drawing is on its way. all: its strokes, meshes: as triangles, at: how many of them are in place. oven: tips and papers still being made, trays: made and not put down yet.
+/// long: what may take minutes, for a thread that nothing else waits for. libs: brush libraries still being opened.
+/// mine: what the brush in hand asked for and is not here yet.
+/// past: the drawing from the shelf it is; empty for the autosave.
+/// keeping: the drawing on the canvas is being written to its own file, had: the name it had before.
+pub struct Arrive { on: bool = false, past: str = "", keeping: bool = false, had: str = "", f: FileDoc = FileDoc {}, all: Vec<Shape> = [], meshes: Vec<Worked> = [], shaped: bool = false, at: u64 = 0, oven: u64 = 0, mine: Vec<Want> = [], trays: Vec<(Batter, Baked)> = [], jobs: Vec<Job> = [], long: Vec<Job> = [], libs: u64 = 0, crates: Vec<Crate> = [] }
+const PLACE_MS: f32 = 3.0
+
+/// The other thread: whatever it is given, one after the other, itself on every core that is free.
+pub fn do_job(move j: Job) -> Result_ needs { std.sys.Fs, std.tasks.Tasks } {
+    match move j {
+        .Write { q } => .Wrote { w: write_down(move q) }
+        .Keep { q, to } => {
+            let k = move q
+            .Kept { ok: (try std.sys.Fs.write_atomic(to, k.text())).is_ok() }
+        }
+        .Read { path } => {
+            let t = (try std.sys.Fs.read_text(path)).ok() ?? ""
+            let f = read_doc(t)
+            let n = t.len()
+            // The text only goes back when nothing could be made of it.
+            if f.is_some() { t = "" }
+            .Got { f: move f, text: move t, n: n }
+        }
+        .Shape_ { f, l, art } => {
+            let doc = move f
+            let v = strokes_of(mut doc, l)
+            let at: Vec<u64> = []
+            for i in 0..v.len() { at.push(i) }
+            let m = std.tasks.par_map_dynamic(at, 1, { i => with_box(shape_mesh(v[i], (SLOTS + i * ROWS).to_u32(), art)) })
+            .Shaped { f: move doc, all: move v, v: move m }
+        }
+        .Bake { v } => {
+            let px = std.tasks.par_map_dynamic(v, 1, { t => cook(t) })
+            .Cooked { v: move v, px: move px }
+        }
+        .Library { path, data } => .Opened { c: open_crate(path, data) }
+    }
+}
+/// Sends for the drawing in this file. Nothing is on the canvas until it is there.
+pub fn App.send_for(mut a: App, path: str) {
+    a.arrive.on = true
+    a.arrive.jobs.push(.Read { path: path.clone() })
+    a.opening = true
+    a.frames = 3
+}
+/// Something came back from the other thread.
+pub fn App.took(mut a: App, move r: Result_) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    a.frames = 3
+    match move r {
+        .Wrote { w } => a.written_down(w)
+        .Kept { ok } => a.aside_done(ok)
+        .Got { f, text, n } => {
+            let good = false
+            // Handed on whole: copying a large drawing takes longer than a frame.
+            if move f is .Some(d) { if d.fits_together() {
+                let q = move d
+                let l = a.take_in(mut q)
+                let made = false
+                for s in q.shapes { if s.stroke && needs_art(s.brush) { made = true } }
+                a.arrive.jobs.push(.Shape_ { f: move q, l: move l, art: if made { a.art.clone() } else { [] } })
+                good = true
+            } }
+            if !good {
+                a.arrive.on = false
+                if a.arrive.past.is_empty() { a.unreadable(text) } else {
+                    // The one that was open is on the shelf.
+                    a.arrive.past = ""
+                    a.doc = Doc { layers: a.doc.layers.clone() }
+                    a.no_home()
+                    a.go_home()
+                    a.say("Could not read that drawing")
+                }
+            }
+        }
+        .Shaped { f, all, v } => {
+            a.arrive.f = move f
+            a.arrive.all = move all
+            a.arrive.meshes = move v
+            a.arrive.shaped = true
+        }
+        .Cooked { v, px } => {
+            a.arrive.oven -= 1
+            for i in 0..v.len() { a.arrive.trays.push((v[i].clone(), px[i].clone())) }
+        }
+        .Opened { c } => {
+            a.arrive.libs -= 1
+            a.arrive.crates.push(c.clone())
+        }
+    }
+}
+/// Puts down what is ready, for about `ms` milliseconds.
+pub fn App.arrive_step(mut a: App, ms: f32) needs { Host, std.sys.Fs, std.tasks.Tasks } {
+    if !a.arrive.on && a.arrive.trays.len() == 0 { return }
+    a.frames = 3
+    let clock = GInfo {}
+    Host.info(mut clock)
+    let until = clock.ms + ms
+    while a.arrive.trays.len() > 0 && clock.ms < until {
+        let q = a.arrive.trays.pop() ?? break
+        a.serve(q.0, q.1)
+        Host.info(mut clock)
+    }
+    if a.arrive.oven == 0 && a.arrive.trays.len() == 0 { a.arrive.mine.clear() }
+    if !a.arrive.on || !a.arrive.shaped { return }
+    while a.arrive.at < a.arrive.all.len() && clock.ms < until {
+        let i = a.arrive.at
+        let s = std.mem.replace(mut a.arrive.all[i], Shape {})
+        a.pool.push(Ent { sh: move s })
+        let m = std.mem.replace(mut a.arrive.meshes[i], Worked {})
+        a.put_worked(i, m)
+        a.arrive.at += 1
+        if i % 4 == 3 { Host.info(mut clock) }
+    }
+    if a.arrive.at < a.arrive.all.len() { return }
+    let f = std.mem.replace(mut a.arrive.f, FileDoc {})
+    a.put_doc(f)
+    a.arrive.on = false
+    a.arrive.all.clear()
+    a.arrive.meshes.clear()
+    a.arrive.shaped = false
+    a.arrive.at = 0
+    a.opening = true
+    if a.arrive.past.is_empty() { return }
+    let name = std.mem.replace(mut a.arrive.past, "")
+    a.look_fits()
+    a.past_in(name)
+}
+/// A library that was opened goes among the brushes between two strokes, never under the pen.
+pub fn App.unload_step(mut a: App) needs { Host, std.sys.Fs } {
+    if a.arrive.crates.len() == 0 || a.drag != .None || a.down || a.arrive.on { return }
+    let c = a.arrive.crates.pop() ?? return
+    let msg = a.unload(c)
+    a.scroll[0] = 0.0
+    a.say(msg)
+    // Long enough to read what did not carry over.
+    a.toast_t += 5000.0
+    a.frames = 3
+}
+/// Keeps a drawing that can't be read instead of writing over it.
+pub fn App.unreadable(mut a: App, t: str) needs { std.sys.Fs } {
+    if t.len() <= 2 { return }
+    let _ = try std.sys.Fs.create_dir("${a.data}/Drawings")
+    let _ = try std.sys.Fs.write_atomic("${a.data}/Drawings/Unreadable.txt", t)
+    a.say("The last drawing could not be read; it is kept in Drawings")
+}
+/// Whether an event can wait until the drawing is there: the pen that hovers, and another size of the screen.
+pub fn can_wait(e: Ev) -> bool { e.kind == 8 || e.kind == 10 || e.kind == 14 }

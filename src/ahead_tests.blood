@@ -1,0 +1,18 @@
+namespace drawslop
+
+test "work goes out in portions, the heaviest first and alone, all of it once" {
+    let c: Vec<u64> = [5, 100, 5, 5, 40, 5, 50, 10, 1, 1, 1]
+    let v = dealt(c, 3)
+    assert v[0].len() == 1 && v[0][0] == 1 && v[1][0] == 6 && v[2][0] == 4
+    let had: Vec<u64> = Vec.filled(c.len(), 0)
+    for h in v { for i in h { had[i] += 1 } }
+    for n in had { assert n == 1 }
+    // Nothing gets a portion of its own that is too small to be worth it.
+    assert v.len() < c.len()
+    assert dealt([], 3).len() == 0 && dealt([1], 4).len() == 1 && dealt([1, 2], 0).len() > 0
+}
+test "places in the file are no finer than asked, and a straight line stays straight" {
+    let q = no_finer(poly_path([pt(1.23456, 2.34567), pt(30.001, -4.4449), pt(9.0, 9.0)]), 0.01)
+    assert std.f32.abs(q.a[0].p.x - 1.23) < 0.00001 && std.f32.abs(q.a[1].p.y + 4.44) < 0.00001
+    for a in q.a { assert a.o.dist(a.p) < 0.0001 && a.i.dist(a.p) < 0.0001 }
+}

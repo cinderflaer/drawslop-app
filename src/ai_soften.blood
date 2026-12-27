@@ -1,0 +1,76 @@
+/// Strength by place. Illustrator can not make a stroke with artwork stronger and weaker along its way, and a mask in pieces along the line can not
+/// follow one that goes over itself. But how strong the paint is at every place can be seen in the stroke itself: that, blurred until its grain is gone
+/// and compared to what the shared brush gives there, is a mask of a few soft outlines. It dims where the pen pressed less, where fewer passes lie, and
+/// what sticks out past the paint. It is only used where it brings the picture of the stroke closer.
+namespace drawslop
+
+/// How much closer it has to bring a stroke, as a number and as a part of how far off it is.
+const SOFT_GAIN: f32 = 1.2
+const SOFT_PART: f32 = 0.12
+/// How many points one mask has, and at least how many pixels a half width of the stroke is when it is traced.
+const SOFT_POINTS: u64 = 260
+const SOFT_FINE: f32 = 5.0
+/// dark: what it takes away, as outlines. top: how much stronger the stroke itself gets, so its firmest places are right.
+struct Soften { dark: Vec<AiBit> = [], top: f32 = 1.0, off: f32 = 1.0e9, lost: f32 = 0.0 }
+
+/// The mask for a stroke that is `real` and would become `got`. wide: its half width. best: how far off it may be at most to be of use.
+fn soften(real: Seen, mut soft: SeenSoft, got: Seen, l: SharedLook, wide: f32, grain: bool, best: f32) -> Soften {
+    let none = Soften {}
+    let w = real.w
+    let h = real.h
+    if w < 4 || h < 4 || wide * real.k < 1.5 { return none }
+    let near = fmax(std.f32.round(wide * real.k * 0.3), 1.0).to_u64()
+    let a = blurred(real.a, w, h, near)
+    let b = blurred(got.a, w, h, near)
+    // How strong the real one is next to the other, where both are more than a rim.
+    let part: Vec<f32> = []
+    for i in 0..w * h { if b[i] > 20.0 && a[i] > 20.0 { part.push(a[i] / b[i]) } }
+    if part.len() < 30 { return none }
+    // The grain of its paper takes its share of the strength, so there is that much less to add.
+    let left = if l.k is .Some(k) { if k.paper.on() { k.paper.mean(k.force) } else { 1.0 } } else { 1.0 }
+    let room = left / fmax(l.op, 0.02)
+    let top = clampf(rank_at(part, 0.9), 0.1, clampf(room, 0.1, 2.5))
+    // Some room around it, dark as well: artwork may reach further than it is thought to.
+    let rim = (wide * real.k * 0.7).to_u64() + 2
+    let pw = w + rim * 2
+    let ph = h + rim * 2
+    let dark: Vec<u8> = Vec.filled(pw * ph, 255)
+    for y in 0..h { for x in 0..w {
+        let i = y * w + x
+        // Where neither has paint nothing is to be seen: that goes along with what is next to it, so no outline follows the rim for nothing.
+        let g = (a[i] + 1.5) / (b[i] * top + 1.5 + fmax(24.0 - a[i], 0.0) * 0.15)
+        dark[(y + rim) * pw + x + rim] = clampf((1.0 - g) * 255.0, 0.0, 255.0).to_u8()
+    } }
+    let less = clampf(SOFT_FINE / (wide * real.k), 0.02, 1.0)
+    let sw = fmax(std.f32.round(pw.to_f32() * less), 4.0).to_u64()
+    let sh = fmax(std.f32.round(ph.to_f32() * less), 4.0).to_u64()
+    let small = if less > 0.98 { dark.clone() } else { shrink(dark, pw, ph, sw, sh) }
+    if less > 0.98 {
+        sw = pw
+        sh = ph
+    }
+    let at = pt(real.lo.x - rim.to_f32() / real.k, real.lo.y - rim.to_f32() / real.k)
+    let v = trace_in(small, sw, sh, real.k * sw.to_f32() / pw.to_f32(), at, SOFT_POINTS, 5)
+    if v.len() == 0 { return none }
+    let o = Seen { w: w, h: h, lo: real.lo, k: real.k, ground: real.ground, c: [[], [], []] }
+    let f = Press { w: w, h: h, lo: real.lo, k: real.k, v: Vec.filled(w * h, 0.0) }
+    for e in v { f.lay(e.q, Mat {}, 0.0 - std.f32.ln(1.0 - fmin(e.op, 0.995))) }
+    for i in 0..w * h {
+        let was = got.a[i].to_f32() / 255.0
+        let now = fmin(was * top, 1.0) * std.f32.exp(0.0 - f.v[i])
+        o.a.push(clampf(now * 255.0 + 0.5, 0.0, 255.0).to_u8())
+        for k in 0..3u64 { o.c[k].push(clampf(((if k == 0 { l.c.r } else { if k == 1 { l.c.g } else { l.c.b } }) * now + (1.0 - now) * real.ground) * 255.0 + 0.5, 0.0, 255.0).to_u8()) }
+    }
+    let off = off_by_soft(real, mut soft, o, grain, best)
+    Soften { dark: v, top: top, off: off.0, lost: off.1 }
+}
+/// Hangs the mask on the group that was opened before the stroke. Outside of it everything shows.
+fn AiFile.put_soften(mut w: AiFile, m: Vec<AiBit>, blend: u64) {
+    w.mask_open_as(false)
+    for b in m {
+        let s = AiWay { pre: "%_" }
+        for q in b.q { w.path_on(mut s, q) }
+        w.put_way(mut s, (0.0, 0.0, 0.0), b.op.to_f64(), false)
+    }
+    w.mask_shut_as("Softness", blend)
+}

@@ -1,0 +1,734 @@
+/// Strokes of separate marks (leaves, petals, fur, hatching) with every print where the app laid it. The list of prints is known: where each lies, how
+/// large, how turned, in which colour and how strong. So nothing is thrown again by Illustrator and nothing is traced from a picture: the outline of the
+/// tip is put down for every print, told as how far along the line and how far beside it each of its nodes lies, and that is the artwork of a brush of its
+/// own. On that same line Illustrator bends it back to where it was. The stroke stays one live line: another brush can be put on it, and when it is bent
+/// the prints come along. Strokes with too many prints for that keep the scatter brush they share.
+namespace drawslop
+
+/// How many points the artwork of one stroke may have, and all of them together.
+const LAID_MOST: u64 = 3900
+const LAID_ALL: u64 = 240000
+/// Illustrator bends every piece of an artwork by itself. What lies in one path is one piece, so prints of one colour and strength share one: how many
+/// pieces one stroke may have, all strokes together, and how many colours and strengths it keeps.
+const LAID_PIECES: u64 = 56
+const LAID_ALL_PIECES: u64 = 1000
+const LAID_COLOURS: u64 = 12
+const LAID_TONES: u64 = 3
+/// How many points the outline of a print gets, from the smallest to the largest.
+const LAID_STEPS: [u64; 5] = [8, 12, 18, 28, 44]
+
+/// Which of those a print needs to look right from four times as close: `w` is half its size, in pixels at full size.
+fn laid_need(slim: bool, w: f32) -> u64 { if slim { 0 } else { if w < 1.2 { 0 } else { if w < 3.0 { 1 } else { if w < 8.0 { 2 } else { if w < 20.0 { 3 } else { 4 } } } } } }
+/// A spot of the canvas as how far along the line and how far beside it. near: where along the line to begin looking. The last is how far off it is where
+/// the line turns too sharply to tell.
+fn laid_at(r: Vec<R>, p: P, near: f32) -> (P, f32) {
+    let s = near
+    let g = laid_from(r, p, s)
+    // Mostly a few steps are enough.
+    for _ in 0..6u64 {
+        if std.f32.abs(g.x) < 0.002 { return (pt(s, g.y), std.f32.abs(g.x)) }
+        s += g.x * 0.8
+        g = laid_from(r, p, s)
+    }
+    if std.f32.abs(g.x) < 0.01 { return (pt(s, g.y), std.f32.abs(g.x)) }
+    // At a corner they jump to and fro over it. The place lies between one the spot is ahead of and one it is behind.
+    let wide: f32 = 0.05
+    let a = near - wide
+    let b = near + wide
+    for _ in 0..14u64 {
+        if laid_from(r, p, a).x >= 0.0 && laid_from(r, p, b).x <= 0.0 { break }
+        wide *= 1.7
+        a = near - wide
+        b = near + wide
+    }
+    for _ in 0..26u64 {
+        s = (a + b) * 0.5
+        g = laid_from(r, p, s)
+        if g.x > 0.0 { a = s } else { b = s }
+    }
+    (pt(s, g.y), std.f32.abs(g.x))
+}
+/// How far ahead of this place on the line a spot is, and how far beside it.
+fn laid_from(r: Vec<R>, p: P, s: f32) -> P {
+    let c = clampf(s, 0.0, r[r.len() - 1].s)
+    let k = place_on(r, c)
+    let e = along(r, c, mut k)
+    let at = p.sub(e.p.add(e.d.mul(s - c)))
+    pt(at.dot(e.d), at.dot(e.d.perp()))
+}
+/// The part of a line that is nearest to a spot.
+fn laid_near(r: Vec<R>, p: P) -> f32 {
+    let best: f32 = 1.0e18
+    let s: f32 = 0.0
+    for i in 0..r.len() - 1 {
+        let a = r[i].p
+        let d = r[i + 1].p.sub(a)
+        let t = clampf(p.sub(a).dot(d) / fmax(d.dot(d), 0.0000001), 0.0, 1.0)
+        let g = p.dist(a.add(d.mul(t)))
+        if g < best {
+            best = g
+            s = mixf(r[i].s, r[i + 1].s, t)
+        }
+    }
+    s
+}
+/// Where a spot of the artwork comes on the canvas when it is bent along the line.
+fn laid_back(r: Vec<R>, v: P) -> P {
+    let c = clampf(v.x, 0.0, r[r.len() - 1].s)
+    let k = place_on(r, c)
+    let e = along(r, c, mut k)
+    e.p.add(e.d.mul(v.x - c)).add(e.d.perp().mul(v.y))
+}
+/// How bad a print comes back that is told like this: how far its nodes and the middles of its edges get out of shape, and a part of how far all of it
+/// has moved. `bad` is where it may stop.
+fn laid_cost(r: Vec<R>, q: Vec<Path>, told: Vec<Path>, far: f32, bad: f32) -> f32 {
+    let off: Vec<P> = []
+    let sum = P {}
+    for n in 0..q.len() {
+        let a = q[n].a
+        let b = told[n].a
+        for i in 0..a.len() {
+            let k = (i + 1) % a.len()
+            let g = laid_back(r, b[i].p).sub(a[i].p)
+            off.push(g)
+            sum = sum.add(g)
+            if a[i].o.dist(a[i].p) + a[k].i.dist(a[k].p) < 0.001 {
+                g = laid_back(r, b[i].p.add(b[k].p).mul(0.5)).sub(a[i].p.add(a[k].p).mul(0.5))
+                off.push(g)
+                sum = sum.add(g)
+            }
+        }
+    }
+    if off.len() == 0 { return 0.0 }
+    let mean = sum.mul(1.0 / off.len().to_f32())
+    let worst = mean.len() * 0.7
+    if worst >= bad { return worst }
+    let shape: f32 = 0.0
+    for g in off { shape = fmax(shape, g.dist(mean)) }
+    // A little out of shape nobody sees. A print that swells or curls is seen at once, far more than one that lies a little further on.
+    worst + shape + fmax(shape - far * 0.15, 0.0) * 6.0
+}
+/// A print told from one place of the line, stiff: it keeps its shape as long as the line is straight there.
+fn laid_stiff(r: Vec<R>, q: Vec<Path>, mid: P, s: f32) -> Vec<Path> {
+    let c = clampf(s, 0.0, r[r.len() - 1].s)
+    let k = place_on(r, c)
+    let e = along(r, c, mut k)
+    let d = e.d
+    let u = e.d.perp()
+    let y = mid.sub(e.p).dot(u)
+    let out: Vec<Path> = []
+    for z in q {
+        let o = z.clone()
+        for a in mut o.a {
+            let p = a.p.sub(mid)
+            let i = a.i.sub(mid)
+            let g = a.o.sub(mid)
+            a.p = pt(s + p.dot(d), y + p.dot(u))
+            a.i = pt(s + i.dot(d), y + i.dot(u))
+            a.o = pt(s + g.dot(d), y + g.dot(u))
+        }
+        out.push(move o)
+    }
+    out
+}
+/// A print told node by node, with one more node in the straight edges that lie over a bend; and how far any of it still comes back from where it was.
+fn laid_exact(r: Vec<R>, q: Vec<Path>, near: f32, far: f32) -> (Vec<Path>, f32) {
+    let out: Vec<Path> = []
+    let worst: f32 = 0.0
+    for z in q {
+        let o = Path { closed: z.closed }
+        let n = z.a.len()
+        for a in z.a {
+            let g = laid_at(r, a.p, near)
+            worst = fmax(worst, g.1)
+            o.a.push(Anchor { p: g.0, i: laid_at(r, a.i, near).0, o: laid_at(r, a.o, near).0, ..a })
+        }
+        let more = Path { closed: z.closed }
+        for i in 0..n {
+            more.a.push(o.a[i].clone())
+            let a = z.a[i]
+            let b = z.a[(i + 1) % n]
+            if a.o.dist(a.p) + b.i.dist(b.p) > 0.001 { continue }
+            let from = o.a[i].p
+            let to = o.a[(i + 1) % n].p
+            let off = laid_back(r, from.add(to).mul(0.5)).dist(a.p.add(b.p).mul(0.5))
+            if off > far * 0.04 + 0.04 {
+                let mid = laid_at(r, a.p.add(b.p).mul(0.5), near).0
+                more.a.push(corner_at(mid))
+                off = fmax(laid_back(r, from.add(mid).mul(0.5)).dist(a.p.mix(b.p, 0.25)), laid_back(r, mid.add(to).mul(0.5)).dist(a.p.mix(b.p, 0.75)))
+            }
+            worst = fmax(worst, off)
+        }
+        out.push(move more)
+    }
+    (move out, worst)
+}
+/// How far the prints of artwork lie from where the app has them, by the middle of each: the furthest, how many lie more than half a dot off, and how many
+/// are left out.
+fn laid_moved(r: Vec<R>, v: Vec<Mark>, tips: Vec<Vec<AiBit>>, need: Vec<u64>, own: bool, many: bool) -> (f32, u64, u64) {
+    let worst: f32 = 0.0
+    let off: u64 = 0
+    let gone: u64 = 0
+    for i in 0..v.len() { if need[i] < tips.len() {
+        let one: Vec<AiBit> = []
+        put_mark(mut one, tips[need[i]], v[i], P {}, own, many)
+        if one.len() == 0 { continue }
+        let told = laid_print(r, one[0].q, v[i].p)
+        if told.len() == 0 {
+            gone += 1
+            continue
+        }
+        let a = laid_mean(one[0].q)
+        let back: Vec<Path> = []
+        for q in told {
+            let z = q.clone()
+            for e in mut z.a { e.p = laid_back(r, e.p) }
+            back.push(move z)
+        }
+        let d = a.dist(laid_mean(back))
+        worst = fmax(worst, d)
+        if d > 0.5 { off += 1 }
+    } }
+    (worst, off, gone)
+}
+/// The middle of outlines: of all their edges, each as heavy as it is long.
+fn laid_mean(q: Vec<Path>) -> P {
+    let o = P {}
+    let n: f32 = 0.0
+    for e in q { for i in 0..e.a.len() {
+        let a = e.a[i].p
+        let b = e.a[(i + 1) % e.a.len()].p
+        let w = a.dist(b)
+        o = o.add(a.add(b).mul(0.5 * w))
+        n += w
+    } }
+    o.mul(1.0 / fmax(n, 0.0000001))
+}
+/// All places of the line that a spot lies straight beside, the nearest first, eight at most.
+fn laid_feet(r: Vec<R>, p: P) -> Vec<f32> {
+    let v: Vec<(f32, f32)> = []
+    for i in 0..r.len() - 1 {
+        let a = p.sub(r[i].p).dot(r[i].d)
+        let b = p.sub(r[i + 1].p).dot(r[i + 1].d)
+        // Ahead of the one and behind the other.
+        if a >= 0.0 && b < 0.0 && r[i + 1].s > r[i].s {
+            let s = mixf(r[i].s, r[i + 1].s, a / fmax(a - b, 0.0000001))
+            v.push((p.dist(r[i].p), laid_at(r, p, s).0.x))
+        }
+    }
+    v.sort_by { x, y => if x.0 < y.0 { Ordering.Less } else { if x.0 > y.0 { Ordering.Greater } else { Ordering.Equal } } }
+    let out: Vec<f32> = []
+    for e in v { if out.len() < 8 { out.push(e.1) } }
+    out
+}
+/// How far from an end of its line a print may lie to be told from there.
+const LAID_BEYOND: f32 = 2500.0
+/// A print told from where its line ends, or begins; the nearer of the two. None when it does not lie wholly beyond one of them.
+fn laid_beyond(r: Vec<R>, q: Vec<Path>) -> Option<Vec<Path>> {
+    let len = r[r.len() - 1].s
+    let best: Option<Vec<Path>> = .None
+    let near = LAID_BEYOND
+    for last in [false, true] {
+        let s = if last { len } else { 0.0 }
+        let k = place_on(r, s)
+        let e = along(r, s, mut k)
+        let u = e.d.perp()
+        let out: Vec<Path> = []
+        let far: f32 = 0.0
+        let whole = true
+        for z in q {
+            let o = z.clone()
+            for a in mut o.a {
+                let g = a.p.sub(e.p)
+                let i = a.i.sub(e.p)
+                let h = a.o.sub(e.p)
+                let x = g.dot(e.d)
+                if last && x < 0.0 || !last && x > 0.0 { whole = false }
+                far = fmax(far, g.len())
+                a.p = pt(s + x, g.dot(u))
+                a.i = pt(s + i.dot(e.d), i.dot(u))
+                a.o = pt(s + h.dot(e.d), h.dot(u))
+            }
+            out.push(move o)
+        }
+        if whole && far < near {
+            near = far
+            best = .Some(move out)
+        }
+    }
+    best
+}
+/// The outlines of one print, told along the line. Mostly node by node, and then it comes back just as it was. Where the line turns within the length of a
+/// print that would wind it up: there it is told stiff, from here or from a place a little further on, whatever comes back most like it.
+fn laid_print(r: Vec<R>, q: Vec<Path>, mid: P) -> Vec<Path> {
+    let len = r[r.len() - 1].s
+    let near = laid_near(r, mid)
+    let far: f32 = 0.0
+    for e in q { for a in e.a { far = fmax(far, a.p.dist(mid)) } }
+    let e = laid_exact(r, q, near, far)
+    let best = e.0.clone()
+    let cost = e.1 + fmax(e.1 - far * 0.15, 0.0) * 6.0
+    if cost < far * 0.1 + 0.08 { return best }
+    for i in 0..81u64 {
+        let s = near + ((i + 1) / 2).to_f32() * far * 0.1 * (if i % 2 == 0 { 1.0 } else { -1.0 })
+        if s < 0.0 - far * 2.5 || s > len + far * 2.5 { continue }
+        let e = laid_stiff(r, q, mid, s)
+        let g = laid_cost(r, q, e, far, cost)
+        if g < cost - 0.001 {
+            cost = g
+            best = move e
+        }
+    }
+    // Where the line comes by more than once, or turns round the print, it lies beside more than one piece of it. Told from another one it is in the very same
+    // place, and there may be more room.
+    for s in laid_feet(r, mid) {
+        let e = laid_stiff(r, q, mid, s)
+        let g = laid_cost(r, q, e, far, cost)
+        if g < cost - 0.001 {
+            cost = g
+            best = move e
+        }
+        let x = laid_exact(r, q, s, far)
+        g = x.1 + fmax(x.1 - far * 0.15, 0.0) * 6.0
+        if g < cost - 0.001 {
+            cost = g
+            best = x.0.clone()
+        }
+    }
+    // Still badly bent: it would be a curl. Past its ends a line goes straight on, so what lies ahead of the last bit, or behind the first, can be told from
+    // there: stiff, and in its very place.
+    if cost > far * 0.3 { if laid_beyond(r, q) is .Some(e) { return e } }
+    // No place where it would look like itself: one print less among so many is not missed.
+    if cost > far * 3.2 { return [] }
+    best
+}
+/// A hair as a plain bar: as long, as wide on the whole and lying the same way. Four points.
+fn laid_bar(v: Vec<AiBit>) -> Vec<AiBit> {
+    let ring: Vec<P> = []
+    let op: f32 = 0.0
+    for b in v { for q in b.q { if q.a.len() > ring.len() {
+        ring = []
+        for a in q.a { ring.push(a.p) }
+        op = b.op
+    } } }
+    if ring.len() < 3 { return v.clone() }
+    // Its two ends are the points that lie furthest apart.
+    let a = ring[0]
+    let b = ring[0]
+    for x in ring { for y in ring { if x.dist(y) > a.dist(b) {
+        a = x
+        b = y
+    } } }
+    let d = b.sub(a).unit()
+    let len = a.dist(b)
+    let mid: f32 = 0.0
+    for x in ring { mid += d.cross(x.sub(a)) / ring.len().to_f32() }
+    let half = d.perp().mul(std.f32.abs(area(ring)) / fmax(len, 0.0001) * 0.5)
+    let at = a.add(d.perp().mul(mid * d.cross(d.perp())))
+    let to = at.add(d.mul(len))
+    [AiBit { op: op, c: v[0].c, q: [poly_path([at.sub(half), to.sub(half), to.add(half), at.add(half)])] }]
+}
+/// The line of a path as Illustrator goes along it: every place and every direction from the curve itself. The runs that strokes are painted from are short
+/// straight pieces, true to a twentieth of a unit; but which way such a piece points may be some degrees off, and a print forty units beside the line is
+/// swung by that as far as a hair is wide. That made wedges and curls.
+fn laid_curve(q: Path) -> Vec<R> {
+    let out: Vec<R> = []
+    let len: f32 = 0.0
+    let n = q.a.len()
+    if n < 2 { return out }
+    for i in 0..(if q.closed { n } else { n - 1 }) {
+        let a = q.a[i]
+        let b = q.a[(i + 1) % n]
+        let way = a.p.dist(a.o) + a.o.dist(b.i) + b.i.dist(b.p)
+        if way < 0.0001 { continue }
+        let steps = clampf(std.f32.ceil(way / 0.7), 3.0, 200.0).to_u64()
+        for k in 0..=steps {
+            let t = k.to_f32() / steps.to_f32()
+            let p = cubic(a.p, a.o, b.i, b.p, t)
+            // Handles that lie in their nodes have no direction right there: that of the next bit is theirs.
+            let u = clampf(t, 0.002, 0.998)
+            let d = cubic(a.p, a.o, b.i, b.p, u + 0.002).sub(cubic(a.p, a.o, b.i, b.p, u - 0.002))
+            if d.len() > 0.0000001 { d = d.unit() } else { d = b.p.sub(a.p).unit() }
+            if out.len() > 0 { len += p.dist(out[out.len() - 1].p) }
+            out.push(R { p: p, d: d, h: 1.0, s: len })
+        }
+    }
+    out
+}
+/// How restless a line is for prints that reach so far beside it: how far the trembling of the pen swings their ends about, in parts of their size `w`, and which
+/// share of the line turns by more than a third of a right angle within their reach.
+fn laid_restless(r: Vec<R>, w: f32, reach: f32) -> (f32, f32) {
+    let len = r[r.len() - 1].s
+    if len <= 0.0 || w <= 0.0 { return (0.0, 0.0) }
+    let n: u64 = 300
+    let swing: f32 = 0.0
+    let sharp: f32 = 0.0
+    let a: u64 = 0
+    let b: u64 = 0
+    let c: u64 = 0
+    let e: u64 = 0
+    for i in 0..n {
+        let s = len * (i.to_f32() + 0.5) / n.to_f32()
+        let u = along(r, fmax(s - w * 0.15, 0.0), mut a).d
+        let v = along(r, fmin(s + w * 0.15, len), mut b).d
+        swing += std.f32.abs(std.f32.atan2(u.cross(v), u.dot(v))) * reach / w / n.to_f32()
+        let x = along(r, fmax(s - reach * 0.4, 0.0), mut c).d
+        let y = along(r, fmin(s + reach * 0.4, len), mut e).d
+        if std.f32.abs(std.f32.atan2(x.cross(y), x.dot(y))) > 0.55 { sharp += 1.0 / n.to_f32() }
+    }
+    (swing, sharp)
+}
+/// The line the prints are told along. The stroke's own, as long as it is calm enough for them. Prints that reach far beside a trembling line would be swung
+/// about by it, and swell and curl; as each is told from the line it gets, that may be a calmer one, and they lie where they were all the same.
+fn laid_line_for(q: Path, b: Brush, v: Vec<Mark>) -> (Path, Vec<R>, f32) {
+    let o = own_line(q, b, false)
+    if o.1.len() < 2 || v.len() == 0 { return o }
+    let l = (o.0.clone(), laid_curve(o.0), o.2)
+    if l.1.len() < 2 { return o }
+    let w: f32 = 0.0
+    let reach: f32 = 0.0
+    let step = v.len() / 60 + 1
+    let n: f32 = 0.0
+    let i: u64 = 0
+    while i < v.len() {
+        w += v[i].w
+        reach += v[i].w + v[i].p.dist(laid_back(l.1, pt(laid_near(l.1, v[i].p), 0.0)))
+        n += 1.0
+        i += step
+    }
+    w = w / n
+    reach = reach / n
+    let was = laid_restless(l.1, w, reach)
+    // Small prints that stay near the line are not swung far: there it stays as it was drawn, whatever the pen did.
+    if reach < 12.0 || was.0 < 0.12 && was.1 < 0.02 { return l }
+    let wide: Vec<R> = l.1.clone()
+    for e in mut wide { e.h = reach }
+    let best = (l.0.clone(), l.1.clone(), l.2)
+    let least = was.0 + was.1 * 4.0
+    for much in [0.25f32, 0.5, 0.8, 1.2, 1.8] {
+        let z = line_through(wide, q.closed, much)
+        if z.q.a.len() < 2 { continue }
+        let m = (z.q.clone(), laid_curve(z.q))
+        if m.1.len() < 2 { continue }
+        let g = laid_restless(m.1, w, reach)
+        if g.0 + g.1 * 4.0 < least {
+            least = g.0 + g.1 * 4.0
+            best = (m.0.clone(), m.1.clone(), l.2)
+        }
+        if g.0 < 0.12 && g.1 < 0.02 { break }
+    }
+    best
+}
+/// Prints of which something is left on their layer. An eraser may have taken nearly all of a stroke.
+fn laid_left(v: Vec<Mark>, z: Shot) -> Vec<Mark> {
+    let out: Vec<Mark> = []
+    for e in v {
+        let seen = false
+        for i in 0..5u64 { for g in 0..8u64 {
+            let t = g.to_f32() * 0.7853982
+            let p = e.p.add(pt(std.f32.cos(t), std.f32.sin(t)).mul(e.w * i.to_f32() * 0.22))
+            let x = (p.x - z.x) * z.k
+            let y = (p.y - z.y) * z.k
+            if x < 0.0 || y < 0.0 || x >= z.w.to_f32() || y >= z.h.to_f32() { continue }
+            if z.px[(y.to_u64() * z.w + x.to_u64()) * 4 + 3] > 12 { seen = true }
+        } }
+        if seen { out.push(e.clone()) }
+    }
+    out
+}
+/// The artwork of all prints. tips: the outline of the tip in the steps above, those that were asked for. .None when it takes too many points.
+fn laid_bits(v: Vec<Mark>, tips: Vec<Vec<AiBit>>, need: Vec<u64>, r: Vec<R>, own: bool, many: bool) -> Option<Vec<AiBit>> {
+    let all: u64 = 0
+    for i in 0..v.len() { if need[i] < tips.len() { all += anchors_of(tips[need[i]]) } }
+    if all > LAID_MOST || r.len() < 2 { return .None }
+    let out: Vec<AiBit> = []
+    for i in 0..v.len() { if need[i] < tips.len() {
+        let one: Vec<AiBit> = []
+        put_mark(mut one, tips[need[i]], v[i], P {}, own, many)
+        if one.len() == 0 { continue }
+        for b in one {
+            let q = laid_sound(laid_print(r, b.q, v[i].p))
+            if q.len() > 0 { out.push(AiBit { q: move q, op: b.op, c: b.c }) }
+        }
+    } }
+    // Some got nodes more, over bends.
+    if anchors_of(out) > LAID_MOST { return .None }
+    .Some(out)
+}
+/// Those that have something to fill.
+fn laid_sound(q: Vec<Path>) -> Vec<Path> {
+    let o: Vec<Path> = []
+    for z in q {
+        let b = laid_box([z.clone()])
+        let ring: Vec<P> = []
+        for a in z.a { ring.push(a.p) }
+        if b.2 - b.0 > 0.025 && b.3 - b.1 > 0.025 && std.f32.abs(area(ring)) > fmax(b.2 - b.0, b.3 - b.1) * 0.015 { o.push(z.clone()) }
+    }
+    o
+}
+fn laid_box(q: Vec<Path>) -> (f32, f32, f32, f32) {
+    let o: (f32, f32, f32, f32) = (1.0e18, 1.0e18, -1.0e18, -1.0e18)
+    for e in q { for a in e.a { o = (fmin(o.0, a.p.x), fmin(o.1, a.p.y), fmax(o.2, a.p.x), fmax(o.3, a.p.y)) } }
+    o
+}
+/// The same outlines the other way round when they run down: only those that run alike can lie over each other in one path without cutting holes. A hole
+/// that belongs there stays one, for all of a print are turned together.
+fn laid_run(q: Vec<Path>) -> Vec<Path> {
+    if runs_up(q) { return q.clone() }
+    let o: Vec<Path> = []
+    for e in q {
+        let z = e.clone()
+        let n = e.a.len()
+        for i in 0..n {
+            let a = e.a[n - 1 - i]
+            z.a[i] = Anchor { i: a.o, o: a.i, ..a }
+        }
+        o.push(move z)
+    }
+    o
+}
+/// At most `most` values that stand for all of these, each the mean of those near it; and which of them each has.
+fn laid_kinds(v: Vec<[f32; 4]>, most: u64, near: f32) -> (Vec<[f32; 4]>, Vec<u64>) {
+    let mid: Vec<[f32; 4]> = []
+    let of: Vec<u64> = Vec.filled(v.len(), 0)
+    if v.len() == 0 { return (move mid, move of) }
+    mid.push(v[0])
+    // The one that is furthest from all so far is the next.
+    let off: Vec<f32> = Vec.filled(v.len(), 1.0e9)
+    while mid.len() < most {
+        let far: f32 = near
+        let who = v.len()
+        for i in 0..v.len() {
+            off[i] = fmin(off[i], kind_off(v[i], mid[mid.len() - 1]))
+            if off[i] > far {
+                far = off[i]
+                who = i
+            }
+        }
+        if who == v.len() { break }
+        mid.push(v[who])
+    }
+    for _ in 0..4u64 {
+        let sum: Vec<[f32; 4]> = Vec.filled(mid.len(), [0.0, 0.0, 0.0, 0.0])
+        let n: Vec<f32> = Vec.filled(mid.len(), 0.0)
+        for i in 0..v.len() {
+            let best: f32 = 1.0e9
+            for k in 0..mid.len() { if kind_off(v[i], mid[k]) < best {
+                best = kind_off(v[i], mid[k])
+                of[i] = k
+            } }
+            for c in 0..4u64 { sum[of[i]][c] += v[i][c] }
+            n[of[i]] += 1.0
+        }
+        for k in 0..mid.len() { if n[k] > 0.0 { for c in 0..4u64 { mid[k][c] = sum[k][c] / n[k] } } }
+    }
+    (move mid, move of)
+}
+fn kind_off(a: [f32; 4], b: [f32; 4]) -> f32 { std.f32.abs(a[0] - b[0]) + std.f32.abs(a[1] - b[1]) + std.f32.abs(a[2] - b[2]) + std.f32.abs(a[3] - b[3]) }
+/// Prints of one colour and strength in one path, at most `most` paths. What lay over another print still does, as long as there are paths for that.
+fn laid_pieces(v: Vec<AiBit>, most: u64) -> Vec<AiBit> {
+    if v.len() == 0 { return [] }
+    let c: Vec<[f32; 4]> = []
+    let t: Vec<[f32; 4]> = []
+    for b in v {
+        c.push([b.c.r, b.c.g, b.c.b, 0.0])
+        t.push([b.op, 0.0, 0.0, 0.0])
+    }
+    let few = clampf((most / 2).to_f32(), 1.0, LAID_COLOURS.to_f32()).to_u64()
+    let cs = laid_kinds(c, few, 0.02)
+    let ts = laid_kinds(t, if most >= few * 3 { LAID_TONES } else { 1 }, 0.08)
+    let out: Vec<AiBit> = []
+    let kind: Vec<u64> = []
+    // The boxes of all that is in each path so far.
+    let has: Vec<Vec<(f32, f32, f32, f32)>> = []
+    for i in 0..v.len() {
+        if v[i].q.len() == 0 { continue }
+        let me = cs.1[i] * 16 + ts.1[i]
+        let b = laid_box(v[i].q)
+        // It has to lie above all others that it touches.
+        let from: u64 = 0
+        for g in 0..out.len() {
+            let k = out.len() - 1 - g
+            if kind[k] == me && ts.0[ts.1[i]][0] > 0.6 { continue }
+            let meets = false
+            for e in has[k] { if e.0 < b.2 && e.2 > b.0 && e.1 < b.3 && e.3 > b.1 {
+                meets = true
+                break
+            } }
+            if meets {
+                from = k + 1
+                break
+            }
+        }
+        let to = out.len()
+        for k in from..out.len() { if to == out.len() && kind[k] == me { to = k } }
+        if to == out.len() && out.len() >= most {
+            // No more paths: on top of the last one of its kind, or of the kind that is most like it.
+            let best: f32 = 1.0e9
+            for k in 0..out.len() {
+                let d = kind_off(cs.0[kind[k] / 16], cs.0[cs.1[i]]) + std.f32.abs(ts.0[kind[k] % 16][0] - ts.0[ts.1[i]][0])
+                if d <= best {
+                    best = d
+                    to = k
+                }
+            }
+        }
+        if to == out.len() {
+            let e = cs.0[cs.1[i]]
+            out.push(AiBit { op: ts.0[ts.1[i]][0], c: Col { r: e[0], g: e[1], b: e[2], a: v[i].c.a } })
+            kind.push(me)
+            has.push([])
+        }
+        for q in laid_run(v[i].q) { out[to].q.push(q.clone()) }
+        has[to].push(b)
+    }
+    out
+}
+/// How much paint artwork is, lying by itself.
+fn laid_ink(v: Vec<AiBit>) -> f32 {
+    let all: Vec<Path> = []
+    for b in v { for q in b.q { all.push(q.clone()) } }
+    if all.len() == 0 { return 0.0 }
+    let b = laid_box(all)
+    let k = 700.0 / fmax(fmax(b.2 - b.0, b.3 - b.1), 0.0001)
+    let z = Seen { w: ((b.2 - b.0) * k).to_u64() + 3, h: ((b.3 - b.1) * k).to_u64() + 3, lo: pt(b.0 - 1.0 / k, b.1 - 1.0 / k), k: k }
+    let sum: f32 = 0.0
+    for a in seen_art_as(z, v, true, Col {}, 1.0).a { sum += a.to_f32() }
+    sum / (255.0 * k * k)
+}
+/// The same prints in few pieces, and as much paint as they were: some that lay over each other are one now, and strengths were taken together.
+fn laid_joined(v: Vec<AiBit>, most: u64) -> Vec<AiBit> {
+    if v.len() <= most { return v.clone() }
+    let o = laid_pieces(v, most)
+    let want = laid_ink(v)
+    for _ in 0..3u64 {
+        let f = want / fmax(laid_ink(o), 0.0001)
+        if f > 0.98 && f < 1.02 { break }
+        for b in mut o { b.op = clampf(b.op * clampf(f, 0.5, 2.0), 0.0, 1.0) }
+    }
+    o
+}
+/// Makes the artwork of a stroke as strong as the stroke is in the app: how much paint there is on the whole is compared, where it lies when it is bent.
+fn laid_even(mut v: Vec<AiBit>, z: Shot, r: Vec<R>, ends: f32, op: f32) -> f32 {
+    let real = seen_shot(z)
+    let want: f32 = 0.0
+    for a in real.a { want += a.to_f32() }
+    if want <= 0.0 { return 1.0 }
+    let bent: Vec<AiBit> = []
+    for b in v { bent.push(AiBit { q: bent_art(AiKind { bits: [AiBit { q: b.q.clone() }], long: r[r.len() - 1].s, half: 1.0, ends: ends }, r), op: b.op, c: b.c }) }
+    let all: f32 = 1.0
+    for _ in 0..4u64 {
+        let has: f32 = 0.0
+        for a in seen_art_as(real, bent, true, Col {}, op).a { has += a.to_f32() }
+        let f = clampf(want / fmax(has, 1.0), 0.6, 1.6)
+        if f > 0.985 && f < 1.015 { break }
+        all *= f
+        for i in 0..v.len() {
+            v[i].op = clampf(v[i].op * f, 0.0, 1.0)
+            bent[i].op = v[i].op
+        }
+    }
+    all
+}
+/// Gives every stroke of separate marks that has room for it artwork of its own, before any other way is looked at.
+fn App.lay_marks(mut a: App, mut j: StrokeJob) needs { Host, std.tasks.Tasks } {
+    let ids: Vec<u64> = []
+    for l in j.layers { for id in a.doc.layers[l].items { if own_wants(j, a.pool[id].sh, id) { if j.of.lookup(id) is .Some(i) {
+        let k = j.kinds[i].clone()
+        if k.marks && k.how == LIVE_SCATTER && k.dots.len() == 0 && k.bits.len() > 0 && a.pool[id].sh.brush.dab.dual == 0 { ids.push(id) }
+    } } } }
+    // The tip of a brush is looked at once for all its strokes.
+    let known: Map<u64, Vec<Vec<AiBit>>> = Map.new()
+    let sum: u64 = 0
+    let each = clampf(LAID_ALL_PIECES.to_f32() / fmax(ids.len().to_f32(), 1.0), 4.0, LAID_PIECES.to_f32()).to_u64()
+    for id in ids {
+        let i = j.of.lookup(id) ?? 0
+        let k = j.kinds[i].clone()
+        let s = a.pool[id].sh.clone()
+        let v: Vec<Mark> = []
+        // What is smaller than a pixel from four times as close is not there for anybody.
+        for e in marks_of(s, a.art) { if e.w > 0.12 && e.op > 0.01 { v.push(e.clone()) } }
+        let l = laid_line_for(s.paths[0], s.brush, v)
+        let prints = v.len()
+        if v.len() == 0 || l.1.len() < 2 || v.len() * LAID_STEPS[0] > LAID_MOST * 8 {
+            j.own_told = "${j.own_told}L $id prints ${v.len()} shared\n"
+            continue
+        }
+        let slim = same_mirrored(s.brush)
+        let tips = known.lookup(i) ?? [[], [], [], [], [], []]
+        let bits: Option<Vec<AiBit>> = .None
+        let moved: (f32, u64, u64) = (0.0, 0, 0)
+        let mean: f32 = 0.0
+        for e in v { mean += e.w / v.len().to_f32() }
+        // Too much for one artwork: what lies off the canvas goes first, then the outlines get simpler.
+        for turn in 0..(if slim { 4u64 } else { 5u64 }) {
+            if bits.is_some() { break }
+            let less = if turn > 2 { turn - 2 } else { 0 }
+            if turn == 1 {
+                let seen: Vec<Mark> = []
+                for e in v { if e.p.x > 0.0 - e.w && e.p.y > 0.0 - e.w && e.p.x < a.doc.w + e.w && e.p.y < a.doc.h + e.w { seen.push(e.clone()) } }
+                if seen.len() == v.len() || seen.len() == 0 { continue }
+                v = move seen
+            }
+            if turn == 2 {
+                // Then what an eraser took: the layer as it is in the end tells.
+                let lo = pt(fmax(a.pool[id].lo.x, 0.0), fmax(a.pool[id].lo.y, 0.0))
+                let hi = pt(fmin(a.pool[id].hi.x, a.doc.w), fmin(a.pool[id].hi.y, a.doc.h))
+                let on: Vec<u64> = []
+                let rubs = false
+                for n in j.layers { if a.doc.layers[n].items.contains(id) {
+                    on = a.doc.layers[n].items.clone()
+                    for e in on { if rubs_out(a.pool[e].sh) { rubs = true } }
+                } }
+                if !rubs || hi.x <= lo.x || hi.y <= lo.y { continue }
+                let k = clampf(1400.0 / fmax(hi.x - lo.x, hi.y - lo.y), 0.05, 1.0)
+                let z = a.samples([Asked { items: true, more: true, ids: move on, lo: lo, hi: hi, k: k }])
+                let was = v.len()
+                if std.mem.replace(mut z[0], .None) is .Some(e) { if !e.bad { v = laid_left(v, e) } }
+                if v.len() == was || v.len() == 0 { continue }
+            }
+            let need: Vec<u64> = []
+            for e in v {
+                let n = laid_need(slim, e.w)
+                need.push(if n > less { n - less } else { 0 })
+            }
+            // A hair has nothing to get simpler but to be a bar.
+            if slim && turn == 3 {
+                tips[5] = laid_bar(tips[0])
+                for i in 0..need.len() { need[i] = 5 }
+            }
+            for n in need { if tips[n].len() == 0 { tips[n] = a.tip_bits(k, LAID_STEPS[n], clampf(mean / fmax(k.half, 0.001), 0.02, 1.0)) } }
+            bits = laid_bits(v, tips, need, l.1, has_own(s.brush, a.art), k.many)
+            // Only for the notes of a test.
+            if bits.is_some() && a.errand.v.len() > 0 { moved = laid_moved(l.1, v, tips, need, has_own(s.brush, a.art), k.many) }
+        }
+        known.insert(i, tips.clone())
+        let n = if bits is .Some(e) { anchors_of(e) } else { 0 }
+        if n == 0 || sum + n > LAID_ALL {
+            j.own_told = "${j.own_told}L $id prints ${v.len()} points $n shared\n"
+            continue
+        }
+        sum += n
+        let len = l.1[l.1.len() - 1].s
+        j.own_n += 1
+        let o = AiKind { how: LIVE_ART, b: s.brush, long: len, half: 1.0, ends: fmin(l.2, len * 0.3), alone: true, own: k.own, many: k.many, shades: k.shades, key_colour: k.key_colour, two: k.two, name: "${k.name} ${j.own_n}", key: "laid $id" }
+        o.bits = laid_pieces(bits ?? [], each)
+        let op = clampf(s.sc.a * s.brush.opacity, 0.01, 1.0)
+        let even: f32 = 1.0
+        if v.len() == prints { if a.own_ask(id, 900) is .Some(q) {
+            let z = a.samples([q.1.clone()])
+            if std.mem.replace(mut z[0], .None) is .Some(e) { if !e.bad { even = laid_even(mut o.bits, e, l.1, o.ends, op) } }
+        } }
+        o.tall = fmax(tall_of(o.bits), 0.01)
+        j.own_told = "${j.own_told}L $id prints ${v.len()} points $n pieces ${o.bits.len()} moved ${moved.0} off ${moved.1} gone ${moved.2} even $even nodes ${s.paths[0].a.len()} ${l.0.a.len()} OWN\n"
+        j.of.insert(id, j.kinds.len())
+        j.kinds.push(move o)
+        // It is made already, and has its grain in it.
+        j.at += 1
+        j.papers += 1
+        j.wides.push(1.0)
+        j.longs.push(1.0)
+        j.used.push(1)
+        j.own_pens.insert(id, (l.0.clone(), l.1.clone(), op))
+    }
+}

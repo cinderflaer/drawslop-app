@@ -1,0 +1,49 @@
+/// How strong a brush is said to be when its picture never came.
+namespace drawslop
+
+priv fn guess_of(flow: f32, spacing: f32, force: f32, follows: f32) -> AiKind {
+    AiKind { how: LIVE_ART, force: force, b: Brush { size: 100.0, mode: MODE_DAB, dab: Dab { p_flow: follows, main: Tip { flow: flow, spacing: spacing } } } }
+}
+test "a brush nobody could look at is neither solid nor gone" {
+    provide { Host, std.sys.Host } {
+        let a = App {}
+        // More paint, prints closer together and a firmer hand all make it stronger; however faint, something stays.
+        let faint = a.guess_pale(guess_of(0.02, 0.2, 1.0, 0.0))
+        assert faint >= 0.004 && faint < a.guess_pale(guess_of(0.1, 0.2, 1.0, 0.0))
+        assert a.guess_pale(guess_of(0.02, 0.05, 1.0, 0.0)) > faint
+        assert a.guess_pale(guess_of(0.1, 0.2, 0.1, 1.0)) < a.guess_pale(guess_of(0.1, 0.2, 1.0, 1.0))
+        assert a.guess_pale(guess_of(1.0, 0.01, 1.0, 0.0)) <= 0.9
+        assert a.guess_pale(guess_of(0.0, 0.2, 1.0, 0.0)) >= 0.004
+    }
+}
+test "strokes whose brush never came stay in the file, and are counted" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        // Here no picture ever comes.
+        let a = App {}
+        a.presets = presets()
+        a.sync_dirty()
+        a.reset()
+        let b = Brush { size: 60.0, min_size: 1.0, mode: MODE_DAB, dab: Dab { main: Tip { flow: 0.1, spacing: 0.1, grain: 1 } } }
+        let id = a.add(Shape { paths: [Path { a: [corner_at(pt(100.0, 100.0)), corner_at(pt(400.0, 100.0))] }], brush: b })
+        let j = a.pens_begin(ExportSet { kind: OUT_AI, paper: false })
+        while a.pens_step(mut j) {}
+        let k = j.kinds[j.of.lookup(id) ?? 0].clone()
+        assert k.guessed && k.pale > 0.0 && k.pale <= 0.9 && !j.never_seen(id)
+        assert a.pens_log(j).contains("guessed")
+        assert std.f64.abs(a.pen_of(j, id, a.pool[id].sh.paths[0], .None).0.op - k.pale.to_f64()) < 0.001
+    }
+}
+test "a faint touch is guessed to be faint" {
+    provide { Host, std.sys.Host } {
+        let a = App {}
+        // One light print of a brush that gives an eighth of its paint at a time.
+        let k = guess_of(0.12, 0.01, 0.15, 1.0)
+        k.dot = true
+        k.half = 70.0
+        assert a.guess_pale(k) < 0.05
+        // The same brush drawn along a line lays a hundred on each other.
+        let l = guess_of(0.12, 0.01, 1.0, 0.0)
+        l.half = 50.0
+        assert a.guess_pale(l) > 0.5
+    }
+}

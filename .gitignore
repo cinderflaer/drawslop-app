@@ -1,0 +1,8 @@
+target/
+.blood/
+*.slop
+*.slopbrush
+*.abr
+.playwright-mcp/
+.DS_Store
+._*

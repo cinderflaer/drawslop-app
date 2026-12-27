@@ -1,0 +1,181 @@
+namespace drawslop
+
+/// A disc of grain in one colour, and how much of it shows: nothing hidden on the left, almost all of it on the right.
+fn grainy_disc(w: u64, h: u64) -> (Shot, Vec<u8>) {
+    let s = Shot { px: Vec.filled(w * h * 4, 0), w: w, h: h, k: 2.5 }
+    let see: Vec<u8> = Vec.filled(w * h, 255)
+    for y in 0..h { for x in 0..w {
+        let i = y * w + x
+        if x >= w / 2 { see[i] = if x < w * 3 / 4 { 40 } else { 2 } }
+        if pt(x.to_f32() / w.to_f32() - 0.5, y.to_f32() / h.to_f32() - 0.5).len() > 0.47 { continue }
+        let a = 90 + (rand01(y / 3 * 991 + x / 3) * 120.0).to_u64()
+        s.px[i * 4] = (a * 4 / 5).to_u8()
+        s.px[i * 4 + 1] = (a / 5).to_u8()
+        s.px[i * 4 + 2] = (a / 3).to_u8()
+        s.px[i * 4 + 3] = a.to_u8()
+    } }
+    (s, see)
+}
+test "covered grain is calmed by no more than can be seen, and what lies open stays" {
+    let q = grainy_disc(320, 200)
+    let s = q.0.clone()
+    hush(mut s, q.1, HUSH, DEEP)
+    let flat = 0u64
+    for i in 0..320u64 * 200 {
+        let was = q.0.px[i * 4 + 3].to_f32()
+        let now = s.px[i * 4 + 3].to_f32()
+        let t = q.1[i].to_f32() / 255.0
+        // What the finished picture may be off by, and half a step for rounding.
+        assert std.f32.abs(now - was) * t <= DEEP + (HUSH - DEEP) * t + 0.51 * t + 0.001
+        if q.1[i] == 255 { assert now == was }
+        for j in 0..3u64 { assert s.px[i * 4 + j] <= s.px[i * 4 + 3] }
+        // Its colour stays its own.
+        if now > 40.0 && was > 0.0 { assert std.f32.abs(s.px[i * 4].to_f32() / now - 0.8) < 0.04 }
+        if i % 320 > 245 && i % 320 < 300 && was > 0.0 && i > 0 && s.px[i * 4 + 3] == s.px[i * 4 - 1] { flat += 1 }
+    }
+    assert flat > 3000
+    // Nothing on top of it: not one dot differs.
+    let o = q.0.clone()
+    hush(mut o, Vec.filled(320 * 200, 255), HUSH, DEEP)
+    assert o.px == q.0.px
+}
+test "a covered stroke of two colours becomes one colour only where that cannot be seen" {
+    let q = Shot { px: Vec.filled(240 * 120 * 4, 0), w: 240, h: 120, k: 2.5 }
+    let see: Vec<u8> = Vec.filled(240 * 120, 0)
+    for i in 0..240u64 * 120 {
+        // Red on the left and blue on the right; above a fourteenth of it shows, below next to nothing.
+        q.px[i * 4 + if i % 240 < 120 { 0 } else { 2 }] = 255
+        q.px[i * 4 + 3] = 255
+        see[i] = if i < 240 * 60 { 18 } else { 2 }
+    }
+    let s = q.clone()
+    hush(mut s, see, HUSH, DEEP)
+    for i in 0..240u64 * 120 {
+        let t = see[i].to_f32() / 255.0
+        for j in 0..4u64 { assert std.f32.abs(s.px[i * 4 + j].to_f32() - q.px[i * 4 + j].to_f32()) * t <= DEEP + 0.51 * t + 0.001 }
+    }
+    // Row 20 keeps its two colours, row 100 has one.
+    assert s.px[(20 * 240 + 10) * 4] > 200 && s.px[(20 * 240 + 230) * 4] < 50
+    for j in 0..3u64 { assert s.px[(100 * 240 + 10) * 4 + j] == s.px[(100 * 240 + 230) * 4 + j] }
+}
+test "faint paint that is made stronger gets the colour of its stroke, not that of its rounding" {
+    let s = Shot { px: Vec.filled(200 * 200 * 4, 0), w: 200, h: 200, k: 2.5 }
+    for i in 0..200u64 * 200 {
+        // Every fourth dot is next to nothing, and all of that is red; the others are half strong and grey.
+        let faint = i % 200 % 2 == 0 && i / 200 % 2 == 0
+        for j in 0..3u64 { s.px[i * 4 + j] = if faint { if j == 0 { 2 } else { 0 } } else { 60 } }
+        s.px[i * 4 + 3] = if faint { 2 } else { 120 }
+    }
+    hush(mut s, Vec.filled(200 * 200, 40), HUSH, DEEP)
+    let i = (100u64 * 200 + 100) * 4
+    assert s.px[i + 3] > 20
+    assert s.px[i].to_f32() < s.px[i + 3].to_f32() * 0.6 && s.px[i + 1].to_f32() > s.px[i + 3].to_f32() * 0.4
+}
+test "a stroke half under others takes far less to write, and as much as ever without them" {
+    let q = grainy_disc(320, 200)
+    let d = detail_of(1)
+    let a = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.new()
+    let c = std.bytes.Bytes.new()
+    let _ = put_shot_as(mut a, q.0, d, "Stroke-1-1", "", false)
+    let _ = put_seen(mut b, q.0, q.1, d, "Stroke-1-1", "", false)
+    let _ = put_seen(mut c, q.0, [], d, "Stroke-1-1", "", false)
+    assert b.len() * 10 < a.len() * 8 && b.len() > 1000
+    assert a.view_of() == c.view_of()
+}
+test "specks go by how much shows of them, and never more than one would miss" {
+    let r = Rings {}
+    for z in [(10.0f32, 2.0f32), (30.0, 2.0), (50.0, 2.0), (10.0, 5.0), (30.0, 5.0), (50.0, 5.0)] {
+        for p in [pt(z.0, z.1 * 6.0), pt(z.0 + z.1, z.1 * 6.0), pt(z.0 + z.1, z.1 * 7.0), pt(z.0, z.1 * 7.0)] { r.p.push(p) }
+        r.ends.push(r.p.len())
+    }
+    // All shows left of 20, a third up to 40, next to nothing after that.
+    let see: Vec<u8> = []
+    for i in 0..60u64 * 50 { see.push(if i % 60 < 20 { 255 } else { if i % 60 < 40 { 85 } else { 3 } }) }
+    let o = without_faint(r, see, 60, 50, 3.0)
+    assert o.ends.len() == 3 && o.p[0].x == 10.0 && o.p[4].x == 10.0 && o.p[8].x == 30.0 && o.p[8].y == 30.0
+    assert without_faint(r, [], 60, 50, 3.0).ends.len() == 6
+}
+test "an outline is followed closely where it lies open, and loosely where it runs under other paint" {
+    let r = Rings {}
+    for i in 0..1200u64 {
+        let g = i.to_f32() / 1200.0 * 6.2831855
+        let far = 150.0 + std.f32.sin(g * 60.0) * 3.0
+        r.p.push(pt(200.0 + std.f32.cos(g) * far, 200.0 + std.f32.sin(g) * far))
+    }
+    r.ends.push(1200)
+    let see: Vec<u8> = []
+    for i in 0..400u64 * 400 { see.push(if i % 400 < 200 { 255 } else { 2 }) }
+    let q = without_faint(r, see, 400, 400, 3.0)
+    assert q.p.len() == 1200 && q.loose.len() == 1200 && q.loose[600] == 1.0 && q.loose[0] > 5.0
+    let a = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.new()
+    put_splines(mut a, r, 4.0, 0.8)
+    put_splines(mut b, q, 4.0, 0.8)
+    assert b.len() * 10 < a.len() * 8
+    let v: Vec<P> = []
+    for s in flatten(parse_path(b.to_str() ?? "")[0], 0.02, 6) { v.push(s.p.mul(0.25)) }
+    let (open, shut) = (0.0f32, 0.0f32)
+    for i in 0..1200u64 {
+        let p = r.p[i]
+        let d: f32 = 1.0e30
+        for j in 1..v.len() { d = fmin(d, seg_dist(p, v[j - 1], v[j])) }
+        if p.x < 199.0 { open = fmax(open, d) } else { shut = fmax(shut, d) }
+    }
+    assert open < 0.81 && shut < 0.8 * 8.5
+}
+test "a picture softened in whole numbers is the one softened exactly, rounded" {
+    for z in [(1u64, 1u64, 8u64), (5, 3, 8), (40, 7, 3), (61, 50, 8), (90, 70, 28), (9, 120, 5)] {
+        let a: Vec<u8> = []
+        for i in 0..z.0 * z.1 { a.push(if i / 7 % 4 == 0 { 0 } else { (rand01(i * 31) * 255.0).to_u8() }) }
+        let b = blurred(a, z.0, z.1, z.2)
+        let q = softened(a, z.0, z.1, z.2)
+        let c: Vec<u8> = []
+        for _ in 0..z.1 {
+            q.next(a, z.0, z.1)
+            c.append_copy(q.row)
+        }
+        for i in 0..a.len() { assert std.f32.abs(c[i].to_f32() - b[i]) <= 0.502 }
+    }
+}
+test "fur in close shades keeps its hairs in Normal, and Light evens them out" {
+    let w = 240u64
+    let h = 160u64
+    let s = Shot { px: Vec.filled(w * h * 4, 255), w: w, h: h, k: 2.5 }
+    for y in 0..h { for x in 0..w {
+        // Hairs three pixels wide, eight of 255 lighter than what lies between them, on a ground that changes slowly.
+        let on = (x + y * 2) % 7 < 3
+        let v = 70 + x / 12 + (if on { 8 } else { 0 })
+        s.px[(y * w + x) * 4] = v.to_u8()
+        s.px[(y * w + x) * 4 + 1] = (v * 2 / 3).to_u8()
+        s.px[(y * w + x) * 4 + 2] = (v / 3).to_u8()
+    } }
+    let a = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.new()
+    let _ = put_shot_as(mut a, s, detail_of(1), "Stroke-1-1", "", false)
+    let _ = put_shot_as(mut b, s, Detail { even: 11, ..detail_of(1) }, "Stroke-1-1", "", false)
+    // Every hair has an outline of its own, or none has.
+    let many = (a.to_str() ?? "").split("q").len()
+    let few = (b.to_str() ?? "").split("q").len()
+    assert many > 60 && few * 3 < many
+    assert detail_of(0).even > 0 && detail_of(1).even == 0
+}
+test "a stroke of one colour does not need its picture any more once it is read, one of several does" {
+    let q = grainy_disc(320, 200)
+    let d = detail_of(1)
+    let one = read_shot(q.0, q.1, d, false)
+    assert !one.many && !one.own && one.s.px.len() == 0 && one.a.len() == 320 * 200
+    let a = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.new()
+    assert put_seen(mut a, q.0, q.1, d, "Stroke-1-1", "", false) == put_read(mut b, one, one.s, q.1, d, "Stroke-1-1", "")
+    assert a.view_of() == b.view_of()
+    // Half of it in another colour.
+    for i in 0..320u64 * 100 { q.0.px[i * 4 + 1] = q.0.px[i * 4 + 3] }
+    let more = read_shot(q.0, [], d, false)
+    assert more.many && !more.own && more.s.px.len() == 0
+    let under = read_shot(q.0, q.1, d, false)
+    assert under.many && under.own && under.s.px.len() == q.0.px.len()
+}
+test "large pictures are not piled up: what fits goes together, one too large by itself" {
+    assert fits_beside(0, 90000000) && fits_beside(30000000, 20000000) && !fits_beside(30000000, 40000000) && !fits_beside(UNDER_WAY, 1)
+}

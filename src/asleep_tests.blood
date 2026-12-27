@@ -1,0 +1,102 @@
+namespace drawslop
+
+fn all_lines(a: App) -> str {
+    let v: Vec<Shape> = []
+    for l in a.doc.layers { for i in l.items { v.push(a.pool[i].sh.clone()) } }
+    std.json.encode(v)
+}
+test "undo gives back every line to the last bit, though most of them sleep" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = ruled([50.0, 120.0, 190.0])
+        let ids = a.doc.layers[0].items.clone()
+        a.sel = ids.clone()
+        let seen: Vec<str> = [all_lines(a)]
+        for k in 0..60u64 {
+            a.map_sel(Mat { a: 1.0013, b: 0.0007 * k.to_f32(), c: 0.0 - 0.0003, d: 0.9991, e: 0.37 * k.to_f32(), f: 0.0 - 1.7 })
+            seen.push(all_lines(a))
+            if k % 7 == 3 { a.tidy_now() }
+        }
+        a.tidy_now()
+        assert a.naps > 120 && a.pool[ids[0]].sh.paths.len() == 1
+        for k in 0..60u64 {
+            a.do_undo()
+            assert all_lines(a) == seen[59 - k]
+            if k % 11 == 5 { a.tidy_now() }
+        }
+        for k in 0..60u64 {
+            a.do_redo()
+            assert all_lines(a) == seen[k + 1]
+            if k % 13 == 5 { a.tidy_now() }
+        }
+        // What no step leads to is used again: the pool stops growing.
+        a.undo.clear()
+        a.redo.clear()
+        a.tidy_now()
+        assert a.naps == 0 && a.frees.len() + 3 == a.pool.len()
+        let n = a.pool.len()
+        a.map_sel(Mat.shift(3.0, 0.0))
+        assert a.pool.len() == n
+        a.do_undo()
+        assert all_lines(a) == seen[60]
+    }
+}
+test "tidying takes a little at a time, and undo never has far to go" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = ruled([50.0, 120.0, 190.0])
+        a.sel = a.doc.layers[0].items.clone()
+        let seen: Vec<str> = [all_lines(a)]
+        for k in 0..40u64 {
+            a.map_sel(Mat.shift(1.37, 0.11 * k.to_f32()))
+            a.raw.clear()
+            seen.push(all_lines(a))
+        }
+        a.busy_at = 0.0
+        a.now = 100000.0
+        for _ in 0..400u64 { a.tidy() }
+        assert a.naps > 80 && a.drowsy.len() == 0
+        for e in a.pool { assert e.naps <= NAPS }
+        // Another colour leaves the lines alone, a node that is moved does not.
+        a.edit_sel_soon()
+        a.pool[a.sel[0]].sh.paths[0].a[0].p.x += 5.0
+        a.raw.clear()
+        let odd = a.sel[0]
+        seen.push(all_lines(a))
+        a.map_sel(Mat.shift(2.0, 0.0))
+        a.raw.clear()
+        for _ in 0..400u64 { a.tidy() }
+        assert !a.pool[odd].asleep
+        a.do_undo()
+        assert all_lines(a) == seen[41]
+        for k in 0..41u64 {
+            a.do_undo()
+            assert all_lines(a) == seen[40 - k]
+        }
+    }
+}
+test "strokes that were put down after a move sleep as well" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = ruled([50.0, 120.0, 190.0])
+        a.sel = a.doc.layers[0].items.clone()
+        let seen: Vec<str> = [all_lines(a)]
+        for k in 0..30u64 {
+            a.lift = Lift { on: true, m: Mat { a: 1.002, b: 0.001, c: 0.0 - 0.001, d: 1.002, e: 1.25, f: 0.5 * k.to_f32() }, k: 1.002 }
+            a.put_down()
+            a.lift = Lift {}
+            a.raw.clear()
+            seen.push(all_lines(a))
+        }
+        assert a.undo.len() == 30
+        a.busy_at = 0.0
+        a.now = 100000.0
+        for _ in 0..400u64 { a.tidy() }
+        assert a.naps > 60
+        for k in 0..30u64 {
+            a.do_undo()
+            assert all_lines(a) == seen[29 - k]
+        }
+        for k in 0..30u64 {
+            a.do_redo()
+            assert all_lines(a) == seen[k + 1]
+        }
+    }
+}

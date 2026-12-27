@@ -1,0 +1,123 @@
+/// Exports: what goes along, the page, paper on top as shapes, and Illustrator's own file.
+namespace drawslop
+
+priv fn canvas() -> App needs { Host } {
+    let a = App {}
+    a.presets = presets()
+    a.sync_dirty()
+    a.reset()
+    a
+}
+priv fn block(x: f32, y: f32, s: f32) -> Shape { Shape { paths: [poly_path([pt(x, y), pt(x + s, y), pt(x + s, y + s), pt(x, y + s)])], fill: true, stroke: false, fc: Col { r: 1.0 } } }
+priv fn line_of(b: Brush, thin: f32) -> Shape { Shape { paths: [Path { a: [Anchor { ..corner_at(pt(100.0, 100.0)) }, Anchor { w: thin, ..corner_at(pt(500.0, 100.0)) }] }], brush: b } }
+priv fn has(v: Vec<u8>, s: str) -> bool { finds(v, 0, v.len(), s) is .Some(_) }
+priv fn unpack_all(v: Vec<Vec<u8>>) -> Vec<u8> {
+    let o = std.bytes.Bytes.new()
+    for q in v { o.push_bytes(inflated(q)) }
+    std.bytes.Bytes.into_vec(move o)
+}
+test "an even line needs two widths, a tapering one more, and they end where the line ends" {
+    let even = width_stops(line_of(Brush { size: 10.0, min_size: 1.0 }, 1.0).paths[0], Brush { size: 10.0, min_size: 1.0 })
+    assert even.len() == 2 && even[0].0 == 0.0 && even[1].0 == 1.0 && std.f32.abs(even[0].1 - 10.0) < 0.01
+    let b = Brush { size: 20.0, min_size: 0.1, taper_in: 1.0, taper_out: 2.0 }
+    let v = width_stops(line_of(b, 1.0).paths[0], b)
+    assert v.len() > 3 && v.len() < 40 && v[v.len() - 1].0 == 1.0 && v[0].1 < 4.0
+    for i in 1..v.len() { assert v[i].0 > v[i - 1].0 }
+}
+test "an Illustrator file has layers by name, live lines with their width, and groups named after the brush" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = canvas()
+        let ink = a.presets[0].b
+        let _ = a.add(line_of(ink, 1.0))
+        let _ = a.add(line_of(Brush { size: 8.0, min_size: 1.0, smooth: 0.5 }, 1.0))
+        a.doc.layers[0].name = "Lines (1)"
+        a.doc.layers[0].opacity = 0.5
+        a.doc.layers[0].blend = 1
+        a.new_layer("Colour")
+        let _ = a.add(block(10.0, 20.0, 100.0))
+        let j = a.export_begin(ExportSet { kind: OUT_AI })
+        while j.on { a.svg_step(mut j) }
+        assert !j.bad
+        let svg = std.mem.replace(mut j.o, std.bytes.Bytes.new())
+        let v = unpack_all(a.ai_blocks(std.bytes.Bytes.into_vec(move svg), [], j, a.doc.w, a.doc.h))
+        for s in ["%!PS-Adobe-3.0", "(Lines \\(1\\)) Ln", "(Colour) Ln", "(Paper) Ln", "1 0.5 0 2 0 Xy", "BSCenteredWidthsArray", "(Studio_Ink) ; (AI10_ArtUID)", "8 w 10 M", "1 (Drawslop 1) XW", "%%EOF"] { assert has(v, s) }
+        // Only the ink has a width that changes.
+        assert !has(v, "(Drawslop 2)")
+    }
+}
+test "one layer, what is drawn, and hidden layers" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = canvas()
+        let _ = a.add(block(100.0, 200.0, 50.0))
+        a.new_layer("Two")
+        let _ = a.add(block(300.0, 200.0, 50.0))
+        let z = a.export_area(ExportSet { area: 1 })
+        assert z.x <= 100.0 && z.x > 90.0 && z.x + z.w >= 350.0 && z.x + z.w < 360.0 && z.h < 60.0
+        let one = a.export_area(ExportSet { area: 1, one: true })
+        assert one.x > 290.0 && one.w < 60.0
+        assert a.export_area(ExportSet {}).w == a.doc.w
+        let q = a.svg_flat(ExportSet { one: true })
+        assert q.split("<path").len() == 2 && q.contains("M300 ")
+        a.doc.layers[0].visible = false
+        let j = a.export_begin(ExportSet { kind: OUT_PDF })
+        while j.on { a.svg_step(mut j) }
+        assert (j.o.to_str() ?? "").split("Layer-").len() == 2
+        j = a.export_begin(ExportSet { kind: OUT_PDF, hidden: true, paper: false })
+        while j.on { a.svg_step(mut j) }
+        let s = j.o.to_str() ?? ""
+        assert s.split("Layer-").len() == 3 && !s.contains("<rect")
+        let p = pdf_with(std.bytes.of_str(s), [], PdfHow { names: ["One", "Two"], off: [true, false], w: a.doc.w, h: a.doc.h, pw: 841.89, ph: 595.28 })
+        assert has(p, "/MediaBox [0 0 841.89 595.28 ]") && has(p, "/OFF [ 7 0 R]")
+    }
+}
+test "clean shapes on a clipped layer stay shapes, cut by the layer under them" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = canvas()
+        let _ = a.add(block(100.0, 200.0, 50.0))
+        a.new_layer("Shade")
+        a.doc.layers[1].clip = true
+        let _ = a.add(block(120.0, 220.0, 50.0))
+        let j = a.export_begin(ExportSet { kind: OUT_AI })
+        while j.on { a.svg_step(mut j) }
+        assert j.tiles.len() == 0 && (j.o.to_str() ?? "").contains("\"Clip\"")
+        let svg = std.mem.replace(mut j.o, std.bytes.Bytes.new())
+        assert has(unpack_all(a.ai_blocks(std.bytes.Bytes.into_vec(move svg), [], j, a.doc.w, a.doc.h)), "(AI9_Mask)")
+    }
+}
+test "paper on top becomes tones that get in every export, and sheets cover the page" {
+    let v = sheets_over(1300.0, 0.0, 0.0, 2400.0, 1600.0)
+    assert v.len() == 4 && v[3].x == 1300.0 && v[3].y == 1300.0
+    assert sheets_over(1000.0, 1200.0, 100.0, 100.0, 100.0).len() == 1
+    assert !paper_trace(Sheet {}).on
+    let t = PaperTrace { wide: 100.0, tones: [PaperTone { c: Col { r: 250.0, g: 240.0, b: 230.0 } }, PaperTone { c: Col { r: 200.0, g: 200.0, b: 200.0 }, d: std.compress.deflate.deflate_zlib(std.bytes.of_str("0 0 m\n500 0 l\n500 500 l\nh\n")) }] }
+    let o = std.bytes.Bytes.new()
+    put_sheet_svg(mut o, t, 0.0, 0.0, 150.0, 90.0)
+    let s = o.to_str() ?? ""
+    assert s.contains("multiply") && s.contains("M0 0 L500 0 L500 500 Z") && s.contains("<use xlink:href=\"#Sheet\" x=\"100 \"")
+    let p = pdf_with(std.bytes.of_str("<svg>\n</svg>\n"), [], PdfHow { w: 150.0, h: 90.0, pw: 150.0, ph: 90.0, pap: t })
+    assert has(p, "/Name (Paper on top)") && has(p, "/GP << /BM /Multiply")
+}
+test "names for Illustrator" {
+    assert ai_name("Studio Ink") == "Studio_Ink"
+    assert ai_name("6B (soft)") == "_x36_B__x28_soft_x29_"
+}
+test "a drawing keeps its name when it goes out, and has one when it never had" {
+    provide { Host, std.sys.Host } {
+        let a = canvas()
+        assert a.own_name() == "Untitled"
+        a.named = "Boat.slop"
+        assert a.own_name() == "Boat"
+        a.path = "C:/Users/me/Harbour.slop"
+        assert a.own_name() == "Harbour"
+    }
+}
+test "every way to make an SVG can be chosen, says what it is for, and comes back as it was" {
+    for how in SVG_HOWS { assert SVG_HOWS[svg_chip(how)] == how && !SVG_SAYS[svg_chip(how)].is_empty() }
+    // What only a script asks for is shown as Normal.
+    assert DETAILS[SVG_HOWS[svg_chip(4)]] == "Normal" && DETAILS[SVG_HOWS[svg_chip(2)]] == "Normal"
+}
+test "the log says what was exported and how, and no name" {
+    assert out_words(ExportSet { kind: OUT_SVG, how: 1 }) == "SVG Normal" && out_words(ExportSet { kind: OUT_SVG, how: 3 }) == "SVG Flat"
+    assert out_words(ExportSet { kind: OUT_AI, strokes: true }) == "Illustrator strokes" && out_words(ExportSet { kind: OUT_AI, strokes: false }) == "Illustrator exact look"
+    assert out_words(ExportSet { kind: OUT_PNG }) == "PNG" && out_words(ExportSet { kind: OUT_PDF }) == "PDF"
+}

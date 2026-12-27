@@ -1,0 +1,511 @@
+/// PDF export. The vector export (trace.blood, "Exact") says what there is: clean shapes, and squares of painted
+/// layers (tiles.blood). Here that becomes a page in which every layer can be switched on and off. There are no pictures in it.
+namespace drawslop
+
+struct PdfFile { o: std.bytes.Bytes = std.bytes.Bytes.new(), at: Vec<u64> = [] }
+/// Starts object `n`; its place is kept for the list at the end.
+fn PdfFile.open(mut f: PdfFile, n: u64) {
+    while f.at.len() <= n { f.at.push(0) }
+    f.at[n] = f.o.len()
+    f.o.push_str("$n 0 obj\n")
+}
+fn PdfFile.whole(mut f: PdfFile, n: u64, s: str) {
+    f.open(n)
+    f.o.push_str(s)
+    f.o.push_str("\nendobj\n")
+}
+fn PdfFile.stream(mut f: PdfFile, n: u64, head: str, body: Vec<u8>) {
+    f.open(n)
+    f.o.push_str("<< $head /Length ${body.len()} >>\nstream\n")
+    f.o.push_bytes(body)
+    f.o.push_str("\nendstream\nendobj\n")
+}
+fn finds(b: Vec<u8>, from: u64, to: u64, s: str) -> Option<u64> {
+    let w = std.bytes.Bytes.new()
+    w.push_str(s)
+    let v = std.bytes.Bytes.into_vec(move w)
+    let i = from
+    while i + v.len() <= to {
+        let same = true
+        for k in 0..v.len() { if b[i + k] != v[k] {
+            same = false
+            break
+        } }
+        if same { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+/// Where the value of `name="..."` lies.
+fn pdf_attr(b: Vec<u8>, from: u64, to: u64, name: str) -> Option<(u64, u64)> {
+    let .Some(i) = finds(b, from, to, " $name=\"") else { return .None }
+    let s = i
+    while b[s] != '"' { s += 1 }
+    s += 1
+    let e = s
+    while e < to && b[e] != '"' { e += 1 }
+    .Some((s, e))
+}
+/// The next number, skipping what stands before it. `i` ends behind it.
+fn next_num(b: Vec<u8>, mut i: u64, to: u64) -> f64 {
+    while i < to && b[i] != '-' && b[i] != '.' && (b[i] < '0' || b[i] > '9') { i += 1 }
+    let neg = i < to && b[i] == '-'
+    if neg { i += 1 }
+    let v: f64 = 0.0
+    while i < to && b[i] >= '0' && b[i] <= '9' {
+        v = v * 10.0 + (b[i] - '0').to_f64()
+        i += 1
+    }
+    if i < to && b[i] == '.' {
+        i += 1
+        let k: f64 = 0.1
+        while i < to && b[i] >= '0' && b[i] <= '9' {
+            v += (b[i] - '0').to_f64() * k
+            k = k * 0.1
+            i += 1
+        }
+    }
+    if neg { 0.0 - v } else { v }
+}
+fn pdf_num(b: Vec<u8>, from: u64, to: u64, name: str, no: f64) -> f64 {
+    let .Some(q) = pdf_attr(b, from, to, name) else { return no }
+    let i = q.0
+    next_num(b, mut i, q.1)
+}
+fn put_n(mut o: std.bytes.Bytes, v: f64) {
+    let q = std.f64.round(told_num(v) * 1000.0).to_i64()
+    if q < 0 {
+        o.push_byte('-')
+        q = 0 - q
+    }
+    o.push_i64(q / 1000)
+    let f = (q % 1000).to_u64()
+    if f > 0 {
+        o.push_byte('.')
+        if f < 100 { o.push_byte('0') }
+        if f < 10 { o.push_byte('0') }
+        while f % 10 == 0 { f = f / 10 }
+        o.push_u64(f)
+    }
+    o.push_byte(' ')
+}
+/// The same with more digits, for a scale.
+fn put_fine(mut o: std.bytes.Bytes, v: f64) {
+    let v = told_num(v)
+    if v < 0.0 { o.push_byte('-') }
+    let q = std.f64.round(std.f64.abs(v) * 1000000.0).to_u64()
+    o.push_u64(q / 1000000)
+    let f = q % 1000000
+    if f > 0 {
+        o.push_byte('.')
+        let d: u64 = 100000
+        while d > f {
+            o.push_byte('0')
+            d = d / 10
+        }
+        while f % 10 == 0 { f = f / 10 }
+        o.push_u64(f)
+    }
+    o.push_byte(' ')
+}
+fn hex_digit(c: u8) -> u64 { if c >= 'a' { (c - 'a').to_u64() + 10 } else { if c >= 'A' { (c - 'A').to_u64() + 10 } else { (c - '0').to_u64() } } }
+/// "#rrggbb" or "rgb(1,2,3)" as a fill colour.
+fn put_fill(mut o: std.bytes.Bytes, b: Vec<u8>, q: (u64, u64)) {
+    let i = q.0
+    if b[i] == '#' {
+        let full = q.1 - i > 5
+        for k in 0..3u64 {
+            let v = if full { hex_digit(b[i + 1 + k * 2]) * 16 + hex_digit(b[i + 2 + k * 2]) } else { hex_digit(b[i + 1 + k]) * 17 }
+            put_n(mut o, v.to_f64() / 255.0)
+        }
+    } else { for _ in 0..3u64 { put_n(mut o, next_num(b, mut i, q.1) / 255.0) } }
+    o.push_str("rg\n")
+}
+/// The outline of a path, as the page wants it.
+fn put_way(mut o: std.bytes.Bytes, b: Vec<u8>, q: (u64, u64)) { put_way_at(mut o, b, q, 0.0, 0.0) }
+fn put_way_at(mut o: std.bytes.Bytes, b: Vec<u8>, q: (u64, u64), dx: f64, dy: f64) {
+    let i = q.0
+    let x: f64 = 0.0
+    let y: f64 = 0.0
+    let sx: f64 = 0.0
+    let sy: f64 = 0.0
+    let c: u8 = 'M'
+    while i < q.1 {
+        let h = b[i]
+        if h == ' ' || h == ',' {
+            i += 1
+            continue
+        }
+        if h >= 'A' {
+            i += 1
+            c = h
+            if h == 'z' || h == 'Z' {
+                o.push_str("h\n")
+                x = sx
+                y = sy
+            }
+            continue
+        }
+        let ox: f64 = if c >= 'a' { x } else { 0.0 }
+        let oy: f64 = if c >= 'a' { y } else { 0.0 }
+        let n: u64 = if c == 'c' || c == 'C' { 3 } else { 1 }
+        for _ in 0..n {
+            x = ox + next_num(b, mut i, q.1)
+            y = oy + next_num(b, mut i, q.1)
+            put_n(mut o, x + dx)
+            put_n(mut o, y + dy)
+        }
+        if n == 3 { o.push_str("c\n") } else { if c == 'M' || c == 'm' {
+            o.push_str("m\n")
+            sx = x
+            sy = y
+            c = if c == 'M' { 'L' } else { 'l' }
+        } else { o.push_str("l\n") } }
+    }
+}
+const PDF_BLENDS: [str; 13] = ["Normal", "Multiply", "Screen", "Overlay", "Darken", "Lighten", "ColorDodge", "ColorBurn", "SoftLight", "Difference", "Color", "Luminosity", "HardLight"]
+/// The number of a strength and a way of blending among those in use.
+fn state_of(mut v: Vec<(u64, u64)>, op: f64, blend: u64) -> u64 {
+    let k = std.f64.round(op * 1000.0).to_u64()
+    for i in 0..v.len() { if v[i].0 == k && v[i].1 == blend { return i } }
+    v.push((k, blend))
+    v.len() - 1
+}
+fn blend_in(b: Vec<u8>, from: u64, to: u64) -> u64 {
+    let .Some(s) = finds(b, from, to, "mix-blend-mode:") else { return 0 }
+    let e = s + 15
+    let z = e
+    while z < to && b[z] != '"' && b[z] != ';' { z += 1 }
+    for k in 1..13u64 { if CSS_BLENDS[k].len() == z - e && finds(b, e, z, CSS_BLENDS[k]) is .Some(_) { return k } }
+    0
+}
+/// Things in the file for each layer.
+const EACH: u64 = 6
+struct PdfLayer { name: str = "", state: u64 = 0, tiles: Vec<u64> = [], body: std.bytes.Bytes = std.bytes.Bytes.new(), base: std.bytes.Bytes = std.bytes.Bytes.new(), whole: bool = false, clip: std.bytes.Bytes = std.bytes.Bytes.new(), n: u64 = 0 }
+/// What paints one kind of paint of a square: its mesh /M`n`, and over it mesh /M`n + 1` where the outlines of the crisp edges are.
+fn put_skin(mut o: std.bytes.Bytes, z: Skin, n: u64) {
+    if z.even.len() > 0 {
+        from_corner(mut o, z)
+        o.push_bytes(inflated(z.even))
+        o.push_str("Q\n")
+    }
+    if z.base.len() > 0 { o.push_str("/M$n sh\n") }
+    if z.over.len() == 0 { return }
+    from_corner(mut o, z)
+    o.push_bytes(inflated(z.clip))
+    o.push_str("W n 32 0 0 32 ")
+    put_n(mut o, z.x.to_f64() / (0.0 - LINE_K))
+    put_n(mut o, z.y.to_f64() / (0.0 - LINE_K))
+    o.push_str("cm /M${n + 1} sh Q\n")
+}
+/// Small steps from the corner of a square: short numbers pack better.
+fn from_corner(mut o: std.bytes.Bytes, z: Skin) {
+    o.push_str("q 0.03125 0 0 0.03125 ")
+    put_n(mut o, z.x.to_f64())
+    put_n(mut o, z.y.to_f64())
+    o.push_str("cm\n")
+}
+/// The two meshes themselves, as things `at` and `at + 1` of the file.
+fn PdfFile.skin(mut f: PdfFile, at: u64, z: Skin, n: u64, wide: bool, from: P) {
+    if z.base.len() > 0 { f.stream(at, mesh_head(z.base_at, n, wide, from), z.base) } else { f.whole(at, "null") }
+    if z.over.len() > 0 { f.stream(at + 1, mesh_head(z.over_at, n, wide, from), z.over) } else { f.whole(at + 1, "null") }
+}
+/// The whole file. `svg` is what the vector export wrote, with its squares by number in `ts`; `names` are the layers' own names.
+pub fn pdf_of(svg: Vec<u8>, ts: Vec<PdfTile>, names: Vec<str>, w: f32, h: f32) -> Vec<u8> { pdf_on(svg, ts, names, Doc { w: w, h: h }) }
+/// The same for a canvas that lies elsewhere, or that has a size on paper: then the page gets that size.
+pub fn pdf_on(svg: Vec<u8>, ts: Vec<PdfTile>, names: Vec<str>, page_of: Doc) -> Vec<u8> {
+    let k = page_scale(page_of)
+    pdf_with(svg, ts, PdfHow { names: names.clone(), x: page_of.x, y: page_of.y, w: page_of.w, h: page_of.h, pw: page_of.w * k, ph: page_of.h * k })
+}
+/// Points on the page for one of the canvas.
+pub fn page_scale(d: Doc) -> f32 { if d.dpi > 0.0 { 72.0 / d.dpi } else { 1.0 } }
+/// Which part of the canvas is on the page, how large the page is, which layers are switched off, the paper on top, and Illustrator's own data (packed, see ai_file.blood).
+pub struct PdfHow { names: Vec<str> = [], off: Vec<bool> = [], x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0, pw: f32 = 0.0, ph: f32 = 0.0, pap: PaperTrace = PaperTrace {}, ai: Vec<Vec<u8>> = [] }
+/// Turned over, and so much larger and further.
+fn cm_of(k: f64, x: f64, y: f64) -> str {
+    let o = std.bytes.Bytes.new()
+    put_fine(mut o, k)
+    o.push_str("0 0 ")
+    put_fine(mut o, 0.0 - k)
+    put_fine(mut o, x)
+    put_fine(mut o, y)
+    o.push_str("cm\n")
+    o.to_str() ?? ""
+}
+pub fn pdf_with(svg: Vec<u8>, ts: Vec<PdfTile>, how: PdfHow) -> Vec<u8> {
+    let b = svg
+    let names = how.names.clone()
+    let w = how.w
+    let h = how.h
+    // The drawing onto the page: as large as fits, in the middle. And back.
+    // Apple's viewers see no more of a mask than the size of the page, counted from nought in the steps the mask itself is drawn in: of a canvas that
+    // starts elsewhere, or that gets another size on paper, a part was missing. So masks are set and drawn in the steps of the page.
+    let fit = fmin(how.pw / w, how.ph / h).to_f64()
+    let dx = (how.pw.to_f64() - w.to_f64() * fit) * 0.5 - how.x.to_f64() * fit
+    let dy = (how.ph.to_f64() + h.to_f64() * fit) * 0.5 + how.y.to_f64() * fit
+    let onto = cm_of(fit, dx, dy)
+    let back = cm_of(1.0 / fit, 0.0 - dx / fit, dy / fit)
+    let st: Vec<(u64, u64)> = [(1000, 0)]
+    let ls: Vec<PdfLayer> = []
+    let paper = std.bytes.Bytes.new()
+    let depth: u64 = 0
+    // The colour a group gives to what is in it.
+    let ink: Vec<(u64, u64)> = []
+    let in_base = false
+    let in_clip = false
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '<' {
+            i += 1
+            continue
+        }
+        let e = i
+        while e < b.len() && b[e] != '>' { e += 1 }
+        let t = b[i + 1]
+        if t == '/' && b[i + 2] == 'g' {
+            let k = ls.len() - 1
+            if in_clip {
+                in_clip = false
+                i = e + 1
+                continue
+            }
+            if in_base {
+                in_base = false
+                ls[k].whole = true
+                i = e + 1
+                continue
+            }
+            if depth == 1 && ls[k].whole { ls[k].body.push_str("q ${back}/N$k gs $onto/B$k Do Q\n") }
+            if depth == 1 && ls[k].tiles.len() > 0 {
+                // The squares are one whole before the mask goes over them.
+                ls[k].body.push_str("$back/S$k gs $onto/C$k Do\n")
+            }
+            ls[k].body.push_str("Q\n")
+            let _ = ink.pop() ?? (0, 0)
+            depth -= 1
+        }
+        if t == 'r' { if pdf_attr(b, i, e, "fill") is .Some(q) {
+            put_fill(mut paper, b, q)
+            put_n(mut paper, how.x.to_f64())
+            put_n(mut paper, how.y.to_f64())
+            put_n(mut paper, w.to_f64())
+            put_n(mut paper, h.to_f64())
+            paper.push_str("re f\n")
+        } }
+        if t == 'g' && depth == 1 && finds(b, i, e, "\"Base\"") is .Some(_) {
+            in_base = true
+            i = e + 1
+            continue
+        }
+        if t == 'g' && depth == 1 && finds(b, i, e, "\"Clip\"") is .Some(_) {
+            in_clip = true
+            i = e + 1
+            continue
+        }
+        if t == 'g' {
+            let blend = blend_in(b, i, e)
+            if depth == 0 {
+                let n: u64 = 0
+                if finds(b, i, e, "Layer-") is .Some(q) {
+                    let z = q + 6
+                    n = next_num(b, mut z, e).to_u64()
+                }
+                let name = pdf_name(if n > 0 && n <= names.len() { names[n - 1].clone() } else { "" }, n)
+                ls.push(PdfLayer { name: name, n: n, state: state_of(mut st, pdf_num(b, i, e, "opacity", 1.0), blend) })
+            }
+            let k = ls.len() - 1
+            ls[k].body.push_str("q\n")
+            if depth > 0 && blend > 0 { ls[k].body.push_str("/G${state_of(mut st, 1.0, blend)} gs\n") }
+            if pdf_attr(b, i, e, "transform") is .Some(q) {
+                let z = q.0
+                for _ in 0..6u64 { put_n(mut ls[k].body, next_num(b, mut z, q.1)) }
+                ls[k].body.push_str("cm\n")
+            }
+            ink.push(pdf_attr(b, i, e, "fill") ?? (0, 0))
+            depth += 1
+        }
+        if t == 'p' && in_clip {
+            // Only where it covers counts, not its colour.
+            let k = ls.len() - 1
+            ls[k].clip.push_str("1 g\n")
+            if pdf_attr(b, i, e, "d") is .Some(q) { put_way(mut ls[k].clip, b, q) }
+            ls[k].clip.push_str("f*\n")
+            i = e + 1
+            continue
+        }
+        if t == 'p' && in_base {
+            let k = ls.len() - 1
+            if pdf_attr(b, i, e, "fill") is .Some(q) { put_fill(mut ls[k].base, b, q) }
+            if pdf_attr(b, i, e, "d") is .Some(q) { put_way(mut ls[k].base, b, q) }
+            ls[k].base.push_str("f*\n")
+            i = e + 1
+            continue
+        }
+        if t == 'p' && ls.len() > 0 {
+            let k = ls.len() - 1
+            let op = pdf_num(b, i, e, "fill-opacity", 1.0)
+            if op < 0.9985 { ls[k].body.push_str("q /G${state_of(mut st, op, 0)} gs\n") }
+            let own = pdf_attr(b, i, e, "fill") ?? ink[ink.len() - 1]
+            if own.1 > own.0 { put_fill(mut ls[k].body, b, own) } else { ls[k].body.push_str("0 g\n") }
+            if pdf_attr(b, i, e, "d") is .Some(q) { put_way(mut ls[k].body, b, q) }
+            ls[k].body.push_str(if finds(b, i, if i + 40 < e { i + 40 } else { e }, "evenodd") is .Some(_) { "f*\n" } else { "f\n" })
+            if op < 0.9985 { ls[k].body.push_str("Q\n") }
+        }
+        if t == 't' && ls.len() > 0 {
+            let k = ls.len() - 1
+            ls[k].tiles.push(pdf_num(b, i, e, "n", 0.0).to_u64())
+        }
+        i = e + 1
+    }
+    // 1 list of everything, 2 pages, 3 page, 4 what is on it, 5 what it needs, 6 the paper as a layer, then six for each layer (name, what is on it, its paint, the mask of that, its clean shapes, what is cut out of them), and six meshes for each square: two each for the paint, the mask and the cuts.
+    // A mesh is never larger than a square: Apple's viewer drops one that is too large close by.
+    let f = PdfFile {}
+    f.o.push_str("%PDF-1.7\n%")
+    for c in [200u8, 201, 202, 203, 10] { f.o.push_byte(c) }
+    let first: u64 = 7
+    let meshes = first + ls.len() * EACH
+    // Then the paper on top: its name, all of it, one sheet. And Illustrator's own data.
+    let pap = meshes + ts.len() * 6
+    let sheets = how.pap.tones.len() > 0
+    let own = pap + 3
+    let ocs = "6 0 R"
+    let up = "6 0 R"
+    let off = ""
+    for k in 0..ls.len() {
+        ocs = "$ocs ${first + k * EACH} 0 R"
+        up = "${first + k * EACH} 0 R $up"
+        if ls[k].n > 0 && ls[k].n <= how.off.len() && how.off[ls[k].n - 1] { off = "$off ${first + k * EACH} 0 R" }
+    }
+    if sheets {
+        ocs = "$ocs $pap 0 R"
+        up = "$pap 0 R $up"
+    }
+    f.whole(1, "<< /Type /Catalog /Pages 2 0 R /OCProperties << /OCGs [$ocs] /D << /Name (Layers) /Order [$up] /ON [$ocs]${if off.is_empty() { "" } else { " /OFF [$off]" }} >> >> >>")
+    f.whole(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+    let size = std.bytes.Bytes.new()
+    size.push_str("0 0 ")
+    put_n(mut size, how.pw.to_f64())
+    put_n(mut size, how.ph.to_f64())
+    let box = size.to_str() ?? ""
+    f.whole(3, "<< /Type /Page /Parent 2 0 R /MediaBox [$box] /Group << /S /Transparency /CS /DeviceRGB /I true >> /Resources 5 0 R /Contents 4 0 R${if how.ai.len() > 0 { " /ArtBox [$box] /TrimBox [$box] /LastModified (D:20260101000000Z) /PieceInfo << /Illustrator $own 0 R >>" } else { "" }} >>")
+    let page = std.bytes.Bytes.new()
+    page.push_str("q $onto")
+    if std.f32.abs(how.pw / how.ph - w / h) > 0.001 {
+        for v in [how.x, how.y, w, h] { put_n(mut page, v.to_f64()) }
+        page.push_str("re W n\n")
+    }
+    page.push_str("/OC /L0 BDC\n")
+    page.push_bytes(paper.view_of())
+    page.push_str("EMC\n")
+    for k in 0..ls.len() { page.push_str("/OC /L${k + 1} BDC q /G${ls[k].state} gs /F$k Do Q EMC\n") }
+    if sheets { page.push_str("/OC /LP BDC q /GP gs /FP Do Q EMC\n") }
+    page.push_str("Q\n")
+    f.stream(4, "/Filter /FlateDecode", std.compress.deflate.deflate_zlib(std.bytes.Bytes.into_vec(move page)))
+    let need = std.bytes.Bytes.new()
+    need.push_str("<< /Properties << /L0 6 0 R")
+    for k in 0..ls.len() { need.push_str(" /L${k + 1} ${first + k * EACH} 0 R") }
+    if sheets { need.push_str(" /LP $pap 0 R") }
+    need.push_str(" >> /XObject <<")
+    if sheets { need.push_str(" /FP ${pap + 1} 0 R /FS ${pap + 2} 0 R") }
+    for k in 0..ls.len() { need.push_str(" /F$k ${first + k * EACH + 1} 0 R /C$k ${first + k * EACH + 2} 0 R /B$k ${first + k * EACH + 4} 0 R") }
+    need.push_str(" >> /ExtGState <<")
+    if sheets { need.push_str(" /GP << /BM /Multiply >>") }
+    for k in 0..st.len() {
+        need.push_str(" /G$k << /ca ")
+        put_n(mut need, st[k].0.to_f64() / 1000.0)
+        need.push_str("/BM /${PDF_BLENDS[st[k].1]} >>")
+    }
+    for k in 0..ls.len() { if ls[k].tiles.len() > 0 { need.push_str(" /S$k << /SMask << /S /Luminosity /G ${first + k * EACH + 3} 0 R >> >>") } }
+    for k in 0..ls.len() { if ls[k].whole { need.push_str(" /N$k << /SMask << /S /Luminosity /G ${first + k * EACH + 5} 0 R >> >>") } }
+    need.push_str(" >> >>")
+    f.whole(5, need.to_str() ?? "<< >>")
+    f.whole(6, "<< /Type /OCG /Name (Paper) >>")
+    for k in 0..ls.len() {
+        f.whole(first + k * EACH, "<< /Type /OCG /Name ${ls[k].name} >>")
+        let body = std.mem.replace(mut ls[k].body, std.bytes.Bytes.new())
+        f.stream(first + k * EACH + 1, "/Type /XObject /Subtype /Form /BBox [-10000 -10000 30000 30000] /Group << /S /Transparency /CS /DeviceRGB /I true >> /Resources 5 0 R /Filter /FlateDecode", std.compress.deflate.deflate_zlib(std.bytes.Bytes.into_vec(move body)))
+        let all = std.bytes.Bytes.new()
+        // Meshes end at the edge of what is exported, or their squares would stick out of it.
+        let cover = std.bytes.Bytes.new()
+        cover.push_str(onto)
+        for v in [how.x, how.y, w, h] { put_n(mut cover, v.to_f64()) }
+        cover.push_str("re W n\n")
+        // Nothing is cut at first, also not where a shape may be pulled to later.
+        let cut = std.bytes.Bytes.new()
+        cut.push_str(onto)
+        if ls[k].clip.len() > 0 { cut.push_bytes(ls[k].clip.view_of()) } else { cut.push_str("1 g -10000 -10000 40000 40000 re f\n") }
+        let own = std.bytes.Bytes.new()
+        own.push_str("/Resources << /Shading <<")
+        for n in ls[k].tiles {
+            put_skin(mut all, ts[n].tint, n * 6)
+            put_skin(mut cover, ts[n].tones, n * 6 + 2)
+            put_skin(mut cut, ts[n].cuts, n * 6 + 4)
+            for j in 0..6u64 { own.push_str(" /M${n * 6 + j} ${meshes + n * 6 + j} 0 R") }
+        }
+        own.push_str(" >> >>")
+        let res = own.to_str() ?? ""
+        let base = std.mem.replace(mut ls[k].base, std.bytes.Bytes.new())
+        f.stream(first + k * EACH + 4, "/Type /XObject /Subtype /Form /BBox [-10000 -10000 30000 30000] /Group << /S /Transparency /CS /DeviceRGB /I true >> /Resources 5 0 R /Filter /FlateDecode", std.compress.deflate.deflate_zlib(std.bytes.Bytes.into_vec(move base)))
+        f.stream(first + k * EACH + 5, "/Type /XObject /Subtype /Form /BBox [-10000 -10000 30000 30000] /Group << /S /Transparency /CS /DeviceGray /I true >> $res /Filter /FlateDecode", std.compress.deflate.deflate_zlib(std.bytes.Bytes.into_vec(move cut)))
+        f.stream(first + k * EACH + 2, "/Type /XObject /Subtype /Form /BBox [-10000 -10000 30000 30000] /Group << /S /Transparency /CS /DeviceRGB /I true >> $res /Filter /FlateDecode", std.compress.deflate.deflate_zlib(std.bytes.Bytes.into_vec(move all)))
+        f.stream(first + k * EACH + 3, "/Type /XObject /Subtype /Form /BBox [-10000 -10000 30000 30000] /Group << /S /Transparency /CS /DeviceGray /I true >> $res /Filter /FlateDecode", std.compress.deflate.deflate_zlib(std.bytes.Bytes.into_vec(move cover)))
+    }
+    let wide = wide_page(w, h)
+    let from = pt(how.x, how.y)
+    for n in 0..ts.len() {
+        f.skin(meshes + n * 6, ts[n].tint, 3, wide, from)
+        f.skin(meshes + n * 6 + 2, ts[n].tones, 1, wide, from)
+        f.skin(meshes + n * 6 + 4, ts[n].cuts, 1, wide, from)
+    }
+    if sheets {
+        f.whole(pap, "<< /Type /OCG /Name (Paper on top) >>")
+        let all = std.bytes.Bytes.new()
+        for v in [how.x, how.y, w, h] { put_n(mut all, v.to_f64()) }
+        all.push_str("re W n\n")
+        for p in sheets_over(how.pap.wide, how.x, how.y, w, h) {
+            all.push_str("q 1 0 0 1 ")
+            put_n(mut all, p.x.to_f64())
+            put_n(mut all, p.y.to_f64())
+            // Each sheet is whole before its edge is cut, so nothing of it can shine through there.
+            all.push_str("cm ")
+            let r = sheet_rim(how.pap.wide)
+            for v in [0.0 - r, 0.0 - r, how.pap.wide + r * 2.0, how.pap.wide + r * 2.0] { put_n(mut all, v.to_f64()) }
+            all.push_str("re W n /FS Do Q\n")
+        }
+        f.stream(pap + 1, "/Type /XObject /Subtype /Form /BBox [-10000 -10000 30000 30000] /Group << /S /Transparency /CS /DeviceRGB /I true >> /Resources 5 0 R", std.bytes.Bytes.into_vec(move all))
+        let one = std.bytes.Bytes.new()
+        let r = sheet_rim(how.pap.wide) * 1.4
+        put_col(mut one, how.pap.tones[0].c)
+        for v in [0.0 - r, 0.0 - r, how.pap.wide + r * 2.0, how.pap.wide + r * 2.0] { put_n(mut one, v.to_f64()) }
+        one.push_str("re f\n0.01 0 0 0.01 0 0 cm\n")
+        for t in how.pap.tones { if t.d.len() > 0 {
+            put_col(mut one, t.c)
+            one.push_bytes(inflated(t.d))
+            one.push_str("f\n")
+        } }
+        f.stream(pap + 2, "/Type /XObject /Subtype /Form /BBox [-10000 -10000 30000 30000] /Group << /S /Transparency /CS /DeviceRGB /I true >> /Resources << >> /Filter /FlateDecode", std.compress.deflate.deflate_zlib(std.bytes.Bytes.into_vec(move one)))
+    }
+    if how.ai.len() > 0 {
+        f.whole(own, "<< /LastModified (D:20260101000000Z) /Private ${own + 1} 0 R >>")
+        let s = "<< /AIMetaData ${own + 2} 0 R"
+        for k in 0..how.ai.len() { s = "$s /AIPrivateData${k + 1} ${own + 3 + k} 0 R" }
+        f.whole(own + 1, "$s /ContainerVersion 12 /CreatorVersion 24 /NumBlock ${how.ai.len()} /RoundtripVersion 24 >>")
+        f.stream(own + 2, "", ai_card(how.pw, how.ph))
+        for k in 0..how.ai.len() { f.stream(own + 3 + k, "/Filter /FlateDecode", how.ai[k]) }
+    }
+    let start = f.o.len()
+    f.o.push_str("xref\n0 ${f.at.len()}\n0000000000 65535 f \n")
+    for k in 1..f.at.len() {
+        // A number that is not used, when there is no paper on top.
+        if f.at[k] == 0 {
+            f.o.push_str("0000000000 65535 f \n")
+            continue
+        }
+        let s = "${f.at[k]}"
+        for _ in s.len()..10u64 { f.o.push_byte('0') }
+        f.o.push_str(s)
+        f.o.push_str(" 00000 n \n")
+    }
+    f.o.push_str("trailer\n<< /Size ${f.at.len()} /Root 1 0 R >>\nstartxref\n$start\n%%EOF\n")
+    std.bytes.Bytes.into_vec(move f.o)
+}

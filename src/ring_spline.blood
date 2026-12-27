@@ -1,0 +1,223 @@
+/// Outlines for an SVG in a third of the numbers: closed curves of quadratic pieces that run into each other smoothly. After the first, each piece
+/// is written with `t` and only says where it ends; its handle is the mirror image of the one before it. The handles lie on every second place of
+/// the file's grid, so the ends, halfway between two of them, are whole places too, and nothing adds up along the way.
+namespace drawslop
+
+/// loose: how much further than others the curve may stray at each of them. p: the points of a ring, each once. s: how far along each lies. t: where on its piece. b: at which point every piece begins. c: the handles.
+/// h, r: what the handles have to answer to (each to itself and the two after it, and to the points).
+struct Loop { loose: Vec<f32> = [], p: Vec<P> = [], s: Vec<f32> = [], t: Vec<f32> = [], b: Vec<u32> = [], c: Vec<P> = [], h: Vec<[f32; 3]> = [], r: Vec<P> = [], more: Vec<u32> = [] }
+
+/// How far along the points between the ends of their pieces lie, by length.
+fn Loop.spread(mut o: Loop) {
+    let n = o.p.len()
+    let m = o.b.len()
+    for k in 0..m {
+        let from = o.b[k].to_u64()
+        let to = if k + 1 < m { o.b[k + 1].to_u64() } else { n }
+        let a = o.s[from]
+        let l = fmax(o.s[to] - a, 0.000001)
+        for i in from..to { o.t[i] = (o.s[i] - a) / l }
+    }
+}
+/// The handles that bring the curve closest to all points together.
+fn Loop.solve(mut o: Loop) {
+    let n = o.p.len()
+    let m = o.b.len()
+    o.h.clear()
+    o.r.clear()
+    for _ in 0..m {
+        o.h.push([0.0001, 0.0, 0.0])
+        o.r.push(P {})
+    }
+    for k in 0..m {
+        let u = if k > 0 { k - 1 } else { m - 1 }
+        let v = if k + 1 < m { k + 1 } else { 0 }
+        let to = if k + 1 < m { o.b[k + 1].to_u64() } else { n }
+        let (uu, uk, uv, kk, kv, vv) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        let ru = P {}
+        let rk = P {}
+        let rv = P {}
+        for i in o.b[k].to_u64()..to {
+            let t = o.t[i]
+            let x = 0.5 * (1.0 - t) * (1.0 - t)
+            let z = 0.5 * t * t
+            let y = 1.0 - x - z
+            uu += x * x
+            uk += x * y
+            uv += x * z
+            kk += y * y
+            kv += y * z
+            vv += z * z
+            ru = ru.add(o.p[i].mul(x))
+            rk = rk.add(o.p[i].mul(y))
+            rv = rv.add(o.p[i].mul(z))
+        }
+        o.h[u] = [o.h[u][0] + uu, o.h[u][1] + uk, o.h[u][2] + uv]
+        o.h[k] = [o.h[k][0] + kk, o.h[k][1] + kv, o.h[k][2]]
+        o.h[v] = [o.h[v][0] + vv, o.h[v][1], o.h[v][2]]
+        o.r[u] = o.r[u].add(ru)
+        o.r[k] = o.r[k].add(rk)
+        o.r[v] = o.r[v].add(rv)
+        o.r[k] = o.r[k].add(o.c[k].mul(0.0001))
+    }
+    // Each in turn, from what its neighbours are now: they hang together only with the two on either side.
+    for _ in 0..8u64 { for k in 0..m {
+        let v = if k + 1 < m { k + 1 } else { 0 }
+        let w = (k + 2) % m
+        let u = if k > 0 { k - 1 } else { m - 1 }
+        let z = (k + m - 2) % m
+        let q = o.r[k].sub(o.c[v].mul(o.h[k][1])).sub(o.c[u].mul(o.h[u][1]))
+        // With three pieces the one after the next is the one before.
+        q = q.sub(o.c[w].mul(o.h[k][2])).sub(o.c[z].mul(o.h[z][2]))
+        o.c[k] = q.mul(1.0 / o.h[k][0])
+    } }
+}
+@inline fn on_piece(u: P, k: P, v: P, t: f32) -> P {
+    let x = 0.5 * (1.0 - t) * (1.0 - t)
+    let z = 0.5 * t * t
+    u.mul(x).add(k.mul(1.0 - x - z)).add(v.mul(z))
+}
+/// Each point goes to the place on its piece that is closest to it, going by one step.
+fn Loop.settle(mut o: Loop) {
+    let n = o.p.len()
+    let m = o.b.len()
+    for k in 0..m {
+        let u = o.c[if k > 0 { k - 1 } else { m - 1 }]
+        let v = o.c[if k + 1 < m { k + 1 } else { 0 }]
+        let c = o.c[k]
+        let to = if k + 1 < m { o.b[k + 1].to_u64() } else { n }
+        for i in o.b[k].to_u64()..to {
+            let t = o.t[i]
+            let d = c.sub(u).mul(1.0 - t).add(v.sub(c).mul(t))
+            let l = d.dot(d)
+            if l > 0.000001 { o.t[i] = clampf(t - on_piece(u, c, v, t).sub(o.p[i]).dot(d) / l, 0.0, 1.0) }
+        }
+    }
+}
+/// The handles of a closed curve through these points, no further from them than `tol` where that can be, on every second place of a grid with `m` places to one.
+fn spline_ring(mut o: Loop, m: f32, tol: f32) {
+    let n = o.p.len()
+    let half = m * 0.5
+    o.s.clear()
+    o.s.push(0.0)
+    for i in 0..n { o.s.push(o.s[i] + o.p[i].dist(o.p[if i + 1 < n { i + 1 } else { 0 }])) }
+    o.t = Vec.filled(n, 0.0)
+    o.b.clear()
+    o.c.clear()
+    // Eight points to a piece at first, more where it need not be followed closely, and never fewer than three pieces.
+    let first = if n < 24 { 3 } else { n / 8 }
+    if o.loose.len() == n && n >= 24 {
+        let i: f32 = 0.0
+        while i < n.to_f32() - 3.0 {
+            o.b.push(i.to_u32())
+            i += fmin(8.0 * o.loose[i.to_u64()], n.to_f32() / 4.0)
+        }
+        first = o.b.len()
+    } else { for k in 0..first { o.b.push((k * n / first).to_u32()) } }
+    for k in 0..first {
+        let a = o.b[k].to_u64()
+        let b = if k + 1 < first { o.b[k + 1].to_u64() } else { n }
+        o.c.push(o.p[(a + b) / 2 % n])
+    }
+    for round in 0..9u64 {
+        o.spread()
+        o.solve()
+        o.settle()
+        o.solve()
+        let count = o.b.len()
+        for k in 0..count { o.c[k] = pt(std.f32.round(o.c[k].x * half) / half, std.f32.round(o.c[k].y * half) / half) }
+        o.settle()
+        // A piece that strays gets a companion.
+        o.more.clear()
+        let worse = false
+        for k in 0..count {
+            let u = o.c[if k > 0 { k - 1 } else { count - 1 }]
+            let v = o.c[if k + 1 < count { k + 1 } else { 0 }]
+            let from = o.b[k].to_u64()
+            let to = if k + 1 < count { o.b[k + 1].to_u64() } else { n }
+            let bad = false
+            for i in from..to { if on_piece(u, o.c[k], v, o.t[i]).dist(o.p[i]) > (if o.loose.len() > 0 { tol * o.loose[i] } else { tol }) {
+                bad = true
+                break
+            } }
+            o.more.push(from.to_u32())
+            if bad && to - from > 1 && round < 8 {
+                o.more.push(((from + to) / 2).to_u32())
+                worse = true
+            }
+        }
+        if !worse { return }
+        let was = std.mem.replace(mut o.c, [])
+        let old = std.mem.replace(mut o.b, [])
+        o.b = std.mem.replace(mut o.more, [])
+        let k: u64 = 0
+        for i in 0..o.b.len() {
+            while k + 1 < old.len() && old[k + 1] <= o.b[i] { k += 1 }
+            o.c.push(was[k])
+        }
+    }
+}
+/// Beside a path whose edge is seen by itself: its places lie four times as close.
+const FINE: str = " transform=\"scale(.25)\""
+/// The same for the edge of a stroke or a crisp colour. In grain nobody sees a line jump by a tenth of a unit, along a clean edge one does.
+fn put_edge(mut out: std.bytes.Bytes, r: Rings, m: f32, tol: f32) { put_splines(mut out, r, m * 4.0, tol * 0.45) }
+/// The rings as one path, see put_rings. `m` turns pixels into the file's grid.
+fn put_splines(mut out: std.bytes.Bytes, r: Rings, m: f32, tol: f32) {
+    let o = Loop {}
+    let from: u64 = 0
+    let x: i64 = 0
+    let y: i64 = 0
+    let half = m * 0.5
+    for z in 0..r.ends.len() {
+        let end = r.ends[z]
+        o.p.clear()
+        o.loose.clear()
+        for i in from..end {
+            // Points closer together than they need to be only slow the fitting down.
+            if o.p.len() > 0 && r.p[i].dist(o.p[o.p.len() - 1]) < 0.45 { continue }
+            o.p.push(r.p[i])
+            if r.loose.len() > 0 { o.loose.push(r.loose[i]) }
+        }
+        from = end
+        if o.p.len() < 3 { continue }
+        spline_ring(mut o, m, tol)
+        let n = o.c.len()
+        let v: Vec<(i64, i64)> = []
+        for c in o.c {
+            let q = (std.f32.round(c.x * half).to_i64(), std.f32.round(c.y * half).to_i64())
+            if v.len() == 0 || v[v.len() - 1] != q { v.push(q) }
+        }
+        while v.len() > 1 && v[v.len() - 1] == v[0] { v.truncate(v.len() - 1) }
+        n = v.len()
+        if n < 3 { continue }
+        // Where a piece begins: halfway between its handle and the last one.
+        let ax = v[n - 1].0 + v[0].0
+        let ay = v[n - 1].1 + v[0].1
+        let sep = false
+        out.push_byte('m')
+        put_step(mut out, ax - x, mut sep)
+        put_step(mut out, ay - y, mut sep)
+        x = ax
+        y = ay
+        let px = ax
+        let py = ay
+        for k in 0..n {
+            let q = v[if k + 1 < n { k + 1 } else { 0 }]
+            let bx = v[k].0 + q.0
+            let by = v[k].1 + q.1
+            if k < 2 {
+                out.push_byte(if k == 0 { 'q' } else { 't' })
+                sep = false
+            }
+            if k == 0 {
+                put_step(mut out, v[0].0 * 2 - px, mut sep)
+                put_step(mut out, v[0].1 * 2 - py, mut sep)
+            }
+            put_step(mut out, bx - px, mut sep)
+            put_step(mut out, by - py, mut sep)
+            px = bx
+            py = by
+        }
+        out.push_byte('z')
+    }
+}

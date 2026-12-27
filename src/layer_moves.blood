@@ -1,0 +1,100 @@
+/// Moving a whole layer a little, for the look of a print whose inks don't quite meet, and showing one layer by itself.
+namespace drawslop
+
+/// What the last push of an arrow made: these shapes are in no step of undo yet, so the next one of the same push may move them as they are.
+pub struct Pushed { ids: Vec<u64> = [], marks: u64 = 0 }
+
+/// Shifts everything on the layer in use. `more` belongs to the same push of the button: one undo takes it all back.
+pub fn App.shift_layer(mut a: App, by: P, more: bool) needs { Host, std.tasks.Tasks } {
+    if a.cur >= a.doc.layers.len() || a.doc.layers[a.cur].items.len() == 0 { return }
+    if a.doc.layers[a.cur].locked { return a.say("This layer is locked") }
+    let m = Mat.shift(by.x, by.y)
+    let hides = false
+    for g in a.doc.layers[a.cur].groups { if g.hide { hides = true } }
+    if more && !hides && a.pushed.marks == a.marks && a.undo.len() > 0 && same_ids(a.pushed.ids, a.doc.layers[a.cur].items) {
+        // Held: a new set of all strokes for every step filled the memory within seconds.
+        let ids = a.pushed.ids.clone()
+        for i in ids { a.pool[i].sh.map(m) }
+        a.rebuild_all(ids)
+        a.soil(a.cur)
+        a.redo.clear()
+        a.changed = true
+        return
+    }
+    let was = a.sel.clone()
+    let all = a.doc.layers[a.cur].items.clone()
+    let before = a.undo.len()
+    a.sel = all.clone()
+    a.map_sel(m)
+    a.map_hidden(a.cur, m)
+    if more { while a.undo.len() > before { let _ = a.undo.remove(a.undo.len() - 1) ?? Doc {} } }
+    // The shapes have new numbers now, in the same order.
+    let now = a.sel.clone()
+    let keep: Vec<u64> = []
+    if was.len() > 0 {
+        // Its place in the list, plus one.
+        let at = Vec.filled(a.pool.len(), 0u32)
+        for k in 0..all.len() { if k < now.len() { at[all[k]] = (k + 1).to_u32() } }
+        for i in was { if at[i] > 0 { keep.push(now[at[i].to_u64() - 1]) } }
+    }
+    a.sel = move keep
+    a.pushed = Pushed { ids: a.doc.layers[a.cur].items.clone(), marks: a.marks }
+}
+/// Only this layer, or everything again when it was alone already.
+pub fn App.solo(mut a: App, l: u64) {
+    if l >= a.doc.layers.len() { return }
+    a.mark()
+    let alone = a.doc.layers[l].visible
+    for k in 0..a.doc.layers.len() { if k != l && a.doc.layers[k].visible { alone = false } }
+    for k in 0..a.doc.layers.len() { a.doc.layers[k].visible = alone || k == l }
+    a.touch()
+    a.say(if alone { "All layers" } else { "Only ${a.doc.layers[l].name}. Hold the eye again for all" })
+}
+/// True once when a button is held for `ms`, and with `again` over and over from then on.
+pub fn App.held(mut a: App, id: u64, x: f32, y: f32, w: f32, h: f32, ms: f32, again: f32) -> bool {
+    if a.help { return false }
+    if a.press && a.over(x, y, w, h) {
+        a.hold_id = id
+        a.hold_t = a.now
+        a.hold_n = 0
+        return false
+    }
+    if a.hold_id != id || !a.down { return false }
+    a.frames = 3
+    if !a.over(x, y, w, h) || (a.hold_n > 0 && again <= 0.0) { return false }
+    if a.now - a.hold_t < ms + again * a.hold_n.to_f32() { return false }
+    a.hold_n += 1
+    true
+}
+/// The row in the layer list: everything on the layer, and four arrows.
+pub fn App.take_layer(mut a: App) {
+    let v = a.free_items(a.cur)
+    if a.doc.layers[a.cur].locked || !a.doc.layers[a.cur].visible { return a.say("This layer is locked or hidden") }
+    if v.len() == 0 { return a.say("There is nothing on this layer yet") }
+    a.sel = move v
+    a.within = .None
+    a.nodes.clear()
+    a.bend = Bend {}
+    a.tool = .Select
+    a.pop = .None
+    a.say("All of ${a.doc.layers[a.cur].name}: drag it, pull a corner to resize, or the dot to turn it")
+}
+pub fn App.shift_row(mut a: App, x: f32, y: f32, w: f32) needs { Host, std.tasks.Tasks } {
+    let d = a.dpi
+    let t = a.theme()
+    if a.btn(3700, x, y, w - 154.0 * d, 34.0 * d, "Move, resize", false) { a.take_layer() }
+    let _ = t
+    let s = 36.0 * d
+    let dirs: [P; 4] = [pt(-1.0, 0.0), pt(0.0, -1.0), pt(0.0, 1.0), pt(1.0, 0.0)]
+    let marks: [str; 4] = [I_PREV, I_UP, I_DOWN, I_NEXT]
+    for i in 0..4u64 {
+        let bx = x + w - s * (4.0 - i.to_f32())
+        let hit = a.icon_btn(3701 + i, marks[i], bx + s * 0.5, y + 17.0 * d, 32.0 * d, false, a.doc.layers[a.cur].items.len() > 0)
+        // With something picked inside the layer, only that moves.
+        if a.picked_inside() {
+            if a.held(3701 + i, bx, y, s, 34.0 * d, 400.0, 90.0) { a.nudge_picked(dirs[i], a.hold_n > 1) } else { if hit && (a.hold_id != 3701 + i || a.hold_n == 0) { a.nudge_picked(dirs[i], false) } }
+            continue
+        }
+        if a.held(3701 + i, bx, y, s, 34.0 * d, 400.0, 90.0) { a.shift_layer(dirs[i], a.hold_n > 1) } else { if hit && (a.hold_id != 3701 + i || a.hold_n == 0) { a.shift_layer(dirs[i], false) } }
+    }
+}

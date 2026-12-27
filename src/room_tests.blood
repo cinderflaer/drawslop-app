@@ -1,0 +1,131 @@
+namespace drawslop
+
+priv fn tablet(w: f32, h: f32) -> App needs { Host } {
+    let a = App {}
+    a.presets = presets()
+    a.brush = a.presets[0].b
+    a.w = w
+    a.h = h
+    a.font = Vec.filled(380, Glyph {})
+    Host.glyphs(mut a.font)
+    a.sync_dirty()
+    a.reset()
+    a.fit_view()
+    a
+}
+priv fn turn(mut a: App, w: f32, h: f32) needs { Host, std.sys.Fs, std.tasks.Tasks } { let _ = a.event(Ev { kind: 8, x: w, y: h }) }
+test "a fitted canvas is fitted again when the screen turns, and turning back changes nothing" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = tablet(1112.0, 834.0)
+        let z = a.zoom
+        let p = a.pan
+        turn(mut a, 834.0, 1112.0)
+        let fresh = tablet(834.0, 1112.0)
+        assert std.f32.abs(a.zoom - fresh.zoom) < 0.0001 && a.pan.dist(fresh.pan) < 0.5
+        turn(mut a, 600.0, 900.0)
+        turn(mut a, 1112.0, 834.0)
+        assert std.f32.abs(a.zoom - z) < 0.0001 && a.pan.dist(p) < 0.5
+    }
+}
+test "what is in the middle of a zoomed and turned page stays there when the screen turns" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = tablet(1112.0, 834.0)
+        a.zoom_at(pt(700.0, 300.0), 5.0)
+        a.turn_view(pt(700.0, 300.0), 0.7)
+        let z = a.zoom
+        let mid = a.world(pt(564.0, 445.0))
+        let p = a.pan
+        turn(mut a, 834.0, 1112.0)
+        assert a.zoom == z && a.world(pt(425.0, 584.0)).dist(mid) < 0.5
+        turn(mut a, 1112.0, 834.0)
+        assert a.pan.dist(p) < 0.5
+        // Moved by hand in between: that is then the view to keep.
+        turn(mut a, 834.0, 1112.0)
+        a.pan = a.pan.add(pt(50.0, 0.0))
+        turn(mut a, 1112.0, 834.0)
+        assert std.f32.abs(a.pan.dist(p) - 50.0) < 0.5
+    }
+}
+test "a line under way when the screen turns is kept, and what the pen does before it lifts adds nothing" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = tablet(1112.0, 834.0)
+        let from = a.world(pt(400.0, 400.0))
+        let _ = a.event(Ev { kind: 1, x: 400.0, y: 400.0, p: 0.5, dev: 1, id: 7 })
+        for i in 1..40u64 { let _ = a.event(Ev { kind: 2, x: 400.0 + i.to_f32() * 5.0, y: 400.0, p: 0.5, dev: 1, id: 7, t: i.to_u32() * 8 }) }
+        turn(mut a, 834.0, 1112.0)
+        assert a.drag == .None && a.doc.layers[0].items.len() == 1
+        for i in 1..20u64 { let _ = a.event(Ev { kind: 2, x: 400.0, y: 600.0 + i.to_f32() * 5.0, p: 0.5, dev: 1, id: 7, t: 330 + i.to_u32() * 8 }) }
+        let _ = a.event(Ev { kind: 3, x: 400.0, y: 700.0, dev: 1, id: 7, t: 600 })
+        assert a.doc.layers[0].items.len() == 1
+        let q = a.pool[a.doc.layers[0].items[0]].sh.paths[0].a.clone()
+        assert q[0].p.dist(from) < 1.0 && std.f32.abs(q[q.len() - 1].p.y - from.y) < 1.0
+        // The next line lands where the pen is on the turned screen.
+        let at = a.world(pt(300.0, 700.0))
+        let _ = a.event(Ev { kind: 1, x: 300.0, y: 700.0, p: 0.5, dev: 1, id: 8, t: 700 })
+        for i in 1..40u64 { let _ = a.event(Ev { kind: 2, x: 300.0 + i.to_f32() * 5.0, y: 700.0, p: 0.5, dev: 1, id: 8, t: 700 + i.to_u32() * 8 }) }
+        let _ = a.event(Ev { kind: 3, x: 495.0, y: 700.0, dev: 1, id: 8, t: 1100 })
+        assert a.doc.layers[0].items.len() == 2
+        assert a.pool[a.doc.layers[0].items[1]].sh.paths[0].a[0].p.dist(at) < 1.0
+    }
+}
+test "a report of the size it already has leaves everything alone" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = tablet(1112.0, 834.0)
+        let _ = a.event(Ev { kind: 1, x: 400.0, y: 400.0, p: 0.5, dev: 1, id: 7 })
+        turn(mut a, 1112.0, 834.0)
+        assert a.drag == .Ink
+    }
+}
+test "full screen without windows hides the interface, and the corner button brings it back" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = tablet(834.0, 1112.0)
+        for at in [pt(808.0, 26.0), pt(804.0, 30.0)] {
+            let was = a.zen
+            a.build_ui()
+            let _ = a.event(Ev { kind: 1, x: at.x, y: at.y, p: 0.5, dev: 2, id: 3 })
+            a.build_ui()
+            a.press = false
+            let _ = a.event(Ev { kind: 3, x: at.x, y: at.y, dev: 2, id: 3 })
+            a.build_ui()
+            a.rel = false
+            a.hot = 0
+            assert a.zen != was
+        }
+        a.build_ui()
+        assert a.zones.len() > 3
+    }
+}
+test "no panel sticks out, whatever the size of the screen" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let sizes: [P; 6] = [pt(1112.0, 834.0), pt(834.0, 1112.0), pt(1194.0, 834.0), pt(768.0, 1024.0), pt(600.0, 900.0), pt(600.0, 600.0)]
+        let pops: [Pop; 14] = [.None, .Brushes, .Color, .Layers, .File, .Canvas, .Shapes, .Erase, .Blend, .Grain, .Photo, .Simplify, .Fill, .Scan]
+        for s in sizes { for p in pops { for k in 0..8u64 {
+            let a = tablet(s.x, s.y)
+            let id = a.add(Shape { paths: [poly_path([pt(10.0, 10.0), pt(300.0, 10.0), pt(300.0, 300.0)])], fill: true, stroke: false })
+            if k >= 4 {
+                a.tool = .Select
+                a.sel = [id]
+            }
+            a.studio = k % 2 == 1
+            a.nav = k % 4 >= 2
+            a.pop = p
+            for _ in 0..3u64 { a.build_ui() }
+            assert a.lids_new.len() > 0 || (p == .None && k == 0)
+            for q in a.lids_new {
+                assert q.z.x >= 1.9 && q.z.y >= a.top() && q.z.x + q.z.w <= s.x - 51.9 && q.z.y + q.z.h <= s.y
+            }
+        } } }
+    }
+}
+test "what lies under a panel can't be pressed through it" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = tablet(600.0, 900.0)
+        a.studio = true
+        a.pop = .Layers
+        a.build_ui()
+        a.build_ui()
+        let l = a.lids[a.lids.len() - 1].z
+        let p = pt(l.x + 20.0, l.y + l.h - 3.0)
+        assert a.covered_at(1, p) && !a.covered_at(5, p) && !a.covered_at(1, pt(l.x + 20.0, l.y + l.h + 30.0))
+    }
+}

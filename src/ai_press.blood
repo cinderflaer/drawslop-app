@@ -1,0 +1,396 @@
+/// What Illustrator will make of a stroke: the artwork of its brush laid along its line here, to tell how much paint that gives.
+namespace drawslop
+
+/// How strong artwork comes out where so much of it lies (see laid_parts), when it is laid down `g` times over.
+fn laid_strength(v: Vec<f32>, g: f32) -> f32 {
+    let sum: f32 = 0.0
+    for e in v { sum += 1.0 - std.f32.exp(0.0 - e * g) }
+    if v.len() > 0 { sum / v.len().to_f32() } else { 0.0 }
+}
+/// How much artwork lies on the middle of a stroke once Illustrator has bent it along, or has set its prints one after another: 40 places from
+/// the least to the most, each as the power that is left of what lies under it (-ln). One outline is filled once, however often a scribble passes;
+/// prints add up.
+fn laid_parts(k: AiKind, s: Shape) -> Vec<f32> {
+    let got: Vec<(f32, f32)> = []
+    let all: f32 = 0.0
+    for q in s.paths {
+        let r = paint_run(q, s.brush)
+        if r.len() == 0 { continue }
+        let wide: f32 = 0.0
+        let mean: f32 = 0.0
+        for e in r {
+            wide = fmax(wide, e.h * 2.0)
+            mean += e.h / r.len().to_f32()
+        }
+        // A tap is one print, wherever its line went.
+        if r[r.len() - 1].s < wide * 0.35 { r = [R { p: pt(0.0, 0.0), d: pt(1.0, 0.0), h: wide * 0.5 }, R { p: pt(wide * 0.5, 0.0), d: pt(1.0, 0.0), h: wide * 0.5, s: wide * 0.5 }] }
+        let lo = r[0].p
+        let hi = r[0].p
+        for e in r {
+            lo = pt(fmin(lo.x, e.p.x), fmin(lo.y, e.p.y))
+            hi = pt(fmax(hi.x, e.p.x), fmax(hi.y, e.p.y))
+        }
+        lo = pt(lo.x - wide, lo.y - wide)
+        hi = pt(hi.x + wide, hi.y + wide)
+        let z = clampf(24.0 / fmax(wide, 0.01), 0.001, 900.0 / fmax(hi.x - lo.x, hi.y - lo.y))
+        let f = Press { w: std.f32.ceil((hi.x - lo.x) * z).to_u64() + 1, h: std.f32.ceil((hi.y - lo.y) * z).to_u64() + 1, lo: lo, k: z }
+        f.v = Vec.filled(f.w * f.h, 0.0)
+        if k.how == LIVE_SCATTER {
+            let size = mean / fmax(k.half, 0.001)
+            let step = fmax(k.gap * k.tall * 2.0 * size, 0.05)
+            let len = r[r.len() - 1].s
+            let n = fmin(std.f32.floor(len / step), 4000.0).to_u64()
+            let at: u64 = 0
+            for i in 0..=n {
+                let e = along(r, fmin(i.to_f32() * step, len), mut at)
+                let d = if k.follow && e.d.len() > 0.5 { e.d.unit() } else { pt(1.0, 0.0) }
+                for b in k.bits { f.lay(b.q, Mat { a: d.x * size, b: d.y * size, c: 0.0 - d.y * size, d: d.x * size, e: e.p.x, f: e.p.y }, 0.0 - std.f32.ln(1.0 - fmin(b.op, 0.995))) }
+            }
+        } else {
+            for b in k.bits { f.lay(bent_art(AiKind { bits: [b.clone()], long: k.long, ends: k.ends, half: k.half }, r), Mat {}, 0.0 - std.f32.ln(1.0 - fmin(b.op, 0.995))) }
+        }
+        let last: f32 = -1.0e9
+        for i in 0..r.len() {
+            if r[i].s - last < 0.5 / z && i + 1 < r.len() && i > 0 { continue }
+            let l = if i > 0 { fmax(r[i].s - last, 0.0001) } else { 0.0001 }
+            last = r[i].s
+            for o in [-0.45f32, -0.15, 0.15, 0.45] {
+                got.push((f.at(r[i].p.add(r[i].d.perp().mul(o * r[i].h))), l))
+                all += l
+            }
+        }
+    }
+    let out: Vec<f32> = []
+    if got.len() == 0 { return out }
+    got.sort_by { p, q => if p.0 < q.0 { Ordering.Less } else { if p.0 > q.0 { Ordering.Greater } else { Ordering.Equal } } }
+    let sum: f32 = 0.0
+    for e in got {
+        sum += e.1
+        while out.len() < 40 && sum >= all * (out.len().to_f32() + 0.5) / 40.0 { out.push(e.0) }
+    }
+    out
+}
+/// A page on which artwork is laid down, and how much lies where.
+struct Press { w: u64 = 0, h: u64 = 0, lo: P = P {}, k: f32 = 1.0, v: Vec<f32> = [] }
+fn Press.at(f: Press, p: P) -> f32 {
+    let x = (p.x - f.lo.x) * f.k
+    let y = (p.y - f.lo.y) * f.k
+    if x < 0.0 || y < 0.0 || x >= f.w.to_f32() || y >= f.h.to_f32() { 0.0 } else { f.v[y.to_u64() * f.w + x.to_u64()] }
+}
+/// One layer of these outlines, filled once where they lie over one another.
+/// How often outlines go round every spot of a page, as what changes from one spot to the next in a row; for the box around them.
+struct Turns { x: u64 = 0, y: u64 = 0, w: u64 = 0, h: u64 = 0, v: Vec<i32> = [] }
+fn turns_of(f: Press, v: Vec<Path>, m: Mat) -> Turns {
+    let ring: Vec<Vec<P>> = []
+    let x0: f32 = 1.0e9
+    let x1: f32 = -1.0e9
+    let y0: f32 = 1.0e9
+    let y1: f32 = -1.0e9
+    for q in v {
+        let o: Vec<P> = []
+        for c in q.a {
+            let p = m.apply(c.p).sub(f.lo).mul(f.k)
+            x0 = fmin(x0, p.x)
+            x1 = fmax(x1, p.x)
+            y0 = fmin(y0, p.y)
+            y1 = fmax(y1, p.y)
+            o.push(p)
+        }
+        ring.push(move o)
+    }
+    if x1 <= x0 || x1 < 0.0 || y1 < 0.0 { return Turns {} }
+    let ax = fmax(std.f32.floor(x0), 0.0).to_u64()
+    let ay = fmax(std.f32.floor(y0), 0.0).to_u64()
+    let bx = fmin(std.f32.ceil(x1) + 1.0, f.w.to_f32()).to_u64()
+    let by = fmin(std.f32.ceil(y1) + 1.0, f.h.to_f32()).to_u64()
+    if bx <= ax || by <= ay { return Turns {} }
+    let w = bx - ax
+    let turn: Vec<i32> = Vec.filled(w * (by - ay), 0)
+    for o in ring { for i in 0..o.len() {
+        let a = o[i]
+        let b = o[(i + 1) % o.len()]
+        let up = a.y < b.y
+        let p = if up { a } else { b }
+        let e = if up { b } else { a }
+        let y = fmax(std.f32.ceil(p.y - 0.5), ay.to_f32())
+        while y + 0.5 < e.y && y < by.to_f32() {
+            let x = std.f32.ceil(p.x + (e.x - p.x) * (y + 0.5 - p.y) / (e.y - p.y) - 0.5) - ax.to_f32()
+            if x < w.to_f32() { turn[(y.to_u64() - ay) * w + fmax(x, 0.0).to_u64()] += if up { 1 } else { 0 - 1 } }
+            y += 1.0
+        }
+    } }
+    Turns { x: ax, y: ay, w: w, h: by - ay, v: move turn }
+}
+fn Press.lay(mut f: Press, v: Vec<Path>, m: Mat, much: f32) {
+    let q = turns_of(f, v, m)
+    for y in 0..q.h {
+        let t: i32 = 0
+        let at = (y + q.y) * f.w + q.x
+        for x in 0..q.w {
+            t += q.v[y * q.w + x]
+            if t != 0 { f.v[at + x] += much }
+        }
+    }
+}
+
+// ---- Strength along a stroke
+/// In how many pieces the strength along a stroke is looked at.
+const WAY: u64 = 32
+/// Whether the pen pressed so differently along a stroke that it may show in how strong its paint is.
+fn pressed_unevenly(s: Shape) -> bool {
+    for q in s.paths {
+        let lo: f32 = 1.0
+        let hi: f32 = 0.0
+        for c in q.a {
+            let f = if c.f < 0.0 { 1.0 } else { c.f }
+            lo = fmin(lo, f)
+            hi = fmax(hi, f)
+        }
+        if hi - lo > 0.12 { return true }
+    }
+    false
+}
+/// How strong a stroke is in each piece of its way. Where it is only a hair wide nothing can be told: there it is as its neighbour.
+fn strong_along(z: Shot, r: Vec<R>) -> Vec<f32> {
+    let len = fmax(r[r.len() - 1].s, 0.001)
+    let big: f32 = 0.0
+    for e in r { big = fmax(big, e.h) }
+    let all: Vec<f32> = []
+    // Twice, each time along other lines within the width.
+    for half in 0..2u64 {
+        let out: Vec<f32> = []
+        let k: u64 = 0
+        for i in 0..WAY {
+            let sum: f32 = 0.0
+            let n: f32 = 0.0
+            let wide: f32 = 0.0
+            for m in 0..6u64 {
+                let e = along(r, (i.to_f32() + (m.to_f32() + 0.5) / 6.0) / WAY.to_f32() * len, mut k)
+                wide = fmax(wide, e.h)
+                for o in [-0.45f32, 0.15] {
+                    let p = e.p.add(e.d.perp().mul((if half == 0 { o } else { 0.0 - o }) * e.h))
+                    let x = (p.x - z.x) * z.k
+                    let y = (p.y - z.y) * z.k
+                    if x < 0.0 || y < 0.0 || x >= z.w.to_f32() || y >= z.h.to_f32() { continue }
+                    sum += z.px[(y.to_u64() * z.w + x.to_u64()) * 4 + 3].to_f32() / 255.0
+                    n += 1.0
+                }
+            }
+            out.push(if n == 0.0 || wide < big * 0.08 || wide * z.k < 0.8 { 0.0 - 1.0 } else { sum / n })
+        }
+        for _ in 0..WAY { for i in 0..WAY { if out[i] < 0.0 { if i > 0 && out[i - 1] >= 0.0 { out[i] = out[i - 1] } else { if i + 1 < WAY && out[i + 1] >= 0.0 { out[i] = out[i + 1] } } } } }
+        // Grain is no pressure.
+        for _ in 0..2u64 {
+            let was = out.clone()
+            for i in 0..WAY { out[i] = (was[if i > 0 { i - 1 } else { 0 }] + was[i] * 2.0 + was[if i + 1 < WAY { i + 1 } else { i }]) * 0.25 }
+        }
+        for e in out { all.push(fmax(e, 0.0)) }
+    }
+    all
+}
+/// What a mask does to a stroke: how strong it is along its way.
+struct Fade { v: Vec<(f32, f32)> = [] }
+/// How far the band of a mask reaches to the side, in half widths of the stroke: past all its paint.
+fn band_reach(j: StrokeJob, p: AiPen) -> f32 {
+    let far: f32 = 1.5
+    // Prints that are thrown to the side lie further out than one of them is tall.
+    if p.k is .Some(i) { far = clampf(j.kinds[i].tall / fmax(j.kinds[i].half, 0.001) * fmax(1.25, (1.0 + j.kinds[i].off) * 1.1), 1.5, 8.0) }
+    far
+}
+/// Whether a stroke stays clear of itself and turns gently, so that every place of it has one strength.
+fn keeps_clear(q: Path, r: Vec<R>, reach: f32) -> bool {
+    if r.len() < 2 || q.closed || tightness(r) > 0.01 || eased_corners(q, 1.0).a.len() != q.a.len() { return false }
+    let len = r[r.len() - 1].s
+    let v: Vec<R> = []
+    let k: u64 = 0
+    let n: u64 = 90
+    let big: f32 = 0.0
+    for e in r { big = fmax(big, e.h) }
+    for i in 0..=n { v.push(along(r, len * i.to_f32() / n.to_f32(), mut k)) }
+    let far = big * (reach + 1.0)
+    for i in 0..v.len() { for m in i + 1..v.len() {
+        // Neighbours are close by nature; what was further off along the line has to be so on the page too.
+        if v[m].s - v[i].s > far * 1.6 && v[m].p.dist(v[i].p) < far { return false }
+    } }
+    true
+}
+/// Where along its way a stroke is how strong, 1 at its strongest, when the pen made that differ; the stroke itself gets the strength of that part.
+/// Plain lines and flat nibs hold it in a see-through gradient, for the others it is what a mask has to do. Only where that brings the stroke
+/// closer to what it is: no mask is better than one that is wrong.
+fn App.fades(a: App, j: StrokeJob, id: u64, part: u64, q: Path, mut p: AiPen) -> Fade {
+    let b = a.pool[id].sh.brush
+    if q.a.len() < 2 || p.grad.is_some() || p.fill.is_some() || b.mode == MODE_WATER || b.mode == MODE_OIL || p.op <= 0.004 { return Fade {} }
+    // Artwork made of the stroke itself has all of that in it.
+    if j.own_pens.contains(id) || !pressed_unevenly(a.pool[id].sh) && b.taper_in <= 0.0 && b.taper_out <= 0.0 { return Fade {} }
+    // Ink gets less where the pen presses less, not paler.
+    if inky(b) && ink_by_pen(b.look) { return Fade {} }
+    let plain = p.k.is_none()
+    if p.k is .Some(i) {
+        // Artwork made of the stroke itself fades as it did, and so does a tap; a mask would do it twice, and cut off what lies far to the side.
+        if j.kinds[i].alone || j.kinds[i].dot || j.kinds[i].firm { return Fade {} }
+        if j.kinds[i].how == LIVE_SCATTER && !j.kinds[i].tight { return Fade {} }
+        if j.kinds[i].how == LIVE_NIB { plain = true }
+        // The sheet of its paper already shows more of it where the pen pressed less.
+        if j.kinds[i].paper.on() { return Fade {} }
+    }
+    let r = paint_run(q, b)
+    if r.len() < 2 { return Fade {} }
+    // The mask of a stroke that lies over itself would show at one place what belongs to another: that one gets one strength.
+    if !plain && over_itself(r) > OVER_ITSELF { return Fade {} }
+    // Illustrator does not draw a wide line that turns sharply at all with colours along it.
+    if plain { if tightness(r) > 0.01 || eased_corners(q, 1.0).a.len() != q.a.len() { return Fade {} } } else { if !keeps_clear(q, r, band_reach(j, p)) { return Fade {} } }
+    let v: Vec<f32> = []
+    let other: Vec<f32> = []
+    if b.mode == MODE_RIBBON && plain {
+        let k: u64 = 0
+        for i in 0..WAY { v.push(along(r, (i.to_f32() + 0.5) / WAY.to_f32() * r[r.len() - 1].s, mut k).a) }
+        other = v.clone()
+    } else {
+        let .Some(got) = j.way.lookup(way_key(id, part)) else { return Fade {} }
+        for i in 0..WAY { v.push(got[i]) }
+        for i in 0..WAY { other.push(got[WAY + i]) }
+    }
+    // One half of the width tells whether the other half really gets better by it, or whether this is only grain.
+    let mean: f32 = 0.0
+    for e in v { mean += e / WAY.to_f32() }
+    let without: f32 = 0.0
+    let with: f32 = 0.0
+    let hi: f32 = 0.0
+    for i in 0..WAY {
+        without += std.f32.abs(other[i] - mean) / WAY.to_f32()
+        with += std.f32.abs(other[i] - v[i]) / WAY.to_f32()
+        v[i] = (v[i] + other[i]) * 0.5
+        hi = fmax(hi, v[i])
+    }
+    if hi <= 0.004 || without < 0.03 || without < mean * 0.08 || with > without * 0.6 { return Fade {} }
+    let was = p.op.to_f32()
+    let top = was * hi / fmax(mean, 0.001)
+    // No place gets stronger than the opacity of the stroke allows. What would have to be stays level at that.
+    let cap = clampf(fmax(clampf(b.opacity * p.c.a, 0.01, 1.0), was), 0.0, 1.0)
+    let more = fmax(top / cap, 1.0)
+    p.op = fmin(top, cap).to_f64()
+    let s: Vec<R> = [R { s: 0.0, h: v[0] }]
+    for i in 0..WAY { s.push(R { s: (i.to_f32() + 0.5) / WAY.to_f32(), h: v[i] }) }
+    s.push(R { s: 1.0, h: v[WAY - 1] })
+    for i in 0..s.len() { s[i].h = clampf(s[i].h / hi * more, 0.0, 1.0) }
+    let out = stops_of(s, 0.04)
+    if plain {
+        let g = Grad { kind: G_LINE }
+        for e in out { g.stops.push(Shade { at: e.0, c: Col { a: e.1, ..p.c } }) }
+        p.grad = .Some((g, 1))
+        return Fade {}
+    }
+    Fade { v: out }
+}
+/// The mask that makes a stroke fade along its way: pieces of a band around it, each with a gradient from one strength to the next. It hangs on the
+/// group that was opened before the stroke.
+fn AiFile.put_fade(mut w: AiFile, r: Vec<R>, f: Fade, reach: f32, blend: u64) {
+    let v = f.v.clone()
+    // It does not clip: until Illustrator has drawn the brush, a clipping mask would only reach as far as the bare line, and now and then it stays so.
+    w.mask_open_as(false)
+    let len = r[r.len() - 1].s
+    // Under all pieces lies their mean, so where a wide band folds over itself in a turn there is no hole.
+    // Not a plain box: Illustrator would cut the stroke off at the box around its line.
+    let mean: f32 = 0.0
+    for i in 1..v.len() { mean += (v[i].0 - v[i - 1].0) * (v[i].1 + v[i - 1].1) * 0.5 }
+    let all = AiWay { pre: "%_" }
+    let big: f32 = 0.0
+    for e in r { big = fmax(big, e.h) }
+    let fat = r.clone()
+    for i in 0..fat.len() { fat[i].h = fmax(fat[i].h, big * 0.5) * reach }
+    w.put_grad_shade(mut all, Shape { paths: band_of(fat, false), fill: true, stroke: false, grad: Grad { kind: G_LINE, a: r[0].p, b: r[0].p.add(pt(1.0, 0.0)), stops: [Shade { at: 0.0, c: mask_grey(mean) }, Shade { at: 1.0, c: mask_grey(mean) }] } }, .None)
+    let k: u64 = 0
+    // Where a piece turns too far, a straight gradient on it would not follow it: it is cut there.
+    let cut: Vec<(f32, f32)> = [v[0]]
+    let at = along(r, 0.0, mut k)
+    let from: f32 = 0.0
+    for i in 1..v.len() {
+        let steps = clampf(std.f32.ceil((v[i].0 - v[i - 1].0) * 60.0), 1.0, 60.0).to_u64()
+        for n in 1..=steps {
+            let t = n.to_f32() / steps.to_f32()
+            let s = mixf(v[i - 1].0, v[i].0, t)
+            let e = along(r, s * len, mut k)
+            let turned = e.d.len() > 0.5 && at.d.len() > 0.5 && e.d.dot(at.d) < 0.6
+            if n == steps || turned && s - from > 0.01 {
+                cut.push((s, mixf(v[i - 1].1, v[i].1, t)))
+                at = e
+                from = s
+            }
+        }
+    }
+    for i in 1..cut.len() {
+        let one = band_piece(r, cut[i - 1].0 * len, cut[i].0 * len, reach, i == 1, i + 1 == cut.len())
+        if one.q.a.len() < 3 { continue }
+        let g = Grad { kind: G_LINE, a: one.a, b: one.b, stops: [Shade { at: 0.0, c: mask_grey(cut[i - 1].1) }, Shade { at: 1.0, c: mask_grey(cut[i].1) }] }
+        let s = AiWay { pre: "%_" }
+        if std.f32.abs(cut[i].1 - cut[i - 1].1) < 0.02 || one.a.dist(one.b) < 0.05 {
+            w.path_on(mut s, one.q)
+            w.put_way(mut s, ai_unit(mask_grey((cut[i].1 + cut[i - 1].1) * 0.5)), 1.0, false)
+        } else { w.put_grad_shade(mut s, Shape { paths: [one.q], fill: true, stroke: false, grad: g }, .None) }
+    }
+    w.mask_shut_as("Pressure", blend)
+}
+fn mask_grey(v: f32) -> Col { Col { r: v, g: v, b: v } }
+struct BandPiece { q: Path = Path {}, a: P = P {}, b: P = P {} }
+/// The band around a stroke between two places on its way. It begins a little early, so no seam shows; the first and last go on past the end.
+fn band_piece(r: Vec<R>, from: f32, to: f32, reach: f32, first: bool, last: bool) -> BandPiece {
+    let k: u64 = 0
+    let big: f32 = 0.0
+    for e in r { big = fmax(big, e.h) }
+    let left: Vec<P> = []
+    let right: Vec<P> = []
+    let n = clampf(std.f32.ceil((to - from) / fmax(big * 0.5, 0.2)), 1.0, 24.0).to_u64()
+    let back = fmin(big * 0.1, from)
+    for i in 0..=n {
+        let e = along(r, mixf(from - back, to, i.to_f32() / n.to_f32()), mut k)
+        let d = if e.d.len() > 0.5 { e.d } else { pt(1.0, 0.0) }
+        let c = e.p
+        if i == 0 && first { c = c.sub(d.mul(big * reach)) }
+        if i == n && last { c = c.add(d.mul(big * reach)) }
+        // Prints and tapers do not get thinner as fast as the line, so the band stays wide.
+        let h = fmax(e.h, big * 0.5) * reach
+        left.push(c.add(d.perp().mul(h)))
+        right.push(c.sub(d.perp().mul(h)))
+    }
+    for i in 0..right.len() { left.push(right[right.len() - 1 - i]) }
+    let z: u64 = 0
+    BandPiece { q: poly_path(left), a: along(r, from, mut z).p, b: along(r, to, mut z).p }
+}
+/// From how many passes on a stroke counts as one that is gone over as a whole.
+pub const MANY_PASSES: f32 = 1.45
+/// How often a stroke goes over the same place, on the whole: what it covers in all against what of the canvas it covers.
+pub fn passes_of(r: Vec<R>) -> f32 {
+    let big: f32 = 0.0
+    for e in r { big = fmax(big, e.h) }
+    if r.len() < 2 || big <= 0.0 { return 1.0 }
+    let lo = r[0].p
+    let hi = lo
+    for e in r {
+        lo = pt(fmin(lo.x, e.p.x), fmin(lo.y, e.p.y))
+        hi = pt(fmax(hi.x, e.p.x), fmax(hi.y, e.p.y))
+    }
+    lo = lo.sub(pt(big, big))
+    hi = hi.add(pt(big, big))
+    let k = fmin(4.0 / big, 400.0 / fmax(hi.x - lo.x, hi.y - lo.y))
+    let w = ((hi.x - lo.x) * k).to_u64() + 2
+    let h = ((hi.y - lo.y) * k).to_u64() + 2
+    let on: Vec<bool> = Vec.filled(w * h, false)
+    let all: f32 = 0.0
+    let at: u64 = 0
+    let len = r[r.len() - 1].s
+    let n = clampf(std.f32.ceil(len * k * 1.4), 1.0, 20000.0).to_u64()
+    for i in 0..=n {
+        let e = along(r, len * i.to_f32() / n.to_f32(), mut at)
+        let half = fmax(e.h * k, 0.5)
+        all += half * 2.0 * len * k / n.to_f32()
+        let side = e.d.perp()
+        let m = std.f32.ceil(half * 2.8).to_u64()
+        for j in 0..=m {
+            let p = e.p.sub(lo).mul(k).add(side.mul(half * (2.0 * j.to_f32() / fmax(m.to_f32(), 1.0) - 1.0)))
+            if p.x >= 0.0 && p.y >= 0.0 && p.x < w.to_f32() && p.y < h.to_f32() { on[p.y.to_u64() * w + p.x.to_u64()] = true }
+        }
+    }
+    let n1: f32 = 0.0
+    for e in on { if e { n1 += 1.0 } }
+    all / fmax(n1, 1.0)
+}

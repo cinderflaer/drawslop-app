@@ -1,0 +1,379 @@
+/// The texture shapes of the shelf: what they are called, how they are grouped, and how the later ones are drawn (the first are in stamps.blood).
+namespace drawslop
+
+pub const STAMP_GROUPS: [str; 8] = ["Dust and specks", "Scratches", "Rollers and dry ink", "Sprays and splatter", "Sponge and cloth", "Folds and edges", "Print faults", "Halftones and lines"]
+pub const STAMP_SPLIT: [u64; 9] = [0, 6, 12, 19, 25, 31, 38, 42, 51]
+pub const STAMP_NAMES: [str; 51] = [
+    "Fine dust", "Coarse dust", "Hairs and lint", "Drifting dust", "Crumbs", "Toner dust"
+    "Fine scratches", "Deep scratches", "Scuffs", "Crossed", "Sandpaper", "Swirls"
+    "Ink roller", "Dry brush", "Worn ink", "Hand roller", "Streaks", "Lino marks", "Chalk rub"
+    "Spray", "Mist", "Splatter", "Flick", "Drips", "Blots"
+    "Sponge", "Fine sponge", "Coarse cloth", "Sackcloth", "Rag", "Ribs"
+    "Ragged edge", "Torn edge", "Paper folds", "Creases", "Cracked paint", "Worn frame", "Wood grain"
+    "Drum lines", "Bands", "Ink spots", "Bad copy"
+    "Halftone fade", "Round halftone", "Halftone clouds", "Line fade", "Wavy lines", "Rough hatching", "Cross hatching", "Stipple fade", "Engraved"
+]
+const STAMP_CODES: [u64; 51] = [0, 1, 2, 3, 20, 21, 4, 5, 6, 22, 23, 24, 7, 8, 9, 25, 26, 27, 53, 11, 28, 12, 29, 30, 31, 13, 32, 14, 33, 34, 35, 10, 36, 15, 37, 38, 39, 40, 16, 42, 43, 45, 17, 46, 47, 18, 48, 19, 49, 50, 51]
+pub fn stamp_code(i: u64) -> u64 { STAMP_CODES[i] }
+/// Whether a kind is worked out as a field, spot by spot, instead of mark by mark.
+pub fn is_field(code: u64) -> bool {
+    match code {
+        7 | 8 | 9 | 10 | 13 | 14 | 15 | 16 | 21 | 25 | 26 | 27 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 39 | 40 | 42 | 45 | 53 => true
+        _ => false
+    }
+}
+/// How far from the border between the two nearest of some scattered points.
+fn border_at(x: f32, y: f32, per: i64, s: u64) -> f32 {
+    let px = x * per.to_f32()
+    let py = y * per.to_f32()
+    let ix = std.f32.floor(px).to_i64()
+    let iy = std.f32.floor(py).to_i64()
+    let a: f32 = 9.0
+    let b: f32 = 9.0
+    for j in -1..2i64 { for i in -1..2i64 {
+        let gx = (((ix + i) % per) + per) % per
+        let gy = (((iy + j) % per) + per) % per
+        let dx = (ix + i).to_f32() + grid(gx, gy, s) - px
+        let dy = (iy + j).to_f32() + grid(gx, gy, s + 5) - py
+        let e = std.f32.sqrt(dx * dx + dy * dy)
+        if e < a {
+            b = a
+            a = e
+        } else { if e < b { b = e } }
+    } }
+    b - a
+}
+/// Above one half is ink.
+pub fn grit_more(kind: u64, x: f32, y: f32, s: u64) -> f32 {
+    match kind {
+        21 => cloud(x, y, 210, 210, 1, s) * 0.62 + cloud(x, y, 90, 90, 1, s + 1) * 0.22 + cloud(x, y, 5, 5, 4, s + 2) * 0.62 - 0.42 + (rim(x, y, s) - 1.0) * 0.3
+        25 => {
+            // Rolled ink pulls up into a skin with small holes, thin where the roller ran dry.
+            let c = cells_at(x + (cloud(x, y, 40, 40, 2, s) - 0.5) * 0.02, y, 74, s + 1)
+            let dry = cloud(x, y, 3, 5, 4, s + 2)
+            let e = fmin(fmin(x, 1.0 - x) * 1.0, fmin(y, 1.0 - y)) + (cloud(x, y, 30, 30, 3, s + 3) - 0.5) * 0.04
+            fmin(sm(0.05, 0.75, c.0 + (0.62 - dry) * 1.1) * 0.9 + cloud(x, y, 150, 150, 1, s + 4) * 0.12, sm(0.02, 0.09, e))
+        }
+        26 => {
+            let e = fmin(x, 1.0 - x) + (cloud(x, y, 2, 120, 2, s + 3) - 0.5) * 0.5
+            (cloud(x, y, 1, 80, 2, s) * 0.7 + cloud(x, y, 4, 170, 2, s + 1) * 0.5 + cloud(x, y, 6, 5, 3, s + 2) * 0.35 - 0.3) * sm(0.0, 0.2, e)
+        }
+        27 => {
+            // Ridges the gouge left standing.
+            let u = x + (cloud(x, y, 3, 3, 3, s) - 0.5) * 0.25
+            let v = y + (cloud(x, y, 3, 3, 3, s + 1) - 0.5) * 0.3
+            let line = std.f32.sin(v * 30.0 * 6.2831853 + (cloud(u, v, 6, 30, 2, s + 2) - 0.5) * 4.0) * 0.5 + 0.5
+            line * 0.42 + cloud(u, v, 7, 30, 3, s + 3) * 0.75 - 0.23 + (rim(x, y, s) - 1.0) * 0.4
+        }
+        53 => (cloud(x, y, 130, 130, 2, s) * 0.75 + cloud(x, y, 34, 34, 2, s + 1) * 0.22 + cloud(x, y, 6, 14, 3, s + 2) * 0.55 - 0.22) * rim(x, y, s)
+        32 => {
+            let q = cells_at(x + (cloud(x, y, 24, 24, 2, s + 1) - 0.5) * 0.03, y + (cloud(x, y, 24, 24, 2, s + 2) - 0.5) * 0.03, 58, s)
+            let h = cells_at(x, y, 17, s + 7)
+            (sm(0.1 + 0.4 * q.1, 0.3 + 0.5 * q.1, q.0) * 0.62 + sm(0.1, 0.42, h.0) * 0.3 + cloud(x, y, 5, 5, 4, s + 4) * 0.55 - 0.3) * rim(x, y, s)
+        }
+        33 => {
+            let u = (x + (cloud(x, y, 6, 26, 3, s) - 0.5) * 0.03) * 34.0
+            let v = (y + (cloud(x, y, 26, 6, 3, s + 1) - 0.5) * 0.03) * 34.0
+            let iu = std.f32.floor(u)
+            let iv = std.f32.floor(v)
+            let p = std.f32.sin((u - iu) * 3.1415927)
+            let q = std.f32.sin((v - iv) * 3.1415927)
+            let fu = grid(iu.to_i64(), 1, s)
+            let fv = grid(iv.to_i64(), 2, s)
+            let up = (iu.to_i64() + iv.to_i64()) % 2 == 0
+            let hair = if up { cloud(x, y, 200, 20, 1, s + 3) } else { cloud(x, y, 20, 200, 1, s + 3) }
+            ((if up { p * (0.55 + 0.5 * fu) } else { q * (0.55 + 0.5 * fv) }) * 0.62 + hair * 0.34 + cloud(x, y, 6, 6, 4, s + 4) * 0.5 - 0.26) * rim(x, y, s)
+        }
+        34 => {
+            // A bunched cloth: soft folds, its weave only just showing.
+            let u = x + (cloud(x, y, 4, 4, 3, s) - 0.5) * 0.35
+            let v = y + (cloud(x, y, 4, 4, 3, s + 1) - 0.5) * 0.35
+            let f = 1.0 - std.f32.abs(cloud(u, v, 5, 5, 3, s + 2) - 0.5) * 5.0
+            let g = 1.0 - std.f32.abs(cloud(u, v, 9, 9, 2, s + 3) - 0.5) * 5.0
+            let w = std.f32.sin(u * 420.0) * std.f32.sin(v * 420.0)
+            (fmax(f, g * 0.86) * 0.62 + w * 0.10 + cloud(x, y, 140, 140, 2, s + 4) * 0.5 - 0.16) * rim(x, y, s)
+        }
+        35 => {
+            let u = x + (cloud(x, y, 4, 7, 3, s) - 0.5) * 0.035
+            let a = std.f32.sin(u * 42.0 * 6.2831853) * 0.5 + 0.5
+            (a * 0.55 + cloud(x, y, 42, 14, 3, s + 1) * 0.4 + cloud(x, y, 6, 6, 4, s + 2) * 0.4 + cloud(x, y, 160, 160, 1, s + 3) * 0.16 - 0.24) * rim(x, y, s)
+        }
+        36 => {
+            // The torn line, and the thin layer that tore a little further.
+            let e = y - 0.42 + (cloud(x, 0.2, 3, 1, 5, s) - 0.5) * 0.42 + (cloud(x, y, 46, 46, 3, s + 1) - 0.5) * 0.035
+            let f = e + 0.012 + (cloud(x, 0.7, 14, 1, 4, s + 2) - 0.3) * 0.10
+            if e > 0.0 { 1.0 } else { if f > 0.0 && f < 0.012 + 0.016 * cloud(x, y, 60, 60, 2, s + 3) { 0.2 + cloud(x, y, 80, 80, 2, s + 4) * 0.75 } else { 0.0 } }
+        }
+        37 => {
+            let w = (cloud(x, y, 4, 4, 2, s) - 0.5) * 0.5
+            let best: f32 = 0.0
+            for i in 0..11u64 {
+                let g = rand01(s + i * 13) * 3.1415927
+                let fr = 1.1 + rand01(s + i * 13 + 1) * 3.4
+                let q = (x * std.f32.cos(g) + y * std.f32.sin(g)) * fr + rand01(s + i * 13 + 2) + w * (rand01(s + i * 13 + 3) - 0.5) * 2.2
+                let d = std.f32.abs(q - std.f32.floor(q) - 0.5) / fr
+                // Where a crease passes; most spots lie far from all of them.
+                if d > 0.008 { continue }
+                let on = sm(0.44, 0.6, cloud(x, y, 4, 4, 3, s + 20 + i))
+                best = fmax(best, on * (1.0 - d * 190.0 / (0.4 + on)))
+            }
+            best * 0.75 + cloud(x, y, 90, 90, 3, s + 5) * 0.75 - 0.36
+        }
+        38 => {
+            let u = x + (cloud(x, y, 9, 9, 3, s) - 0.5) * 0.09
+            let v = y + (cloud(x, y, 9, 9, 3, s + 1) - 0.5) * 0.09
+            let wide = 0.03 + 0.09 * sm(0.4, 0.75, cloud(x, y, 4, 4, 3, s + 2))
+            let gone = sm(0.66, 0.74, cells_at(u, v, 13, s + 3).1 + (cloud(x, y, 5, 5, 3, s + 4) - 0.5) * 0.5)
+            let near = fmin(border_at(u, v, 13, s + 3) / wide, 0.35 + border_at(u, v, 34, s + 6) / (wide * 0.9))
+            fmax(1.05 - near * 0.55, gone * 0.72 * sm(0.0, 1.2, near + 0.3)) - (1.0 - rim(x, y, s)) * 0.2
+        }
+        39 => {
+            let e = fmin(fmin(x, 1.0 - x), fmin(y, 1.0 - y))
+            let q = e + (cloud(x, y, 6, 6, 5, s) - 0.5) * 0.10 + (cloud(x, y, 80, 80, 3, s + 1) - 0.5) * 0.10
+            0.5 + (0.052 - q) * 9.0 - sm(0.66, 0.74, cloud(x, y, 60, 60, 3, s + 2)) * 0.6
+        }
+        40 => {
+            // Boards sawn along the tree, with the grain bending round a knot.
+            let k = pt(0.25 + 0.5 * rand01(s), 0.25 + 0.5 * rand01(s + 1))
+            let dx = (x - k.x) * 4.2
+            let dy = (y - k.y) * 1.25
+            let r = std.f32.sqrt(dx * dx + dy * dy)
+            let u = x * 1.0 + 0.10 * dx / (0.06 + r * r * 1.6) * std.f32.exp(0.0 - r * 1.1) + (cloud(x, y, 3, 2, 3, s + 2) - 0.5) * 0.22
+            let a = u * 19.0 + (cloud(x, y, 5, 2, 3, s + 3) - 0.5) * 1.6
+            let t = a - std.f32.floor(a)
+            // Every ring starts slowly and stops at once.
+            t * t * 0.62 + cloud(x, y, 190, 7, 2, s + 4) * 0.55 + cloud(x, y, 5, 5, 3, s + 5) * 0.2 - 0.12
+        }
+        42 => {
+            let b = std.f32.sin((y + (cloud(0.3, y, 1, 7, 2, s) - 0.5) * 0.05) * 13.0 * 6.2831853) * 0.5 + 0.5
+            b * b * 0.30 + cloud(x, y, 1, 34, 2, s + 1) * 0.35 + cloud(x, y, 190, 190, 1, s + 2) * 0.55 + cloud(x, y, 60, 60, 2, s + 3) * 0.2 - 0.26 + (rim(x, y, s) - 1.0) * 0.12
+        }
+        _ => {
+            // Copied too often: grain everywhere, a dark edge, a few lines down the page.
+            let e = fmin(x * 1.2, y)
+            let line = sm(0.74, 0.8, cloud(x, 0.0, 90, 1, 1, s))
+            cloud(x, y, 200, 200, 1, s + 1) * 0.62 + cloud(x, y, 70, 70, 2, s + 2) * 0.24 + cloud(x, y, 4, 4, 4, s + 3) * 0.34 + line * 0.24 * cloud(x, y, 40, 12, 2, s + 5) * 2.0 + std.f32.exp(0.0 - e * 24.0) * 0.3 - 0.36
+        }
+    }
+}
+/// A flat piece with straight broken sides.
+fn Rack.chip(mut r: Rack, c: P, size: f32, z: u64) {
+    let n = 4 + (rand01(z) * 3.0).to_u64()
+    let v: Vec<P> = []
+    let a = rand01(z + 1) * 6.28
+    let far = 1.0 + rand01(z + 2) * 1.4
+    let cs = std.f32.cos(a)
+    let sn = std.f32.sin(a)
+    for k in 0..n {
+        let g = (k.to_f32() + rand01(z + 3 + k) * 0.8) / n.to_f32() * 6.2831853
+        let q = pt(std.f32.cos(g) * size * far, std.f32.sin(g) * size).mul(0.65 + 0.45 * rand01(z + 13 + k))
+        v.push(pt(c.x + q.x * cs - q.y * sn, c.y + q.x * sn + q.y * cs))
+    }
+    // Broken edges are never quite straight.
+    let o: Vec<P> = []
+    for k in 0..n {
+        o.push(v[k])
+        let e = v[(k + 1) % n]
+        let m = v[k].mix(e, 0.3 + 0.4 * rand01(z + 23 + k))
+        o.push(m.add(e.sub(v[k]).perp().mul((rand01(z + 33 + k) - 0.5) * 0.22)))
+    }
+    r.ring(o)
+}
+/// A dot of a screen, not quite round.
+fn Rack.dot(mut r: Rack, c: P, q: f32, z: u64) {
+    let v: Vec<P> = []
+    for k in 0..14u64 {
+        let g = k.to_f32() * 0.4487989
+        v.push(pt(c.x + std.f32.cos(g) * q * (0.95 + 0.1 * rand01(z + k)), c.y + std.f32.sin(g) * q * (0.95 + 0.1 * rand01(z + 20 + k))))
+    }
+    r.ring(v)
+}
+/// A line across the square whose height and half width are given step by step.
+fn Rack.band(mut r: Rack, up: Vec<P>, down: Vec<P>) {
+    let v = up.clone()
+    for i in 0..down.len() { v.push(down[down.len() - 1 - i]) }
+    r.ring(v)
+}
+/// Fills a rack for the kinds drawn mark by mark. False for a kind it does not know.
+pub fn Rack.more(mut r: Rack, kind: u64, s: u64) -> bool {
+    let q = s % 100000
+    let lie = rand01(s) * 6.2831853
+    match kind {
+        20 => for i in 0..900u64 {
+            let z = s + i * 211
+            let p = stamp_spot(z)
+            if rand01(z + 2) > std.f32.pow(cloud(p.x, p.y, 4, 4, 3, q) * 1.5, 4.0) * rim(p.x, p.y, q) { continue }
+            r.chip(p, fmin(0.0024 / std.f32.pow(fmax(rand01(z + 3), 0.01), 0.55), 0.024), z + 6)
+        }
+        22 => for i in 0..300u64 {
+            let z = s + i * 977
+            let big = rand01(z + 3) * rand01(z + 4)
+            // Every which way, with two directions that come back more often.
+            let a = if i % 3 == 0 { rand01(z + 2) * 6.28 } else { lie + (i % 3).to_f32() * 1.2 + (rand01(z + 2) - 0.5) * 0.3 }
+            r.scratch(stamp_spot(z), a, 0.04 + big * 0.6, 0.0009 + 0.0022 * rand01(z + 7), (rand01(z + 6) - 0.5) * 0.5, z + 10)
+        }
+        23 => for i in 0..2600u64 {
+            let z = s + i * 463
+            let p = stamp_spot(z)
+            if rand01(z + 5) > rim(p.x, p.y, q) * (0.35 + cloud(p.x, p.y, 5, 5, 3, q)) { continue }
+            r.scratch(p, lie + (rand01(z + 2) - 0.5) * 0.12, 0.012 + 0.075 * rand01(z + 3) * rand01(z + 4), 0.0008 + 0.0014 * rand01(z + 7), 0.0, z + 10)
+        }
+        24 => for g in 0..5u64 {
+            let c = stamp_spot(s + g * 71).mul(0.8).add(pt(0.1, 0.1))
+            for i in 0..90u64 {
+                let z = s + 1000 + g * 90001 + i * 463
+                let e = 0.03 + 0.34 * std.f32.sqrt(rand01(z))
+                let a = rand01(z + 1) * 6.2831853
+                let turn = 0.25 + 1.2 * rand01(z + 2) * rand01(z + 3)
+                let p = c.add(pt(std.f32.cos(a), std.f32.sin(a)).mul(e))
+                r.scratch(p, a + 1.5707963, e * turn, 0.0008 + 0.0014 * rand01(z + 4), turn, z + 10)
+            }
+        }
+        28 => for i in 0..3400u64 {
+            // One to a small square, so it covers evenly.
+            let z = s + i * 211
+            let p = pt(((i % 58).to_f32() + rand01(z)) / 58.0, ((i / 58).to_f32() + rand01(z + 1)) / 58.6)
+            if rand01(z + 2) > rim(p.x, p.y, q) * 1.2 - 0.1 { continue }
+            r.speck(p, 0.0011 / std.f32.pow(fmax(rand01(z + 3), 0.01), 0.3), 1.0, 0.0, z + 6)
+        }
+        29 => {
+            // From one corner across: drops stretch the way they fly.
+            let from = pt(0.03, 0.9)
+            for i in 0..520u64 {
+                let z = s + i * 211
+                let a = -0.72 + (rand01(z) + rand01(z + 1) - 1.0) * 0.42
+                let e = 0.08 + 1.15 * std.f32.pow(rand01(z + 2), 0.8)
+                let p = from.add(pt(std.f32.cos(a), std.f32.sin(a)).mul(e))
+                if p.x > 0.98 || p.y < 0.02 || p.y > 0.98 { continue }
+                let size = 0.0014 / std.f32.pow(fmax(rand01(z + 3), 0.004), 0.52)
+                r.speck(p, fmin(size, 0.02), 1.2 + 2.6 * rand01(z + 4), a, z + 6)
+            }
+        }
+        30 => {
+            for i in 0..17u64 {
+                // A run of paint: it leaves a wet edge, thins, and ends in a drop.
+                let z = s + i * 977
+                let x = 0.04 + 0.92 * (i.to_f32() + 0.2 + 0.6 * rand01(z)) / 17.0
+                let len = 0.12 + 0.72 * rand01(z + 1) * rand01(z + 2)
+                let w = 0.005 + 0.008 * rand01(z + 3)
+                let up: Vec<P> = []
+                let down: Vec<P> = []
+                for k in 0..=60u64 {
+                    let t = k.to_f32() / 60.0
+                    let y = 0.07 + len * t
+                    let flare = std.f32.exp(0.0 - t * len * 26.0) * 0.026
+                    let end = std.f32.sqrt(fmax(1.0 - sm(0.0, 1.0, fmax(t - 1.0 + 0.03 / len, 0.0) * len / 0.03), 0.0))
+                    let drop = std.f32.exp(0.0 - (1.0 - t) * (1.0 - t) * len * len * 1600.0) * w * 0.55
+                    let q0 = (w * (0.85 - 0.3 * t) + flare + drop) * end * (0.92 + 0.16 * cloud(x, y, 9, 24, 2, q + i))
+                    let c = x + (cloud(x, y, 3, 5, 2, q + 50 + i) - 0.5) * 0.02
+                    up.push(pt(c - q0, y))
+                    down.push(pt(c + q0, y))
+                }
+                r.band(up, down)
+            }
+            // What they run from.
+            let up: Vec<P> = []
+            let down: Vec<P> = []
+            for k in 0..=200u64 {
+                let x = 0.02 + 0.96 * k.to_f32() / 200.0
+                up.push(pt(x, 0.012 + 0.03 * cloud(x, 0.3, 26, 1, 4, q)))
+                down.push(pt(x, 0.07 + 0.045 * (cloud(x, 0.6, 12, 1, 4, q + 1) - 0.3)))
+            }
+            r.band(up, down)
+            for i in 0..70u64 {
+                let z = s + 90000 + i * 211
+                r.speck(pt(rand01(z), 0.08 + 0.6 * rand01(z + 1) * rand01(z + 2)), 0.0012 / std.f32.pow(fmax(rand01(z + 3), 0.03), 0.5), 1.3, 1.57, z + 6)
+            }
+        }
+        31 => for g in 0..5u64 {
+            let o = s + g * 30011
+            let c = stamp_spot(o).mul(0.62).add(pt(0.19, 0.19))
+            let size = 0.035 + 0.085 * rand01(o + 2)
+            // The blot, its fingers, and what jumped off.
+            let v: Vec<P> = []
+            for k in 0..160u64 {
+                let a = k.to_f32() / 160.0 * 6.2831853
+                let u = std.f32.cos(a) * 0.5 + 0.5
+                let w = std.f32.sin(a) * 0.5 + 0.5
+                let spike = std.f32.pow(cloud(u, w, 9, 9, 2, q + 7 + g), 6.0) * 5.0
+                let e = size * (0.62 + 0.5 * cloud(u, w, 3, 3, 3, q + g) + spike * 0.30 + 0.07 * cloud(u, w, 40, 40, 1, q + 3 + g))
+                v.push(c.add(pt(std.f32.cos(a), std.f32.sin(a)).mul(e)))
+            }
+            r.ring(v)
+            for i in 0..46u64 {
+                let z = o + 100 + i * 211
+                let a = rand01(z) * 6.2831853
+                let e = size * (1.05 + 1.5 * rand01(z + 1) * rand01(z + 2))
+                r.speck(c.add(pt(std.f32.cos(a), std.f32.sin(a)).mul(e)), fmin(0.0016 / std.f32.pow(fmax(rand01(z + 3), 0.02), 0.6), size * 0.2), 1.0 + rand01(z + 4), a, z + 6)
+            }
+        }
+        43 => {
+            // Dirt on the plate prints a dot with a bare ring round it, and a thin line where the ink stops.
+            for i in 0..38u64 {
+                let z = s + i * 977
+                let c = stamp_spot(z).mul(0.9).add(pt(0.05, 0.05))
+                let e = 0.0085 / std.f32.pow(fmax(rand01(z + 2), 0.04), 0.4)
+                r.speck(c, e * 0.62, 1.0 + 0.5 * rand01(z + 3), rand01(z + 4) * 6.28, z + 6)
+                let turn: Vec<P> = []
+                let back: Vec<P> = []
+                let a0 = rand01(z + 5) * 6.28
+                let part = 3.2 + 3.0 * rand01(z + 7)
+                for k in 0..=30u64 {
+                    let t = k.to_f32() / 30.0
+                    let a = a0 + part * t
+                    let w = e * 0.16 * std.f32.sin(clampf(t, 0.02, 0.98) * 3.1415927) * (0.6 + 0.8 * rand01(z + 200 + k))
+                    let d = pt(std.f32.cos(a), std.f32.sin(a))
+                    let m = e * (1.25 + 0.12 * std.f32.sin(a * 2.0 + a0))
+                    turn.push(c.add(d.mul(m + w)))
+                    back.push(c.add(d.mul(m - w)))
+                }
+                r.band(turn, back)
+            }
+            for i in 0..420u64 {
+                let z = s + 90000 + i * 211
+                r.speck(stamp_spot(z), 0.0007 / std.f32.pow(fmax(rand01(z + 3), 0.01), 0.4), 1.3, 0.0, z + 6)
+            }
+        }
+        46 | 47 => for j in 0..100u64 { for i in 0..50u64 {
+            let x = (i.to_f32() + (if j % 2 == 0 { 0.25 } else { 0.75 })) / 50.0
+            let y = (j.to_f32() + 0.5) / 100.0
+            let d = pt(x, y).dist(pt(0.5, 0.5))
+            let tone = if kind == 46 { 1.12 - d * 2.35 + (cloud(x, y, 5, 5, 3, q) - 0.5) * 0.16 } else { (cloud(x, y, 4, 4, 4, q) - 0.36) * 2.9 * rim(x, y, q) }
+            let e = std.f32.sqrt(clampf(tone, 0.0, 1.0)) * 0.0066
+            if e < 0.0011 { continue }
+            r.dot(pt(x, y), e, s + (j * 50 + i) * 211)
+        } }
+        48 | 51 => for j in 0..(if kind == 48 { 30u64 } else { 58 }) {
+            let n = if kind == 48 { 30.0 } else { 58.0 }
+            let y = (j.to_f32() + 0.5) / n
+            let up: Vec<P> = []
+            let down: Vec<P> = []
+            for k in 0..=170u64 {
+                let x = k.to_f32() / 170.0
+                let c = if kind == 48 {
+                    y + 0.024 * std.f32.sin(x * 21.0 + 5.0 * cloud(x, y, 2, 3, 2, q)) + (cloud(x, y, 4, 3, 3, q + 1) - 0.5) * 0.05
+                } else { y + 0.05 * std.f32.sin(x * 3.1 + 0.7 + y * 1.5) - 0.025 + (cloud(x, y, 30, 58, 1, q + 9) - 0.5) * 0.002 }
+                // An engraver makes tone by cutting the same line wider.
+                let w = if kind == 48 { 0.0052 * (0.55 + 0.9 * cloud(x, y, 12, 30, 3, q + 2)) } else { clampf((cloud(x, y, 3, 3, 3, q + 3) - 0.33) * 2.3, 0.05, 1.0) * 0.0068 * (0.88 + 0.24 * cloud(x, y, 90, 58, 1, q + 4)) }
+                up.push(pt(x, clampf(c - w, 0.0, 1.0)))
+                down.push(pt(x, clampf(c + w, 0.0, 1.0)))
+            }
+            r.band(up, down)
+        }
+        49 => for g in 0..2u64 { for i in 0..84u64 {
+            let z = s + g * 700001 + i * 977
+            let t = i.to_f32() / 84.0
+            let c = pt(0.1 + 0.8 * t + (rand01(z) - 0.5) * 0.012, 0.5 + (rand01(z + 1) - 0.5) * 0.1)
+            let p = if g == 0 { c } else { pt(c.y, c.x) }
+            r.scratch(p, (if g == 0 { 1.25 } else { 0.32 }) + (rand01(z + 2) - 0.5) * 0.08, 0.5 + 0.3 * rand01(z + 3), 0.0022 + 0.0030 * rand01(z + 4), (rand01(z + 5) - 0.5) * 0.12, z + 10)
+        } }
+        50 => for j in 0..88u64 { for i in 0..88u64 {
+            let z = s + (j * 88 + i) * 211
+            let p = pt((i.to_f32() + 0.1 + 0.8 * rand01(z)) / 88.0, (j.to_f32() + 0.1 + 0.8 * rand01(z + 1)) / 88.0)
+            if rand01(z + 2) > std.f32.pow(1.02 - p.y, 1.5) * (0.86 + 0.5 * (cloud(p.x, p.y, 5, 5, 3, q) - 0.4)) { continue }
+            r.speck(p, 0.0019 + 0.0024 * (1.0 - p.y) * (0.5 + rand01(z + 3)), 1.0 + 0.3 * rand01(z + 4), rand01(z + 5) * 6.28, z + 6)
+        } }
+        _ => return false
+    }
+    true
+}

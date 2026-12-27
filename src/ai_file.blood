@@ -1,0 +1,773 @@
+/// An Illustrator file, in Illustrator's own words, so it opens as if it was made there: layers with their names, strength and blending,
+/// groups named after the brush, clean strokes as live lines with their width, shapes with their own nodes. Painted squares become groups with an
+/// opacity mask, the same shapes as in the PDF. The words are carried in a PDF, packed (see pdf_with), which other apps can show.
+namespace drawslop
+
+/// The file being written. Lines go in `o` and move on to `done`, packed, whenever there are many.
+/// styles: how lines look; plugs and pats: brushes and their artwork, see ai_strokes.blood.
+struct AiFile {
+    // Where in `o` each cut that is still open began, see ai_cuts.blood. While there is one, `o` stays whole.
+    marks: Vec<u64> = []
+    // Artwork of thin prints that reach far: a hair is a unit wide where the whole is hundreds, so it is written as exact as the hair needs.
+    fine: bool = false
+    o: std.bytes.Bytes = std.bytes.Bytes.new(), done: Vec<Vec<u8>> = [], styles: std.bytes.Bytes = std.bytes.Bytes.new(), plugs: std.bytes.Bytes = std.bytes.Bytes.new(), pats: std.bytes.Bytes = std.bytes.Bytes.new()
+    grads: std.bytes.Bytes = std.bytes.Bytes.new(), grads_n: u64 = 0, patch: Vec<u8> = [], cuts: Map<u64, Vec<Path>> = Map.new()
+    n: u64 = 0, x: f64 = 0.0, top: f64 = 0.0, k: f64 = 1.0, zone: Zone = Zone {}, seen: Vec<str> = [], screens: Vec<str> = []
+    // Live strokes are few enough words to pack them all at the end, tighter and on every core: see packed_all
+    later: bool = false
+    // Which brushes some stroke has: only those go in the file
+    on: Map<u64, bool> = Map.new()
+    // What is open right now, and how often something had to be put right; see ai_sound.blood
+    open: Vec<u64> = [], mended: u64 = 0, unseen: u64 = 0, guessed: u64 = 0
+}
+/// Outlines that are painted as one. `pre` stands before every line: inside a mask they are remarks.
+struct AiWay { o: std.bytes.Bytes = std.bytes.Bytes.new(), n: u64 = 0, sx: f64 = 0.0, sy: f64 = 0.0, x: f64 = 0.0, y: f64 = 0.0, open: bool = false, pre: str = "" }
+/// Blend modes as Illustrator numbers them, in the order of CSS_BLENDS.
+const AI_BLENDS: [u64; 13] = [0, 1, 2, 3, 8, 9, 6, 7, 4, 10, 14, 15, 5]
+const AI_CHUNK: u64 = 2000000
+
+fn ai_size(mut o: std.bytes.Bytes, w: f32, h: f32) {
+    put_n(mut o, w.to_f64())
+    put_n(mut o, h.to_f64())
+    o.push_byte(10)
+}
+/// The first lines, which say what kind of file it is.
+pub fn ai_card(w: f32, h: f32) -> Vec<u8> {
+    let o = std.bytes.Bytes.new()
+    o.push_str("%!PS-Adobe-3.0 \n%%Creator: Adobe Illustrator(R) 24.0\n%%AI8_CreatorVersion: 24.0.0\n%%Title: (Drawslop)\n%%BoundingBox: 0 0 ")
+    ai_size(mut o, w, h)
+    o.push_str("%%HiResBoundingBox: 0 0 ")
+    ai_size(mut o, w, h)
+    o.push_str("%%DocumentProcessColors: Cyan Magenta Yellow Black\n%AI5_FileFormat 14.0\n%AI3_ColorUsage: Color\n%AI3_Cropmarks: 0 0 ")
+    ai_size(mut o, w, h)
+    o.push_str("%AI3_DocumentPreview: None\n%AI5_ArtSize: 14400 14400\n%AI5_RulerUnits: 6\n%AI9_ColorModel: 1\n%AI5_ArtFlags: 0 0 0 1 0 0 1 0 0\n%AI5_TargetResolution: 800\n%AI9_Flatten: 1\n%%EndComments\n")
+    std.bytes.Bytes.into_vec(move o)
+}
+fn AiFile.turn(mut w: AiFile, much: u64) {
+    if w.o.len() < much || w.o.len() == 0 || w.marks.len() > 0 { return }
+    let raw = std.bytes.Bytes.into_vec(std.mem.replace(mut w.o, std.bytes.Bytes.new()))
+    let v = w.mend(raw)
+    if w.later {
+        w.done.push(move v)
+        return
+    }
+    // Lightly packed: these words are many, and a tablet has to wait for it.
+    w.done.push(std.compress.deflate.deflate_zlib_level(v, 3))
+}
+/// The pieces of a file that kept them for later, packed.
+fn packed_all(v: Vec<Vec<u8>>) -> Vec<Vec<u8>> needs { std.tasks.Tasks } { std.tasks.par_map(v, { q => std.compress.deflate.deflate_zlib(q) }) }
+fn on_step(p: P, step: f32) -> P { pt(std.f32.round(p.x / step) * step, std.f32.round(p.y / step) * step) }
+/// The same outline with places that are no finer than `step`: what nobody can see would only make the file larger.
+fn no_finer(q: Path, step: f32) -> Path {
+    let z = q.clone()
+    for a in mut z.a {
+        a.p = on_step(a.p, step)
+        a.i = on_step(a.i, step)
+        a.o = on_step(a.o, step)
+    }
+    z
+}
+/// A colour, parts of 0 to 1, for insides (Xa) or lines (XA). Illustrator wants it in print colours as well.
+fn ai_col(mut o: std.bytes.Bytes, r: f64, g: f64, b: f64, line: bool) {
+    let top = if r > g { if r > b { r } else { b } } else { if g > b { g } else { b } }
+    let d = if top > 0.0 { top } else { 1.0 }
+    for v in [(top - r) / d, (top - g) / d, (top - b) / d, 1.0 - top, r, g, b] { put_fine(mut o, v) }
+    o.push_str(if line { "XA\n" } else { "Xa\n" })
+}
+fn ai_unit(c: Col) -> (f64, f64, f64) { (clampf(c.r, 0.0, 1.0).to_f64(), clampf(c.g, 0.0, 1.0).to_f64(), clampf(c.b, 0.0, 1.0).to_f64()) }
+fn ai_state(mut o: std.bytes.Bytes, blend: u64, op: f64, alone: bool) {
+    o.push_u64(AI_BLENDS[if blend < 13 { blend } else { 0 }])
+    o.push_byte(' ')
+    put_fine(mut o, op)
+    o.push_str(if alone { "1 0 0 Xy\n" } else { "0 0 0 Xy\n" })
+}
+/// Text between brackets.
+fn ai_text_of(s: str) -> str { s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)").replace("\n", " ") }
+fn put_name(mut o: std.bytes.Bytes, s: str) {
+    if s.is_empty() { return }
+    o.push_str("%_/ArtDictionary :\n%_/XMLUID : (${ai_name(s)}) ; (AI10_ArtUID) ,\n%_;\n%_\n")
+}
+
+fn AiFile.xy(w: AiFile, mut o: std.bytes.Bytes, x: f64, y: f64) {
+    put_n(mut o, (x - w.x) * w.k)
+    put_n(mut o, w.top - y * w.k)
+}
+fn AiFile.start(w: AiFile, mut s: AiWay, x: f64, y: f64) {
+    w.shut(mut s)
+    s.o.push_str(s.pre)
+    w.xy(mut s.o, x, y)
+    s.o.push_str("m\n")
+    s.sx = x
+    s.sy = y
+    s.x = x
+    s.y = y
+    s.open = true
+}
+fn AiFile.line_on(w: AiFile, mut s: AiWay, x: f64, y: f64, smooth: bool) {
+    s.o.push_str(s.pre)
+    w.xy(mut s.o, x, y)
+    s.o.push_str(if smooth { "l\n" } else { "L\n" })
+    s.x = x
+    s.y = y
+}
+fn AiFile.bend_on(w: AiFile, mut s: AiWay, v: [f64; 6], smooth: bool) {
+    s.o.push_str(s.pre)
+    w.xy(mut s.o, v[0], v[1])
+    w.xy(mut s.o, v[2], v[3])
+    w.xy(mut s.o, v[4], v[5])
+    s.o.push_str(if smooth { "c\n" } else { "C\n" })
+    s.x = v[4]
+    s.y = v[5]
+}
+/// Closes an outline and fills it. The last point always lies on the first.
+fn AiFile.shut(w: AiFile, mut s: AiWay) {
+    if !s.open { return }
+    if std.f64.abs(s.x - s.sx) > 0.0005 || std.f64.abs(s.y - s.sy) > 0.0005 {
+        let x = s.sx
+        let y = s.sy
+        w.line_on(mut s, x, y, false)
+    }
+    s.o.push_str(s.pre)
+    s.o.push_str("f\n")
+    s.n += 1
+    s.open = false
+}
+fn AiFile.box_on(w: AiFile, mut s: AiWay, x: f64, y: f64, bw: f64, bh: f64) {
+    w.start(mut s, x, y)
+    w.line_on(mut s, x + bw, y, false)
+    w.line_on(mut s, x + bw, y + bh, false)
+    w.line_on(mut s, x, y + bh, false)
+    w.shut(mut s)
+}
+/// One path of the drawing, node by node.
+fn AiFile.path_on(w: AiFile, mut s: AiWay, q: Path) {
+    let n = q.a.len()
+    if n == 0 { return }
+    w.start(mut s, q.a[0].p.x.to_f64(), q.a[0].p.y.to_f64())
+    for k in 0..q.segs() {
+        let a = q.a[k]
+        let b = q.a[(k + 1) % n]
+        if a.o.dist(a.p) < 0.001 && b.i.dist(b.p) < 0.001 { w.line_on(mut s, b.p.x.to_f64(), b.p.y.to_f64(), b.smooth) } else {
+            w.bend_on(mut s, [a.o.x.to_f64(), a.o.y.to_f64(), b.i.x.to_f64(), b.i.y.to_f64(), b.p.x.to_f64(), b.p.y.to_f64()], b.smooth)
+        }
+    }
+}
+/// Writes outlines as one object: `c` its colour (or .None when the lines before say it), `even` when rings inside rings are holes.
+fn AiFile.put_way(mut w: AiFile, mut s: AiWay, c: (f64, f64, f64), op: f64, even: bool) {
+    w.shut(mut s)
+    if s.n == 0 { return }
+    let q = s.pre
+    if s.n > 1 { w.o.push_str("$q*u\n") }
+    w.o.push_str("${q}0 O\n$q")
+    ai_col(mut w.o, c.0, c.1, c.2, false)
+    w.o.push_str(q)
+    ai_state(mut w.o, 0, op, false)
+    w.o.push_str("$q${if even { "1" } else { "0" }} XR\n")
+    w.o.push_bytes(s.o.view_of())
+    if s.n > 1 { w.o.push_str("$q*U\n") }
+    s.o.clear()
+    s.n = 0
+    w.turn(AI_CHUNK)
+}
+/// A gradient for the Swatches panel; returns its name.
+fn AiFile.grad_kept(mut w: AiFile, g: Grad) -> str {
+    w.grads_n += 1
+    let me = "Gradient ${w.grads_n}"
+    let k = g.stops.len()
+    // One that turns goes along a ring, and those go up like round ones do.
+    w.grads.push_str("%AI5_BeginGradient: ($me)\n($me) ${if g.kind == G_ROUND { "1" } else { "0" }} $k Bd\n[\n")
+    // In Illustrator's own files the places go down in a straight one and up in a round one.
+    for i in 0..k {
+        let q = g.stops[if g.kind == G_ROUND { i } else { k - 1 - i }]
+        for pre in ["", "%_"] {
+            w.grads.push_str(pre)
+            let c = ai_unit(q.c)
+            let top = if c.0 > c.1 { if c.0 > c.2 { c.0 } else { c.2 } } else { if c.1 > c.2 { c.1 } else { c.2 } }
+            let d = if top > 0.0 { top } else { 1.0 }
+            // Three decimals are a quarter of the smallest step a screen can show, and a smudge has hundreds of these.
+            for v in [(top - c.0) / d, (top - c.1) / d, (top - c.2) / d, 1.0 - top, c.0, c.1, c.2] { put_n(mut w.grads, v) }
+            w.grads.push_str("2 ")
+            put_n(mut w.grads, clampf(q.c.a, 0.0, 1.0).to_f64())
+            w.grads.push_str("6 50 ")
+            put_fine(mut w.grads, q.at.to_f64() * 100.0)
+            w.grads.push_str(if pre.is_empty() { "%_BS\n" } else { "Bs\n" })
+        }
+    }
+    w.grads.push_str("BD\n%AI5_EndGradient\n")
+    me
+}
+/// How a straight or round gradient lies on a shape that covers `r`; and its matrix once more: in a look of its own Illustrator reads that from the path.
+fn AiFile.grad_laid(mut w: AiFile, g: Grad, r: Vec<Vec<P>>) -> (str, str) {
+    let me = w.grad_kept(g)
+    // The matrix lays a gradient of length one on the page. Where it begins and how long it is are told as parts of what it would be
+    // if it just fitted the shape, all seen from the gradient: a straight one from side to side, a round one from the middle.
+    let e = g.b.sub(g.a)
+    let f = if g.kind == G_LINE { e.perp() } else { g.c.sub(g.a) }
+    let det = e.cross(f)
+    if std.f32.abs(det) < 0.000001 { det = 0.000001 }
+    let lo = pt(1.0e9, 1.0e9)
+    let hi = pt(-1.0e9, -1.0e9)
+    for v in r { for p in v {
+        let q = p.sub(g.a)
+        let x = q.cross(f) / det
+        let y = 0.0 - e.cross(q) / det
+        lo = pt(fmin(lo.x, x), fmin(lo.y, y))
+        hi = pt(fmax(hi.x, x), fmax(hi.y, y))
+    } }
+    let fit = if g.kind == G_LINE { hi.x - lo.x } else { hi.dist(lo) / 2.8284271 }
+    if fit < 0.0001 { fit = 0.0001 }
+    // A round one: how far its middle is from that of the shape, in widths and heights of the shape.
+    let mid = lo.mix(hi, 0.5)
+    let from = if g.kind == G_LINE { pt(0.0 - lo.x / fit, 0.0) } else { pt(0.0 - mid.x / fmax(hi.x - lo.x, 0.0001), mid.y / fmax(hi.y - lo.y, 0.0001)) }
+    let how = std.bytes.Bytes.new()
+    how.push_str("Bb\n")
+    if g.kind == G_ROUND { how.push_str("0 0 0 0 Bh\n") }
+    how.push_str("1 ($me) ")
+    for v in [from.x, from.y, 0.0, 1.0 / fit] { put_fine(mut how, v.to_f64()) }
+    let m = std.bytes.Bytes.new()
+    for v in [e.x.to_f64() * w.k, e.y.to_f64() * w.k, f.x.to_f64() * w.k, f.y.to_f64() * w.k] { put_fine(mut m, v) }
+    w.xy(mut m, g.a.x.to_f64(), g.a.y.to_f64())
+    how.push_bytes(m.view_of())
+    // How round it is, for a round one.
+    how.push_str(if g.kind == G_ROUND { "1 Bg\n" } else { "0 Bg\n" })
+    (how.to_str() ?? "", m.to_str() ?? "")
+}
+/// Outlines with a gradient that stays one in Illustrator, also one that turns around a point.
+fn AiFile.put_grad(mut w: AiFile, mut s: AiWay, g: Grad, op: f64, r: Vec<Vec<P>>) {
+    w.shut(mut s)
+    if s.n == 0 { return }
+    if g.kind == G_TURN { return w.put_turning(mut s, g, op, r) }
+    let how = w.grad_laid(g, r).0
+    let n = s.n
+    if n > 1 { w.o.push_str("*u\n") }
+    w.o.push_str("0 O\n")
+    ai_state(mut w.o, 0, op, false)
+    w.o.push_str("1 XR\n")
+    w.o.push_str((s.o.to_str() ?? "").replace("\nf\n", "\n${how}f\n0 BB\n"))
+    if n > 1 { w.o.push_str("*U\n") }
+    s.o.clear()
+    s.n = 0
+    w.turn(AI_CHUNK)
+}
+/// Everything that follows is cut by these outlines, until a Q. Illustrator has them as a clipping path, which can be reshaped.
+fn AiFile.clip_on(mut w: AiFile, mut s: AiWay) {
+    w.shut(mut s)
+    w.o.push_str("q\n1 XR\n")
+    if s.n > 1 { w.o.push_str("*u\n") }
+    w.o.push_str((s.o.to_str() ?? "").replace("\nf\n", "\nh\nW\nn\n"))
+    if s.n > 1 { w.o.push_str("*U\n") }
+    s.o.clear()
+    s.n = 0
+}
+/// Illustrator has no gradient that turns around a point, but it has one along a line. On a ring so wide that it is a full disc that is the same,
+/// with colours that can be changed. The shape cuts it.
+fn AiFile.put_turning(mut w: AiFile, mut s: AiWay, g: Grad, op: f64, r: Vec<Vec<P>>) {
+    let far: f32 = 1.0
+    for v in r { for p in v { far = fmax(far, p.dist(g.a)) } }
+    far = far * 1.01
+    let e = g.b.sub(g.a)
+    let x = (if e.len() > 0.0001 { e.unit() } else { pt(1.0, 0.0) }).mul(far * 0.5)
+    let y = x.perp()
+    if x.cross(y) < 0.0 { y = y.mul(-1.0) }
+    // The first colour begins where the ring does, and the ring goes round the way the hands of a clock do.
+    // Illustrator spreads the colours evenly from node to node only by and large: with this many it is even.
+    let n: u64 = 64
+    let turn = 6.2831853 / n.to_f32()
+    let k = std.f32.tan(turn * 0.25) * 4.0 / 3.0
+    let ring = Path { closed: true }
+    for i in 0..n {
+        let c = std.f32.cos(i.to_f32() * turn)
+        let d = std.f32.sin(i.to_f32() * turn)
+        let p = g.a.add(x.mul(c)).add(y.mul(d))
+        let q = y.mul(c * k).sub(x.mul(d * k))
+        ring.a.push(Anchor { p: p, i: p.sub(q), o: p.add(q) })
+    }
+    w.clip_on(mut s)
+    w.put_pen(AiPen { q: move ring, wide: far.to_f64(), op: op, flat: true, grad: .Some((g.clone(), 1)), name: "Gradient" }, [], [], "")
+    w.o.push_str("Q\n")
+}
+/// What a square or a tone is made of, as outlines and colours. `k` starts as the size of its units; `grey` paints all of it in one.
+fn AiFile.put_ops(mut w: AiFile, b: Vec<u8>, from: f64, dx: f64, dy: f64, col: Option<(f64, f64, f64)>) {
+    let s = AiWay {}
+    let n: Vec<f64> = []
+    let k = from
+    let c = col ?? (0.0, 0.0, 0.0)
+    let i: u64 = 0
+    while true {
+        match next_op(b, mut i, mut n) {
+            0 => break
+            'r' => if n.len() > 2 { c = (n[0], n[1], n[2]) }
+            'e' => if n.len() > 3 { w.box_on(mut s, n[0] * k + dx, n[1] * k + dy, n[2] * k, n[3] * k) }
+            'x' => if n.len() > 0 { k = k * n[0] }
+            'm' => if n.len() > 1 { w.start(mut s, n[0] * k + dx, n[1] * k + dy) }
+            'l' => if n.len() > 1 { w.line_on(mut s, n[0] * k + dx, n[1] * k + dy, false) }
+            'c' => if n.len() > 5 { w.bend_on(mut s, [n[0] * k + dx, n[1] * k + dy, n[2] * k + dx, n[3] * k + dy, n[4] * k + dx, n[5] * k + dy], false) }
+            'h' => w.shut(mut s)
+            'f' => w.put_way(mut s, c, 1.0, false)
+            _ => {}
+        }
+    }
+    w.put_way(mut s, c, 1.0, false)
+}
+/// The tones of a mask, the weakest first, over a whole layer. `less`: what is taken away, dark on light.
+fn AiFile.put_mask_tones(mut w: AiFile, ts: Vec<FlatTile>, tiles: Vec<u64>, less: bool) {
+    let s = AiWay { pre: "%_" }
+    let n: Vec<f64> = []
+    for g in 1..=GREYS {
+        for t in tiles { for z in (if less { ts[t].cuts } else { ts[t].tones }) { if z.0 == g {
+            let b = inflated(z.1)
+            let i: u64 = 0
+            while true {
+                match next_op(b, mut i, mut n) {
+                    0 => break
+                    'm' => if n.len() > 1 { w.start(mut s, n[0] * 0.01, n[1] * 0.01) }
+                    'l' => if n.len() > 1 { w.line_on(mut s, n[0] * 0.01, n[1] * 0.01, false) }
+                    'c' => if n.len() > 5 { w.bend_on(mut s, [n[0] * 0.01, n[1] * 0.01, n[2] * 0.01, n[3] * 0.01, n[4] * 0.01, n[5] * 0.01], false) }
+                    'h' => w.shut(mut s)
+                    _ => {}
+                }
+            }
+        } } }
+        let v = g.to_f64() / GREYS.to_f64()
+        if less { v = 1.0 - v }
+        w.put_way(mut s, (v, v, v), 1.0, false)
+    }
+}
+/// The end of a group that is one whole before anything is done with it.
+fn AiFile.end_group(mut w: AiFile, name: str) {
+    w.o.push_str("U\n")
+    put_name(mut w.o, name)
+    w.o.push_str("0 1 1 0 0 Xy\n0 0 Xd\n6 () XW\n")
+}
+/// The end of a group that changes nothing about how it looks.
+fn AiFile.name_group(mut w: AiFile, name: str) {
+    w.o.push_str("U\n")
+    put_name(mut w.o, name)
+    w.o.push_str("9 () XW\n")
+}
+/// Between these two lies what a group is seen through: light shows, dark hides.
+fn AiFile.mask_open(mut w: AiFile) { w.mask_open_as(true) }
+/// The same, and whether nothing shows outside it.
+fn AiFile.mask_open_as(mut w: AiFile, clips: bool) {
+    w.o.push_str("U\n%_/ArtDictionary :\n%_/Mask :\n%_0 /Bool (Inverted) ,\n")
+    w.o.push_str(if clips { "%_1" } else { "%_0" })
+    w.o.push_str(" /Bool (Clipping) ,\n%_0 /Bool (Disabled) ,\n%_X=\n%_0 Ae\n%_u\n")
+}
+fn AiFile.mask_shut(mut w: AiFile, name: str) { w.mask_shut_as(name, 0) }
+/// The same for a group that blends with what lies below it: what is in it is closed off from that, so the group has to do it.
+fn AiFile.mask_shut_as(mut w: AiFile, name: str, blend: u64) {
+    w.o.push_str("%_U\n%_9 () XW\n%_X+\n%_ (Art) ,\n%_1 /Bool (Linked) ,\n%_; (AI9_Mask) ,\n%_/XMLUID : (${ai_name(name)}) ; (AI10_ArtUID) ,\n%_;\n%_\n${AI_BLENDS[if blend < 13 { blend } else { 0 }]} 1 1 0 0 Xy\n0 0 Xd\n6 () XW\n")
+}
+
+// ---- Lines
+/// How wide a stroke is along its way: where, as a part of its length, and the width there. Only as many as it takes to follow it.
+pub fn width_stops(q: Path, b: Brush) -> Vec<(f32, f32)> {
+    let r = spine(flatten(q, clampf(b.size * 0.001, 0.0005, 0.012), 6), b, q.closed)
+    let n = r.len()
+    if n < 2 { return [] }
+    let len = r[n - 1].s
+    if len < 0.01 { return [] }
+    let keep: Vec<bool> = Vec.filled(n, false)
+    keep[0] = true
+    keep[n - 1] = true
+    let near = fmax(b.size * 0.006, 0.03)
+    let todo: Vec<(u64, u64)> = [(0, n - 1)]
+    while (try todo.pop()).ok() is .Some(z) {
+        if z.1 < z.0 + 2 { continue }
+        let worst: f32 = near
+        let at: u64 = 0
+        for i in z.0 + 1..z.1 {
+            let t = (r[i].s - r[z.0].s) / fmax(r[z.1].s - r[z.0].s, 0.0001)
+            let e = std.f32.abs(mixf(r[z.0].h, r[z.1].h, t) - r[i].h) * 2.0
+            if e > worst {
+                worst = e
+                at = i
+            }
+        }
+        if at == 0 { continue }
+        keep[at] = true
+        todo.push((z.0, at))
+        todo.push((at, z.1))
+    }
+    let v: Vec<(f32, f32)> = []
+    for i in 0..n { if keep[i] {
+        let t = r[i].s / len
+        if v.len() > 0 && t <= v[v.len() - 1].0 { continue }
+        v.push((if i == n - 1 { 1.0 } else { t }, r[i].h * 2.0))
+    } }
+    v
+}
+fn put_reals(mut o: std.bytes.Bytes, v: [f32], name: str) {
+    o.push_str("/Array :\n")
+    for x in v {
+        put_fine(mut o, x.to_f64())
+        o.push_str("/Real ,\n")
+    }
+    o.push_str("; ($name) ,\n")
+}
+/// One stroke that Illustrator can go on with: the line itself with its nodes, and its width as the Width tool knows it.
+fn AiFile.put_line(mut w: AiFile, q: Path, b: Brush, c: Col, name: str) {
+    let v = width_stops(q, b)
+    let u = ai_unit(c)
+    let op = clampf(c.a * b.opacity, 0.0, 1.0).to_f64()
+    let flat = b.round < 0.6
+    if v.len() < 2 {
+        // A dot.
+        let s = AiWay {}
+        for z in solid_paths(Shape { paths: [q.clone()], brush: b }) { w.path_on(mut s, z) }
+        w.put_way(mut s, u, op, true)
+        put_name(mut w.o, name)
+        return
+    }
+    let hi: f32 = 0.0
+    let lo: f32 = 1.0e9
+    for z in v {
+        hi = fmax(hi, z.1)
+        lo = fmin(lo, z.1)
+    }
+    let wide = hi.to_f64() * w.k
+    let cap = if flat { "0 J 0 j " } else { "1 J 1 j " }
+    let s = AiWay {}
+    if hi - lo <= hi * 0.015 {
+        w.o.push_str("0 R\n")
+        ai_col(mut w.o, u.0, u.1, u.2, true)
+        ai_state(mut w.o, 0, op, false)
+        w.o.push_str(cap)
+        put_n(mut w.o, wide)
+        w.o.push_str("w 10 M []0 d\n0 XR\n")
+        w.path_on(mut s, q)
+        w.o.push_bytes(s.o.view_of())
+        w.o.push_str(if q.closed { "s\n" } else { "S\n" })
+        put_name(mut w.o, name)
+        w.turn(AI_CHUNK)
+        return
+    }
+    w.n += 1
+    let me = "Drawslop ${w.n}"
+    // Its look, with the widths, for when it is changed.
+    let t = std.mem.replace(mut w.styles, std.bytes.Bytes.new())
+    t.push_str("/KnownStyle :\n($me) /Name ,\n/ActiveStyle :\n/CompoundFilter :\n(Chain Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/CompoundFilter :\n(Stack Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/BasicFilter :\n(Stroke Style Filter) 0 0 /Filter ,\n1 /Visible ,\n2 /FillOrStroke ,\n/Dictionary : /NotRecorded ,\n/StrokeStyle : 0 R\n")
+    ai_col(mut t, u.0, u.1, u.2, true)
+    ai_state(mut t, 0, 1.0, false)
+    t.push_str(cap)
+    put_n(mut t, wide)
+    t.push_str("w 10 M []0 d\n0 XR\n1 0 Xd\n/Def ; \n (StrokeStyle) ,\n/Dictionary : /NotRecorded ,\n")
+    let at: Vec<f32> = []
+    let ws: Vec<f32> = []
+    for z in v {
+        at.push(z.0)
+        ws.push(z.1 / hi)
+    }
+    put_reals(mut t, at, "BSVariableWidthTValuesArray")
+    put_reals(mut t, ws, "BSCenteredWidthsArray")
+    t.push_str("2 /Int (BSWidthSource) ,\n1 /Int (BSAdvStrokeDictionaryVersion) ,\n; (kAIBeautifulStrokesParamsDictKey) ,\n; /Dict ;\n /Part ,\n/BasicFilter :\n(Conduit Filter) 0 0 /Filter ,\n1 /Visible ,\n;\n /Part ,\n/BasicFilter :\n(Fill Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n/FillStyle : 0 1 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d\n0 XR\n0 0 Xd\n/Def ; \n (FillStyle) ,\n0 /Bool (UseEvenOdd) ,\n; /Dict ;\n /Part ,\n;\n /Part ,\n/BasicFilter :\n(Blend Style Filter) 0 0 /Filter ,\n1 /Visible ,\n/Dictionary : /NotRecorded ,\n/BlendStyle : ")
+    ai_state(mut t, 0, op, false)
+    t.push_str("0 J 0 j 1 w 10 M []0 d\n0 XR\n/Def ; \n (BlendStyle) ,\n; /Dict ;\n /Part ,\n;\n\n/Execution ;\n /Def ;\n")
+    w.styles = move t
+    // How it looks now, exactly as here; then the line it is made from.
+    w.o.push_str("u\n")
+    for z in solid_paths(Shape { paths: [q.clone()], brush: b }) { w.path_on(mut s, z) }
+    w.put_way(mut s, u, 1.0, true)
+    w.o.push_str("U\n")
+    ai_state(mut w.o, 0, op, false)
+    w.o.push_str("1 w\n0 0 Xd\n6 () XW\n")
+    let l = AiWay { pre: "%_" }
+    w.path_on(mut l, q)
+    w.o.push_bytes(l.o.view_of())
+    w.o.push_str(if q.closed { "%_n\n" } else { "%_N\n" })
+    w.o.push_str("1 ($me) XW\n")
+    put_name(mut w.o, name)
+    w.turn(AI_CHUNK)
+}
+/// The brush of a stroke as Illustrator can follow it: a plain ribbon, or a crisp round tip. .None when only its outline is left.
+fn live_brush(s: Shape) -> Option<Brush> {
+    if s.brush.mode == MODE_RIBBON { return .Some(s.brush) }
+    if s.brush.mode != MODE_DAB || s.brush.dab.main.round < 0.99 { return .None }
+    .Some(Brush { size: s.brush.size * s.brush.dab.main.size, min_size: s.brush.min_size, smooth: s.brush.smooth, opacity: s.brush.opacity })
+}
+fn AiFile.put_shape_of(mut w: AiFile, s: Shape, name: str) {
+    if s.wipe { return }
+    let way = AiWay {}
+    if !s.tex.is_empty() {
+        for r in stamp_rings(s) { w.path_on(mut way, poly_path(r)) }
+        w.put_way(mut way, ai_unit(s.fc), s.fc.a.to_f64(), true)
+        return put_name(mut w.o, name)
+    }
+    if s.fill {
+        for q in s.paths { w.path_on(mut way, Path { closed: true, ..q.clone() }) }
+        w.put_way(mut way, ai_unit(s.fc), s.fc.a.to_f64(), true)
+        put_name(mut w.o, if s.stroke { "$name fill" } else { name })
+    }
+    if !s.stroke { return }
+    if live_brush(s) is .Some(b) { for q in s.paths { w.put_line(q, b, s.sc, name) } } else {
+        for q in solid_shape(s).paths { w.path_on(mut way, q) }
+        w.put_way(mut way, ai_unit(s.sc), s.sc.a.to_f64(), true)
+        put_name(mut w.o, name)
+    }
+}
+
+// ---- Names
+/// What brushes have in common that were only made larger, lighter or smoother.
+fn bare_brush(b: Brush) -> str { std.json.encode(Brush { size: 1.0, opacity: 1.0, smooth: 0.0, stab: 0.0, ..b }) }
+struct BrushNames { keys: Vec<str> = [], rough: Vec<(u64, u64, u64, u64)> = [], names: Vec<str> = [] }
+@inline fn rough_brush(b: Brush) -> (u64, u64, u64, u64) { (b.mode, if b.mode == MODE_DAB { b.dab.main.tip } else { b.tip }, if b.mode == MODE_DAB { b.dab.main.grain } else { b.look.mat }, b.dab.tool) }
+fn App.brush_names(a: App) -> BrushNames {
+    let v = BrushNames {}
+    for p in a.presets {
+        v.keys.push(bare_brush(p.b))
+        v.rough.push(rough_brush(p.b))
+        v.names.push(if p.group < 5 { kit_shown(p.name) } else { p.name.clone() })
+    }
+    v
+}
+/// The name of the brush a shape was painted with, or of the brush most like it.
+fn BrushNames.of(v: BrushNames, s: Shape) -> str {
+    if !s.tex.is_empty() { return "Texture" }
+    if !s.stroke { return "Shapes" }
+    let k = bare_brush(s.brush)
+    for i in 0..v.keys.len() { if v.keys[i] == k { return v.names[i].clone() } }
+    let q = rough_brush(s.brush)
+    for i in 0..v.rough.len() { if v.rough[i].0 == q.0 && v.rough[i].1 == q.1 && v.rough[i].2 == q.2 && v.rough[i].3 == q.3 { return v.names[i].clone() } }
+    match s.brush.mode {
+        5 => "Watercolour"
+        7 => "Oil"
+        _ => "Brush"
+    }
+}
+
+/// The whole drawing in Illustrator's words, packed in pieces. `svg` is what the vector export wrote, with its squares by number in `ts`.
+pub fn App.ai_blocks(a: App, svg: Vec<u8>, ts: Vec<FlatTile>, j: SvgJob, pw: f32, ph: f32) -> Vec<Vec<u8>> {
+    let b = svg
+    let w = AiFile {}
+    let fit = fmin(pw / j.w, ph / j.h).to_f64()
+    w.k = fit
+    w.x = j.x.to_f64() - (pw.to_f64() / fit - j.w.to_f64()) * 0.5
+    w.top = (ph.to_f64() + j.h.to_f64() * fit) * 0.5 + j.y.to_f64() * fit
+    let known = a.brush_names()
+    let names: Map<u64, str> = Map.new()
+    let i: u64 = 0
+    let depth: u64 = 0
+    let tiles: Vec<u64> = []
+    // Clean shapes of the layer, when they are seen through a mask; what they are cut by; and those of a layer that has no paint.
+    let base: Vec<u64> = []
+    let clip: Vec<u64> = []
+    let plain: Vec<u64> = []
+    let into: u64 = 0
+    let l: u64 = 0
+    let state = (0u64, 1.0f64)
+    while i < b.len() {
+        if b[i] != '<' {
+            i += 1
+            continue
+        }
+        let e = i
+        while e < b.len() && b[e] != '>' { e += 1 }
+        let t = b[i + 1]
+        if t == 'r' && depth == 0 { if pdf_attr(b, i, e, "fill") is .Some(q) {
+            ai_layer(mut w.o, "Paper", true, false)
+            let s = AiWay {}
+            w.box_on(mut s, j.x.to_f64(), j.y.to_f64(), j.w.to_f64(), j.h.to_f64())
+            let c = [0.0f64, 0.0, 0.0]
+            for k in 0..3u64 { c[k] = (hex_digit(b[q.0 + 1 + k * 2]) * 16 + hex_digit(b[q.0 + 2 + k * 2])).to_f64() / 255.0 }
+            w.put_way(mut s, (c[0], c[1], c[2]), 1.0, false)
+            ai_layer_end(mut w.o, 0, 1.0, false)
+        } }
+        if t == 'g' {
+            if depth == 0 {
+                if finds(b, i, e, "Layer-") is .Some(q) {
+                    let z = q + 6
+                    l = next_num(b, mut z, e).to_u64() - 1
+                    state = (blend_in(b, i, e), pdf_num(b, i, e, "opacity", 1.0))
+                }
+            } else { into = if finds(b, i, e, "\"Clip\"") is .Some(_) { 1 } else { 2 } }
+            depth += 1
+        }
+        if t == 'l' {
+            let n = pdf_num(b, i, e, "n", 0.0).to_u64()
+            match into {
+                1 => clip.push(n)
+                2 => base.push(n)
+                _ => plain.push(n)
+            }
+            if !names.contains(n) { names.insert(n, known.of(a.pool[n].sh)) }
+        }
+        if t == 'f' { tiles.push(pdf_num(b, i, e, "n", 0.0).to_u64()) }
+        if t == '/' && b[i + 2] == 'g' && depth > 0 {
+            depth -= 1
+            into = 0
+            if depth == 0 {
+                ai_layer(mut w.o, a.doc.layers[l].name, a.doc.layers[l].visible, a.doc.layers[l].locked)
+                w.put_brushes(a, plain, names)
+                if base.len() > 0 {
+                    let cut = false
+                    for n in tiles { if ts[n].cuts.len() > 0 { cut = true } }
+                    if cut || clip.len() > 0 {
+                        w.o.push_str("u\n")
+                        w.put_brushes(a, base, names)
+                        w.mask_open()
+                        let s = AiWay { pre: "%_" }
+                        if clip.len() > 0 {
+                            for n in clip {
+                                for q in solid_mask(a.pool[n].sh) { w.path_on(mut s, q) }
+                                w.put_way(mut s, (1.0, 1.0, 1.0), 1.0, true)
+                            }
+                        } else {
+                            // Nothing is cut at first, also not where a shape may be pulled to later.
+                            w.box_on(mut s, a.doc.x.to_f64() - 2000.0, a.doc.y.to_f64() - 2000.0, a.doc.w.to_f64() + 4000.0, a.doc.h.to_f64() + 4000.0)
+                            w.put_way(mut s, (1.0, 1.0, 1.0), 1.0, false)
+                            w.put_mask_tones(ts, tiles, true)
+                        }
+                        w.mask_shut("Lines and shapes")
+                    } else { w.put_brushes(a, base, names) }
+                }
+                let some = false
+                for n in tiles { if ts[n].tones.len() > 0 && ts[n].tint.len() > 0 { some = true } }
+                if some {
+                    w.o.push_str("u\n")
+                    for n in tiles { if ts[n].tint.len() > 0 {
+                        w.o.push_str("u\n")
+                        w.put_ops(inflated(ts[n].tint), 1.0, 0.0, 0.0, .None)
+                        w.o.push_str("U\n9 () XW\n")
+                    } }
+                    w.mask_open()
+                    w.put_mask_tones(ts, tiles, false)
+                    w.mask_shut(a.paint_name(l, base, known))
+                }
+                ai_layer_end(mut w.o, state.0, state.1, false)
+                plain.clear()
+                base.clear()
+                clip.clear()
+                tiles.clear()
+            }
+        }
+        i = e + 1
+    }
+    if j.pap.tones.len() > 0 {
+        ai_layer(mut w.o, "Paper on top", true, true)
+        w.o.push_str("u\n")
+        // Cut off at the edge of the page.
+        let s = AiWay {}
+        w.start(mut s, j.x.to_f64(), j.y.to_f64())
+        w.line_on(mut s, (j.x + j.w).to_f64(), j.y.to_f64(), false)
+        w.line_on(mut s, (j.x + j.w).to_f64(), (j.y + j.h).to_f64(), false)
+        w.line_on(mut s, j.x.to_f64(), (j.y + j.h).to_f64(), false)
+        w.line_on(mut s, j.x.to_f64(), j.y.to_f64(), false)
+        w.o.push_str("q\n")
+        w.o.push_bytes(s.o.view_of())
+        w.o.push_str("h\nW\nn\n")
+        let r = sheet_rim(j.pap.wide).to_f64()
+        for p in sheets_over(j.pap.wide, j.x, j.y, j.w, j.h) {
+            w.o.push_str("u\n")
+            let c = ai_unit(j.pap.tones[0].c.part())
+            let s = AiWay {}
+            w.box_on(mut s, p.x.to_f64() - r, p.y.to_f64() - r, j.pap.wide.to_f64() + r * 2.0, j.pap.wide.to_f64() + r * 2.0)
+            w.put_way(mut s, c, 1.0, false)
+            for t in j.pap.tones { if t.d.len() > 0 { w.put_ops(inflated(t.d), 0.01, p.x.to_f64(), p.y.to_f64(), .Some(ai_unit(t.c.part()))) } }
+            w.o.push_str("U\n9 () XW\n")
+        }
+        w.o.push_str("Q\n")
+        w.end_group("Paper")
+        ai_layer_end(mut w.o, 1, 1.0, false)
+    }
+    w.finish(pw, ph)
+}
+/// The end of the file, and its head, which has to know every brush and look that is used.
+fn AiFile.finish(mut w: AiFile, pw: f32, ph: f32) -> Vec<Vec<u8>> {
+    w.o.push_str("%%PageTrailer\ngsave annotatepage grestore showpage\n%%Trailer\n%%EOF\n")
+    w.turn(0)
+    let head = std.bytes.Bytes.new()
+    head.push_bytes(ai_card(pw, ph))
+    // Only for the tests: a file that had to be put right says so.
+    if w.mended > 0 { head.push_str("%%Mended: ${w.mended}\n") }
+    // And how many strokes are not in it because nothing of them can be seen.
+    if w.unseen > 0 { head.push_str("%%Unseen: ${w.unseen}\n") }
+    // And how many are as strong as their brush was guessed to be.
+    if w.guessed > 0 { head.push_str("%%Guessed: ${w.guessed}\n") }
+    head.push_str("%%BeginProlog\n%%EndProlog\n%%BeginSetup\n")
+    // Before the looks: those of smudges have gradients in them.
+    if w.grads_n > 0 {
+        head.push_u64(w.grads_n)
+        head.push_str(" Bn\n")
+        head.push_bytes(w.grads.view_of())
+    }
+    for q in [w.pats.view_of(), w.plugs.view_of()] { if q.len() > 0 {
+        head.push_str("%AI5_Begin_NonPrinting\nNp\n")
+        head.push_bytes(q)
+        head.push_str("%AI5_End_NonPrinting--\n")
+    } }
+    head.push_str("%AI5_Begin_NonPrinting\nNp\n%AI9_BeginArtStyles\n")
+    head.push_bytes(w.styles.view_of())
+    head.push_str("/KnownStyle :\n([Default]) /Name ,\n/SimpleStyle :\n0 O\n0 0 0 0 1 1 1 Xa\n0 R\n0 0 0 1 0 0 0 XA\n0 1 0 0 0 Xy\n0 J 0 j 1 w 10 M []0 d\n0 XR\n1 1 Xd\n/Paint ;\n /Def ;\n%AI9_EndArtStyles\n%AI5_End_NonPrinting--\n")
+    head.push_str("%AI9_BeginDocumentData\n%_/Document :\n%_/Dictionary :\n%_/Array :\n%_/Dictionary :\n%_")
+    put_n(mut head, pw.to_f64())
+    head.push_str("0 /RealPointRelToROrigin\n%_ (PositionPoint2) ,\n%_1 /Real (PAR) ,\n%_0 ")
+    put_n(mut head, ph.to_f64())
+    head.push_str("/RealPointRelToROrigin\n%_ (PositionPoint1) ,\n%_(Canvas) /UnicodeString (Name) ,\n%_; ,\n%_; (ArtboardArray) ,\n%_0 /Int (CropAreaActive) ,\n%_; /Recorded ,\n%_;\n%AI9_EndDocumentData\n%%EndSetup\n")
+    let out: Vec<Vec<u8>> = [if w.later { std.bytes.Bytes.into_vec(move head) } else { std.compress.deflate.deflate_zlib(std.bytes.Bytes.into_vec(move head)) }]
+    let done = std.mem.replace(mut w.done, [])
+    for i in 0..done.len() { out.push(std.mem.replace(mut done[i], [])) }
+    out
+}
+fn Col.part(c: Col) -> Col { Col { r: c.r / 255.0, g: c.g / 255.0, b: c.b / 255.0, a: 1.0 } }
+/// Everything a shape covers, as outlines.
+fn solid_mask(s: Shape) -> Vec<Path> {
+    let v: Vec<Path> = []
+    let q = solid_shape(s)
+    if q.fill { for p in q.paths { v.push(p.clone()) } }
+    if q.stroke { for p in solid_paths(q) { v.push(p.clone()) } }
+    v
+}
+fn ai_layer(mut o: std.bytes.Bytes, name: str, shown: bool, locked: bool) { o.push_str("%AI5_BeginLayer\n${if shown { "1" } else { "0" }} 1 ${if locked { "0" } else { "1" }} 1 0 0 1 0 79 128 255 0 50 0 Lb\n(${ai_text_of(name)}) Ln\n0 AE\n0 A\n0 Xw\n0 Ae\n") }
+/// alone: strokes in it blend with each other, not with the layers below, as in the app.
+fn ai_layer_end(mut o: std.bytes.Bytes, blend: u64, op: f64, alone: bool) {
+    if blend > 0 || op < 0.9985 || alone {
+        o.push_u64(AI_BLENDS[if blend < 13 { blend } else { 0 }])
+        o.push_byte(' ')
+        put_fine(mut o, op)
+        o.push_str(if alone { "1 2 0 Xy\n0 0 Xd\n7 () XW\n" } else { "0 2 0 Xy\n0 0 Xd\n7 () XW\n" })
+    }
+    o.push_str("LB\n%AI5_EndLayer--\n")
+}
+/// Groups of the drawing are real groups with their names.
+fn AiFile.put_brushes(mut w: AiFile, a: App, ids: Vec<u64>, names: Map<u64, str>) {
+    let i: u64 = 0
+    while i < ids.len() {
+        let l = a.layer_of(ids[i]) ?? 0
+        let g = a.doc.layers[l].group_with(ids[i])
+        let run: Vec<u64> = []
+        while i < ids.len() && a.doc.layers[l].group_with(ids[i]) == g {
+            run.push(ids[i])
+            i += 1
+        }
+        if g.is_some() { w.o.push_str("u\n") }
+        w.put_runs(a, run, names)
+        if g is .Some(n) { w.name_group(a.doc.layers[l].groups[n].name) }
+    }
+}
+/// Strokes one after another with the same brush form a group with its name.
+fn AiFile.put_runs(mut w: AiFile, a: App, ids: Vec<u64>, names: Map<u64, str>) {
+    let i: u64 = 0
+    while i < ids.len() {
+        let name = names.lookup(ids[i]) ?? ""
+        w.o.push_str("u\n")
+        while i < ids.len() && (names.lookup(ids[i]) ?? "") == name {
+            w.put_shape_of(a.pool[ids[i]].sh, name)
+            i += 1
+        }
+        w.o.push_str("U\n")
+        put_name(mut w.o, name)
+        w.o.push_str("9 () XW\n")
+    }
+}
+/// "Painted: " and the first brushes that went into a painted layer.
+fn App.paint_name(a: App, l: u64, base: Vec<u64>, known: BrushNames) -> str {
+    let v: Vec<str> = []
+    for i in a.doc.layers[l].items {
+        if base.contains(i) || v.len() > 3 { continue }
+        let s = known.of(a.pool[i].sh)
+        if !v.contains(s) { v.push(s) }
+    }
+    let more = v.len() > 3
+    v.truncate(3)
+    if v.len() == 0 { "Painted" } else { "Painted ${std.text.join(v, ", ")}${if more { " and more" } else { "" }}" }
+}

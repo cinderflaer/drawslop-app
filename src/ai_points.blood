@@ -1,0 +1,82 @@
+/// No brush of the file has more points than Illustrator takes. Tips of hundreds of specks can not be traced in fewer: every speck needs a few by itself.
+namespace drawslop
+
+/// Illustrator went down on brushes much heavier than 4000.
+const ART_POINTS: u64 = 3900
+/// A speck in so few points, and never one in fewer.
+const SPECK_POINTS: u64 = 5
+const SPECK_LEAST: u64 = 3
+/// An outline as a plain ring of `n` places, evenly along it and just as large. Its own when that is no fewer.
+fn as_speck(q: Path, n: u64) -> Path {
+    if q.a.len() <= n || n < 3 { return q.clone() }
+    let r: Vec<P> = []
+    for i in 0..q.a.len() {
+        let a = q.a[i]
+        let b = q.a[(i + 1) % q.a.len()]
+        let m: u64 = if a.o.dist(a.p) + b.i.dist(b.p) > 0.0001 { 4 } else { 1 }
+        for t in 0..m { r.push(cubic(a.p, a.o, b.i, b.p, t.to_f32() / m.to_f32())) }
+    }
+    let was = area(r)
+    let all: f32 = 0.0
+    for i in 0..r.len() { all += r[i].dist(r[(i + 1) % r.len()]) }
+    if all <= 0.0 { return q.clone() }
+    let o: Vec<P> = []
+    let mid = P {}
+    let gone: f32 = 0.0
+    for i in 0..r.len() {
+        let b = r[(i + 1) % r.len()]
+        let g = r[i].dist(b)
+        while o.len() < n && all * o.len().to_f32() / n.to_f32() <= gone + g {
+            let t = if g > 0.0 { clampf((all * o.len().to_f32() / n.to_f32() - gone) / g, 0.0, 1.0) } else { 0.0 }
+            let p = r[i].add(b.sub(r[i]).mul(t))
+            o.push(p)
+            mid = mid.add(p.mul(1.0 / n.to_f32()))
+        }
+        gone += g
+    }
+    if o.len() < n { return q.clone() }
+    // As much paint as before. A long thin one that fell flat stays what it was.
+    let k = std.f32.sqrt(std.f32.abs(was) / fmax(std.f32.abs(area(o)), 0.0000001))
+    if k > 1.6 || (was > 0.0) != (area(o) > 0.0) { return q.clone() }
+    for p in mut o { p = mid.add(p.sub(mid).mul(k)) }
+    poly_path(o)
+}
+/// What takes less than this part of the paint is a speck. Nothing larger is touched: a brush without its shape is worse than a heavy one.
+const SPECK_PART: f32 = 0.02
+/// Artwork with no more than `most` points: the smallest specks get the fewest, and if that does not do it the very smallest go. As it is when it has no more.
+fn held_to(v: Vec<AiBit>, most: u64) -> Vec<AiBit> {
+    let n = anchors_of(v)
+    if n <= most { return v.clone() }
+    let o = v.clone()
+    let small: Vec<(f32, u64, u64)> = []
+    for i in 0..v.len() { for j in 0..v[i].q.len() {
+        let r: Vec<P> = []
+        for a in v[i].q[j].a { r.push(a.p) }
+        small.push((std.f32.abs(area(r)), i, j))
+    } }
+    let all: f32 = 0.0
+    for e in small { all += e.0 }
+    let specks: Vec<(f32, u64, u64)> = []
+    for e in small { if e.0 < all * SPECK_PART { specks.push(e) } }
+    specks.sort_by { p, q => if p.0 < q.0 { Ordering.Less } else { if p.0 > q.0 { Ordering.Greater } else { Ordering.Equal } } }
+    for few in [SPECK_POINTS, SPECK_LEAST] { for e in specks {
+        if n <= most { return o }
+        let was = o[e.1].q[e.2].a.len()
+        let z = as_speck(o[e.1].q[e.2], few)
+        n = n + z.a.len() - was
+        o[e.1].q[e.2] = move z
+    } }
+    // Still too many: those nobody sees go.
+    for e in specks {
+        if n <= most { break }
+        n -= o[e.1].q[e.2].a.len()
+        o[e.1].q[e.2].a = []
+    }
+    let out: Vec<AiBit> = []
+    for b in o {
+        let q: Vec<Path> = []
+        for z in b.q { if z.a.len() > 0 { q.push(z.clone()) } }
+        if q.len() > 0 { out.push(AiBit { q: move q, op: b.op, c: b.c }) }
+    }
+    out
+}

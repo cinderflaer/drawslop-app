@@ -1,0 +1,71 @@
+namespace drawslop
+
+test "shifting a layer there and back changes nothing, and a held arrow is one undo" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = two_layers()
+        a.sel.clear()
+        for i in 0..3u64 { a.shift_layer(pt(1.0, 0.0), i > 0) }
+        assert a.undo.len() == 1
+        assert std.f32.abs(a.pool[a.doc.layers[0].items[0]].sh.paths[0].a[0].p.x - 13.0) < 0.001
+        for i in 0..3u64 { a.shift_layer(pt(-1.0, 0.0), i > 0) }
+        assert std.f32.abs(a.pool[a.doc.layers[0].items[0]].sh.paths[0].a[0].p.x - 10.0) < 0.001
+        a.do_undo()
+        a.do_undo()
+        assert a.doc.layers[0].items.len() == 2 && a.pool[a.doc.layers[0].items[0]].sh.paths[0].a[0].p.x == 10.0
+    }
+}
+test "holding the eye shows one layer, holding it again shows all" {
+    provide { Host, std.sys.Host } {
+        let a = two_layers()
+        a.solo(1)
+        assert !a.doc.layers[0].visible && a.doc.layers[1].visible
+        a.solo(1)
+        assert a.doc.layers[0].visible && a.doc.layers[1].visible
+    }
+}
+test "the circle erases with the brush in hand and gives it back" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        let a = sheet()
+        a.build_ui()
+        a.brush = Brush { size: 40.0, mode: MODE_DAB, dab: Dab { p_grain: 0.4, main: Tip { grain: 3, spacing: 0.2 } } }
+        a.tool = .Brush
+        a.circ_tool = .Brush
+        a.circ_lock = true
+        a.erase_how = 3
+        a.sync_circle()
+        let at = a.screen(pt(400.0, 400.0))
+        let _ = a.add(Shape { paths: [Path { a: [corner_at(pt(300.0, 400.0)), corner_at(pt(600.0, 400.0))] }] })
+        let _ = a.event(Ev { kind: 1, dev: 1, id: 7, x: at.x, y: at.y, p: 0.5 })
+        for i in 1..12u64 { let _ = a.event(Ev { kind: 2, dev: 1, id: 7, x: at.x + i.to_f32() * 6.0, y: at.y, p: 0.5, t: i.to_u32() * 8 }) }
+        let _ = a.event(Ev { kind: 3, dev: 1, id: 7, x: at.x + 70.0, y: at.y, t: 100 })
+        let l = a.doc.layers[a.cur].items
+        assert l.len() == 2
+        let b = a.pool[l[1]].sh.brush
+        assert b.dab.tool == 3 && b.dab.main.grain == 3 && b.size == 40.0 && b.dab.p_grain == 0.4
+        assert a.brush.dab.tool == 0 && a.brush.dab.main.grain == 3
+    }
+}
+test "every kind of brush can erase, keeps its shape, and comes back as it was" {
+    provide { Host, std.sys.Host, std.tasks.PoolTasks } {
+        for mode in [MODE_RIBBON, MODE_STAMP, MODE_WATER, MODE_OIL, MODE_DAB] {
+            let a = sheet()
+            a.build_ui()
+            a.brush = Brush { size: 40.0, mode: mode, spacing: 0.9, dab: Dab { tool: 2 } }
+            a.tool = .Brush
+            a.circ_tool = .Brush
+            a.circ_lock = true
+            a.erase_how = 3
+            a.sync_circle()
+            let at = a.screen(pt(400.0, 400.0))
+            let _ = a.add(Shape { paths: [Path { a: [corner_at(pt(300.0, 400.0)), corner_at(pt(600.0, 400.0))] }] })
+            let _ = a.event(Ev { kind: 1, dev: 1, id: 7, x: at.x, y: at.y, p: 0.5 })
+            for i in 1..12u64 { let _ = a.event(Ev { kind: 2, dev: 1, id: 7, x: at.x + i.to_f32() * 6.0, y: at.y, p: 0.5, t: i.to_u32() * 8 }) }
+            let _ = a.event(Ev { kind: 3, dev: 1, id: 7, x: at.x + 70.0, y: at.y, t: 100 })
+            let l = a.doc.layers[a.cur].items
+            assert l.len() == 2
+            let s = a.pool[l[1]].sh.clone()
+            assert erases(s) && s.wipe == (mode != MODE_DAB) && s.brush.size == 40.0
+            assert a.brush.mode == mode && a.brush.dab.tool == 2 && !a.lent
+        }
+    }
+}

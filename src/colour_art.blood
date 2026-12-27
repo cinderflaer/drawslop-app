@@ -1,0 +1,245 @@
+/// Brushes that keep the colours of the artwork they were made from: stretched, repeated between two ends, or scattered.
+namespace drawslop
+
+/// The shapes of some artwork, each with its colour, back to front.
+pub struct Paintbit { rs: Vec<Vec<P>> = [], c: Col = Col {} }
+pub fn paintbits(v: Vec<Shape>, tol: f32) -> Vec<Paintbit> {
+    let out: Vec<Paintbit> = []
+    for s in v {
+        if s.wipe { continue }
+        if !s.tex.is_empty() { out.push(Paintbit { rs: combine(stamp_rings(s), [], .Unite), c: s.fc }) } else { if s.fill { out.push(Paintbit { rs: combine(rings(s, tol), [], .Unite), c: s.fc }) } }
+        if s.stroke { out.push(Paintbit { rs: solid_stroke(s), c: s.sc.fade(s.brush.opacity) }) }
+    }
+    out
+}
+/// Only the colours of those, in the same order: known at once, while the outlines of a painting can take a second.
+fn only_colours(v: Vec<Shape>) -> Vec<Paintbit> {
+    let out: Vec<Paintbit> = []
+    for s in v {
+        if s.wipe { continue }
+        if !s.tex.is_empty() || s.fill { out.push(Paintbit { c: s.fc }) }
+        if s.stroke { out.push(Paintbit { c: s.sc.fade(s.brush.opacity) }) }
+    }
+    out
+}
+/// Whether artwork has more than one colour. Lighter and darker of one ink is what a plain brush does already.
+pub fn many_colours(v: Vec<Paintbit>) -> bool {
+    for i in 1..v.len() {
+        let a = v[0].c
+        let b = v[i].c
+        if std.f32.abs(a.r - b.r) + std.f32.abs(a.g - b.g) + std.f32.abs(a.b - b.b) > 0.08 { return true }
+    }
+    false
+}
+fn thin_ring(r: [P], tol: f32) -> Vec<P> {
+    let o: Vec<P> = []
+    for i in 0..r.len() {
+        let m = o.len()
+        if m > 0 && r[i].dist(o[m - 1]) < tol * 2.0 { continue }
+        if m > 1 && i + 1 < r.len() && seg_dist(r[i], o[m - 1], r[i + 1]) < tol && r[i].dist(o[m - 1]) < tol * 60.0 { continue }
+        o.push(r[i])
+    }
+    o
+}
+fn crosses(a: P, b: P, c: P, d: P) -> bool {
+    let s = b.sub(a)
+    let e = d.sub(c)
+    (s.cross(c.sub(a)) > 0.0) != (s.cross(d.sub(a)) > 0.0) && (e.cross(a.sub(c)) > 0.0) != (e.cross(b.sub(c)) > 0.0)
+}
+/// Outer rings with the holes that lie in them, cut open so that each is one ring again: triangles need that.
+pub fn opened(rs: Vec<Vec<P>>) -> Vec<Vec<P>> {
+    let deep: Vec<u64> = []
+    for i in 0..rs.len() {
+        let n: u64 = 0
+        for j in 0..rs.len() { if i != j && rs[i].len() > 1 && inside(rs[j], rs[i][0].mix(rs[i][1], 0.5)) { n += 1 } }
+        deep.push(n)
+    }
+    let out: Vec<Vec<P>> = []
+    for i in 0..rs.len() {
+        if deep[i] % 2 == 1 || rs[i].len() < 3 { continue }
+        let o = rs[i].clone()
+        if area(o) < 0.0 { o.reverse() }
+        for j in 0..rs.len() {
+            if deep[j] != deep[i] + 1 || rs[j].len() < 3 || !inside(rs[i], rs[j][0].mix(rs[j][1], 0.5)) { continue }
+            let h = rs[j].clone()
+            if area(h) > 0.0 { h.reverse() }
+            // The shortest way from the hole to the rim that crosses nothing.
+            let best: f32 = 1.0e30
+            let at: u64 = 0
+            let to: u64 = 0
+            for p in 0..h.len() { for q in 0..o.len() {
+                let d = h[p].dist(o[q])
+                if d >= best { continue }
+                let free = true
+                for k in 0..o.len() { if free && k != q && (k + 1) % o.len() != q && crosses(h[p], o[q], o[k], o[(k + 1) % o.len()]) { free = false } }
+                for k in 0..h.len() { if free && k != p && (k + 1) % h.len() != p && crosses(h[p], o[q], h[k], h[(k + 1) % h.len()]) { free = false } }
+                if free {
+                    best = d
+                    at = p
+                    to = q
+                }
+            } }
+            let v: Vec<P> = []
+            for k in 0..=to { v.push(o[k]) }
+            for k in 0..=h.len() { v.push(h[(at + k) % h.len()]) }
+            for k in to..o.len() { v.push(o[k]) }
+            o = move v
+        }
+        out.push(move o)
+    }
+    out
+}
+/// Artwork ready for every kind of brush, in its own colours. `half` is half its height.
+pub fn colour_art(v: Vec<Paintbit>, mid: P, w: f32, h: f32, name: str) -> Art {
+    let a = Art { name: name.clone(), aspect: w / h }
+    let side = fmax(w, h) * 0.5
+    let k = ART_Q * 2.0 / h
+    for b in v {
+        let rs: Vec<Vec<P>> = []
+        for r in b.rs {
+            let q = thin_ring(r, side * 0.0016)
+            if q.len() > 2 && std.f32.abs(area(q)) > side * side * 0.00002 { rs.push(move q) }
+        }
+        if rs.len() == 0 { continue }
+        let turned = rs.clone()
+        if rs.len() < 200 { orient_odd(mut turned) }
+        a.parts.push(to_part(turned, mid, k, fmax(clampf(ink_of(b.c.r, b.c.g, b.c.b) * b.c.a, 0.0, 1.0), 0.04)))
+        a.cols.push(b.c.pack())
+        // Scattered copies are small and many: they are drawn with fewer corners.
+        let few: Vec<Vec<P>> = []
+        for r in rs {
+            let q = thin_ring(r, side * 0.007)
+            if q.len() > 2 { few.push(move q) }
+        }
+        for r in opened(few) { for p in triangulate(r) { a.tris.push(p.sub(mid).mul(1.0 / side)) } }
+        while a.tint.len() < a.tris.len() / 3 { a.tint.push(b.c.pack()) }
+    }
+    a
+}
+/// Tells the shader that a spot brings its own colour: w below -2.5, the colour where the place along the stroke would be.
+@inline pub fn own_ink(v: Vtx, c: u32) -> Vtx {
+    Vtx { w: -3.0, u: (c & 255).to_f32() / 255.0, v: ((c >> 8) & 255).to_f32() / 255.0, t: ((c >> 16) & 255).to_f32() / 255.0, a: v.a * (c >> 24).to_f32() / 255.0, ..v }
+}
+/// The part of a ring between two upright lines.
+pub fn between(r: Vec<P>, x0: f32, x1: f32) -> Vec<P> {
+    let v = r.clone()
+    for side in 0..2u64 {
+        let at = if side == 0 { x0 } else { x1 }
+        let o: Vec<P> = []
+        for i in 0..v.len() {
+            let a = v[i]
+            let b = v[(i + 1) % v.len()]
+            let ia = if side == 0 { a.x >= at } else { a.x <= at }
+            let ib = if side == 0 { b.x >= at } else { b.x <= at }
+            if ia { o.push(a) }
+            if ia != ib { o.push(pt(at, a.y + (b.y - a.y) * (at - a.x) / (b.x - a.x))) }
+        }
+        v = move o
+        if v.len() == 0 { break }
+    }
+    v
+}
+/// One piece of artwork on its way to the stroke: from where to where in the artwork (0 .. 1), and where it lands.
+@derive(Copy)
+pub struct Span { x0: f32 = 0.0, x1: f32 = 1.0, at: f32 = 0.0, len: f32 = 0.0 }
+/// Lays a pattern along a stroke: its two ends once, what lies between them as often as fits.
+pub fn spans(len: f32, natural: f32, ends: f32, gap: f32) -> Vec<Span> {
+    let e = clampf(ends, 0.0, 0.45)
+    let v: Vec<Span> = []
+    let side = natural * e
+    // Too short for the ends: they shrink together.
+    if side * 2.0 > len * 0.98 { side = len * 0.49 }
+    let room = len - side * 2.0
+    let each = natural * (1.0 - e * 2.0) * (1.0 + gap)
+    let n = clampf(std.f32.round(room / fmax(each, 0.5)), if room > each * 0.3 { 1.0 } else { 0.0 }, 300.0).to_u64()
+    if n == 0 { side = len * 0.5 }
+    if e > 0.0 { v.push(Span { x0: 0.0, x1: e, at: 0.0, len: side }) }
+    for i in 0..n { v.push(Span { x0: e, x1: 1.0 - e, at: side + room * i.to_f32() / n.to_f32(), len: room / n.to_f32() / (1.0 + gap) }) }
+    if e > 0.0 { v.push(Span { x0: 1.0 - e, x1: 1.0, at: len - side, len: side }) }
+    v
+}
+/// Artwork in its own colours along a stroke.
+pub fn colour_mesh(mut m: Mesh, q: [S], b: Brush, closed: bool, id: u32, a: Art) {
+    let r = spine(q, Brush { round: 1.0, ..b }, closed)
+    let n = r.len()
+    if n < 2 { return }
+    let len = whole_len(b, r)
+    let show = windows(b, r)
+    let g = rail(r, fmax(b.size * 0.04, 0.4 * b.unit()), b.size * 0.3)
+    let force: f32 = 0.0
+    for e in r { force += e.a / n.to_f32() }
+    let natural = a.aspect * b.size
+    let ps: Vec<Span> = if b.mode == MODE_PATTERN { spans(len, natural, b.ends, b.spacing) } else { [Span { len: len }] }
+    let wide = 1.0 / (ART_Q * a.aspect * 2.0)
+    let run = fmax(b.size * 0.10, 1.2 * b.unit())
+    let cols = inked(a, b, a.cols)
+    for k in 0..a.parts.len() {
+        let from = m.v.len()
+        let lo = pt(1.0e9, 1.0e9)
+        let hi = pt(-1.0e9, -1.0e9)
+        let at: u64 = 0
+        for c in a.parts[k].n {
+            let ring: Vec<P> = []
+            for i in at..at + c { ring.push(pt(clampf(a.parts[k].q[i * 2].to_f32() * wide + 0.5, 0.0, 1.0), a.parts[k].q[i * 2 + 1].to_f32() / ART_Q)) }
+            at += c
+            if c < 3 { continue }
+            for s in ps {
+                let v = if s.x0 <= 0.0 && s.x1 >= 1.0 { ring.clone() } else { between(ring, s.x0, s.x1) }
+                if v.len() < 3 { continue }
+                let put = b.mode == MODE_PATTERN
+                if show.len() > 0 {
+                    let on: Vec<P> = []
+                    for z in v { on.push(pt(if put { s.at + (z.x - s.x0) / (s.x1 - s.x0) * s.len } else { reach(z.x, len, natural) }, z.y)) }
+                    for w in show { lay_ring(mut m, g, between(on, w.0, w.1), run, id, mut lo, mut hi) }
+                    continue
+                }
+                let first = pt(if put { s.at + (v[0].x - s.x0) / (s.x1 - s.x0) * s.len } else { reach(v[0].x, len, natural) }, v[0].y)
+                let pivot = g.at(first.x, first.y)
+                m.v.push(Vtx { x: pivot.x, y: pivot.y, u: pivot.x, v: pivot.y, w: 1.0, s: id })
+                let p = first
+                for i in 1..=v.len() {
+                    let z = v[i % v.len()]
+                    let e = pt(if put { s.at + (z.x - s.x0) / (s.x1 - s.x0) * s.len } else { reach(z.x, len, natural) }, z.y)
+                    let cuts = clampf(std.f32.ceil(std.f32.abs(e.x - p.x) / run), 1.0, 400.0).to_u64()
+                    for j in 1..=cuts {
+                        let u = p.mix(e, j.to_f32() / cuts.to_f32())
+                        let f = g.at(u.x, u.y)
+                        lo = pt(fmin(lo.x, f.x), fmin(lo.y, f.y))
+                        hi = pt(fmax(hi.x, f.x), fmax(hi.y, f.y))
+                        m.v.push(Vtx { x: f.x, y: f.y, u: pivot.x, v: pivot.y, w: if i == v.len() && j == cuts { 0.0 } else { 1.0 }, s: id })
+                    }
+                    p = e
+                }
+            }
+        }
+        if m.v.len() == from { continue }
+        m.segs.push(Seg { kind: K_FILL, start: from, count: m.v.len() - from, row: id })
+        let c0 = m.v.len()
+        let col = cols[k]
+        let v = own_ink(Vtx { x: lo.x, y: lo.y, a: force, s: id }, col)
+        let w = Vtx { x: hi.x, ..v }
+        let y = Vtx { y: hi.y, ..w }
+        let z = Vtx { y: hi.y, ..v }
+        m.v.append_copy([v, w, y, v, y, z])
+        m.segs.push(Seg { kind: K_COVER, start: c0, count: 6, row: id })
+    }
+}
+/// Makes a brush in the colours of the artwork. False when it has one colour only: then the plain way is the better one.
+pub fn App.colour_brush(mut a: App, shapes: Vec<Shape>, name: str) -> bool needs { std.tasks.Tasks } {
+    let inks = only_colours(shapes)
+    if inks.len() < 2 || !many_colours(inks) { return false }
+    let v: Vec<Paintbit> = []
+    for q in std.tasks.par_map_dynamic(shapes, 1, { s => paintbits([s.clone()], 0.1) }) { for b in q { v.push(b.clone()) } }
+    let all: Vec<Vec<P>> = []
+    for b in v { for r in b.rs { all.push(r.clone()) } }
+    let e = bounds(all)
+    let w = e.1.x - e.0.x
+    let h = e.1.y - e.0.y
+    if all.len() == 0 || w < 0.01 || h < 0.01 { return false }
+    let t = a.take_art(colour_art(v, e.0.mix(e.1, 0.5), w, h, name))
+    let long = w > h * 2.2
+    a.new_preset(name, if long { Brush { size: clampf(h, 12.0, 160.0), min_size: 0.6, mode: MODE_PATTERN, tip: t, spacing: 0.0, ends: 0.25, smooth: 0.45, own: true } } else { Brush { size: clampf(fmax(w, h), 12.0, 160.0), min_size: 0.7, mode: MODE_STAMP, tip: t, spacing: 1.1, turn: 0.3, size_jit: 0.2, scatter: 0.3, smooth: 0.4, own: true } })
+    true
+}
+/// Whether a brush paints with the colours of its artwork.
+pub fn has_own(b: Brush, art: Vec<Art>) -> bool { b.own && b.tip >= 6 && b.tip - 6 < art.len() && art[b.tip - 6].cols.len() > 0 && (b.mode == MODE_STAMP || b.mode == MODE_ART || b.mode == MODE_PATTERN) }

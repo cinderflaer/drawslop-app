@@ -1,0 +1,109 @@
+/// What the buttons of the Layers panel do while something inside a layer is picked: they are about that then, not about the layer.
+namespace drawslop
+
+/// How solid a shape is: a line has it in its brush, a fill in its colour.
+fn solid_of(s: Shape) -> f32 { if s.stroke { s.brush.opacity } else { s.fc.a } }
+/// How solid the most solid of the picked shapes is.
+pub fn App.picked_solid(a: App) -> f32 {
+    let v: f32 = 0.0
+    for i in a.sel { v = fmax(v, solid_of(a.pool[i].sh)) }
+    if v > 0.0 { fmin(v, 1.0) } else { 1.0 }
+}
+/// Fades what is picked. Shapes that differ keep their differences. One push of the slider is one step to undo.
+pub fn App.fade_picked(mut a: App, to: f32) needs { Host, std.tasks.Tasks } {
+    if a.sel.len() == 0 { return }
+    let k = fmax(to, 0.02) / a.picked_solid()
+    if !a.styling {
+        a.hand.base = a.picked_solid()
+        a.edit_sel_soon()
+        a.styling = true
+    }
+    // How strong it is stands in its colours: nothing of it moves, unless the paint flows.
+    let form: Vec<u64> = []
+    let ink: Vec<u64> = []
+    for z in 0..a.sel.len() {
+        let id = a.sel[z]
+        if a.shaped_by_ink(id) { form.push(id) } else { ink.push(id) }
+        if a.pool[id].sh.stroke { a.pool[id].sh.brush.opacity = clampf(a.pool[id].sh.brush.opacity * k, 0.004, 1.0) }
+        if a.pool[id].sh.fill {
+            a.pool[id].sh.fc.a = clampf(a.pool[id].sh.fc.a * k, 0.004, 1.0)
+            a.pool[id].sh.fc2.a = clampf(a.pool[id].sh.fc2.a * k, 0.004, 1.0)
+        }
+    }
+    a.rebuild_all(form)
+    a.tinted(ink)
+    a.soil_all(a.sel.clone())
+    a.hand_look(.None, fmax(to, 0.02) / a.hand.base)
+}
+/// The shape what is picked would go over or under with one step, or none at the end.
+fn App.next_to(a: App, up: bool) -> Option<u64> {
+    if a.cur >= a.doc.layers.len() { return .None }
+    let within = a.inside_of()
+    let l: view Layer = a.doc.layers[a.cur]
+    let v: view Vec<u64> = if within is .Some(q) { l.groups[q.1].items } else { l.items }
+    // Asked twice in every frame the panel shows: one look per shape.
+    let on = a.ticked(a.sel)
+    let last: Option<u64> = .None
+    let seen = false
+    for k in 0..v.len() {
+        let i = if up { v[v.len() - 1 - k] } else { v[k] }
+        // The neighbour is the last one before the first of the picked ones.
+        if on[i] {
+            seen = true
+            break
+        }
+        last = .Some(i)
+    }
+    if !seen { return .None }
+    if within.is_some() { return last }
+    // A group is stepped over as a whole.
+    if last is .Some(i) { if l.group_with(i) is .Some(g) {
+        let m: view Vec<u64> = l.groups[g].items
+        return .Some(m[if up { m.len() - 1 } else { 0 }])
+    } }
+    last
+}
+pub fn App.can_step(a: App, up: bool) -> bool { a.next_to(up).is_some() }
+pub fn App.step_picked(mut a: App, up: bool) {
+    let .Some(by) = a.next_to(up) else { return }
+    let ids: Vec<u64> = []
+    let on = a.ticked(a.sel)
+    for i in a.doc.layers[a.cur].items { if on[i] { ids.push(i) } }
+    let into = if a.inside_of().is_some() { a.within ?? 0 } else { 0 }
+    let _ = a.move_to(ids, a.cur, .Some(by), up, into)
+}
+/// Moves what is picked a tiny step. `more` belongs to the same push of the button.
+pub fn App.nudge_picked(mut a: App, by: P, more: bool) needs { Host, std.tasks.Tasks } {
+    let before = a.undo.len()
+    a.map_sel(Mat.shift(by.x, by.y))
+    if more { while a.undo.len() > before { let _ = a.undo.remove(a.undo.len() - 1) ?? Doc {} } }
+}
+/// Hides or locks what is picked. Whole groups as they are; loose lines become a group for it, so there is a row with an eye and a lock to undo it with.
+pub fn App.put_picked_by(mut a: App, hide: bool) needs { Host } {
+    if a.inside_of().is_some() { return a.say("A group hides and locks as a whole. Tap outside it first, or drag this line out of it") }
+    let before = a.undo.len()
+    let ids: Vec<u64> = []
+    let n: u64 = 0
+    for q in a.sel_groups() {
+        ids.push(a.doc.layers[q.0].groups[q.1].id)
+        n += a.doc.layers[q.0].groups[q.1].items.len()
+    }
+    if n != a.sel.len() {
+        if n > 0 { return a.say("Pick only groups, or only loose lines") }
+        if a.sel.len() == 1 {
+            let i = a.sel[0]
+            let l = a.layer_of(i) ?? a.cur
+            let name = a.book.words[a.word_of(i)].clone()
+            a.mark()
+            a.doc.layers[l].groups.push(Group { id: a.new_group_id(), name: move name, items: [i] })
+        } else { a.group_sel() }
+        // It may have asked first whether the look may change.
+        let .Some(q) = a.sel_group() else { return }
+        ids = [a.doc.layers[q.0].groups[q.1].id]
+    }
+    for id in ids { if hide { a.hide_group(id, true) } else { a.lock_group(id, true) } }
+    while a.undo.len() > before + 1 { let _ = a.undo.remove(a.undo.len() - 1) ?? Doc {} }
+    a.sel.clear()
+    a.nodes.clear()
+    a.say(if hide { "Hidden. Tap its eye in the list to show it" } else { "Locked. Tap its lock in the list to open it" })
+}

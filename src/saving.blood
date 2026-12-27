@@ -1,0 +1,120 @@
+/// The drawing as text, written bit by bit: a large one takes too long to put together between two strokes.
+namespace drawslop
+
+/// A drawing being written: first its strokes are gathered, then all of it becomes text. The second part needs nothing of the app, so another thread can do it, see scribe.blood.
+pub struct Save { on: bool = false, whole: bool = false, todo: Vec<u64> = [], at: u64 = 0, doc: Doc = Doc {}, shapes: Vec<Shape> = [], bag: Bag = Bag {}, here: Here = Here {}, data: str = "", ms: f32 = 0.0, n: u64 = 0 }
+
+/// `whole` files carry every picture and open anywhere; the autosave only names those in the brush folder.
+pub fn App.encode(a: App, whole: bool) -> str needs { std.sys.Fs } {
+    let q = a.save_begin(whole)
+    while a.save_next(mut q) {}
+    a.save_end(mut q)
+    q.text().to_str() ?? ""
+}
+pub fn App.save_begin(a: App, whole: bool) -> Save {
+    let q = Save { on: true, whole: whole, bag: a.bag(whole), data: a.data.clone() }
+    // Only shapes still on a layer are written; their ids are packed.
+    let d = a.doc.clone()
+    for l in 0..d.layers.len() {
+        if d.layers[l].groups.len() > 0 {
+            d.layers[l] = d.layers[l].filed()
+            let at: std.Map<u64, u64> = std.Map.new()
+            for i in 0..d.layers[l].items.len() { at.insert(d.layers[l].items[i], q.todo.len() + i) }
+            for g in mut d.layers[l].groups { for k in 0..g.items.len() { if at.lookup(g.items[k]) is .Some(i) { g.items[k] = i } } }
+        }
+        for k in 0..d.layers[l].items.len() {
+            q.todo.push(d.layers[l].items[k])
+            d.layers[l].items[k] = q.todo.len() - 1
+        }
+    }
+    q.doc = move d
+    q
+}
+/// Takes the next shape along; false when there are none left.
+pub fn App.save_next(a: App, mut q: Save) -> bool {
+    if q.at >= q.todo.len() { return false }
+    let s = a.pool[q.todo[q.at]].sh.clone()
+    let b = if q.whole { shown_brush(s) } else { s.brush }
+    s.brush = a.stow(mut q.bag, b)
+    q.shapes.push(move s)
+    q.at += 1
+    true
+}
+/// Where the drawing on the canvas belongs is nobody else's business.
+pub fn App.save_end(a: App, mut q: Save) { q.here = if q.whole { Here {} } else { a.here() } }
+/// The file. Pictures and areas come last, when it is known which ones are used.
+pub fn Save.text(mut q: Save) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let o = std.bytes.Bytes.new()
+    let areas: Vec<Vec<Vec<P>>> = []
+    let keys: Vec<u64> = []
+    o.push_str("{\"v\":1,\"doc\":")
+    o.push_str(std.json.encode(q.doc))
+    o.push_str(",\"shapes\":[")
+    for i in 0..q.shapes.len() {
+        stow_area(mut q.shapes[i], mut areas, mut keys)
+        if i > 0 { o.push_str(",") }
+        o.push_str(std.json.encode(q.shapes[i]))
+    }
+    if q.whole && !q.data.is_empty() {
+        for i in 0..q.bag.tips.len() { q.bag.tips[i] = carried(q.bag.tips[i], q.data) }
+        for i in 0..q.bag.grains.len() { q.bag.grains[i] = carried(q.bag.grains[i], q.data) }
+    }
+    o.push_str("],\"areas\":")
+    o.push_str(std.json.encode(areas))
+    o.push_str(",\"art\":")
+    o.push_str(std.json.encode(q.bag.art))
+    o.push_str(",\"tips\":")
+    o.push_str(std.json.encode(q.bag.tips))
+    o.push_str(",\"grains\":")
+    o.push_str(std.json.encode(q.bag.grains))
+    o.push_str(",\"photo\":\"")
+    if q.whole && !q.doc.photo.file.is_empty() { o.push_str(packed_photo(q.data, q.doc.photo.file)) }
+    o.push_str("\",\"skin\":\"")
+    if q.whole && !q.doc.skin.is_empty() { o.push_str(packed_photo(q.data, q.doc.skin)) }
+    o.push_str("\",\"here\":")
+    o.push_str(std.json.encode(q.here))
+    o.push_str("}")
+    o
+}
+fn packed_photo(data: str, name: str) -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.read("$data/Photos/$name")).ok() is .Some(b) { std.enc.base64_str(b, .Standard) } else { "" }
+}
+/// The brush of a shape without the imported tips and papers that nothing of it shows: those of a fill without a line, of a second tip that is off, of another kind of brush.
+/// A paper can weigh megabytes in a file that is sent to somebody.
+fn shown_brush(s: Shape) -> Brush {
+    let b = s.brush
+    let dabs = s.stroke && b.mode == MODE_DAB
+    if b.tip >= 6 && (!s.stroke || b.mode == MODE_DAB) { b.tip = 0 }
+    let m = b.dab.main
+    let z = b.dab.second
+    if !dabs {
+        if m.tip >= USER_TIP { m.tip = 1 }
+        if m.grain >= USER_GRAIN { m.grain = 0 }
+    }
+    if !dabs || b.dab.dual == 0 {
+        if z.tip >= USER_TIP { z.tip = 1 }
+        if z.grain >= USER_GRAIN { z.grain = 0 }
+    }
+    b.dab.main = m
+    b.dab.second = z
+    b
+}
+/// Puts a picture that came inside a file in the folder with the others, unless that fails or another one has its name.
+pub fn own_file(p: Pic, data: str) -> Pic needs { std.sys.Fs } {
+    let q = ready_pic(p.clone())
+    if data.is_empty() || q.far || q.w == 0 || q.data.is_empty() || q.parts.len() > 0 { return q }
+    let raw = (try std.enc.base64_decode_vec(q.data, .Standard)).ok() ?? []
+    if raw.len() == 0 { return q }
+    let to = pic_path(data, q.key)
+    if (try std.sys.Fs.exists(to)).ok() ?? false {
+        let had = (try std.sys.Fs.read(to)).ok() ?? []
+        // An empty file is no picture: a tablet that was switched off too early can leave one.
+        if had.len() > 0 && had != raw { return q }
+        if had.len() == 0 && !(try std.sys.Fs.write_atomic(to, raw)).is_ok() { return q }
+    } else {
+        let _ = try std.sys.Fs.create_dir("$data/Brushes")
+        let _ = try std.sys.Fs.create_dir("$data/Brushes/pics")
+        if !(try std.sys.Fs.write_atomic(to, raw)).is_ok() { return q }
+    }
+    Pic { far: true, data: "", ..q }
+}
