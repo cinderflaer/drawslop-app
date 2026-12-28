@@ -1954,12 +1954,12 @@ pub fn render_frame(
                 z_tex = st.photo_t.id
             } else if x.kind == 2 {
                 let t = x.tex.to_u64() % MAX_LAYERS
-                let has_draws = false
-                for li in 0..layers.len() {
+                let has_draws = for li in 0..layers.len() {
                     if (layers[li].tex.to_u64() % MAX_LAYERS) == t && layers[li].count > 0 {
-                        has_draws = true
-                        break
+                        break true
                     }
+                } else {
+                    false
                 }
                 if has_draws {
                     let lt = target_set_get_ly(st.main_set, t)
@@ -2034,6 +2034,12 @@ pub fn render_region_pixels(mut st: GpuState, f: GFrame, layers: [GLayer], draws
     1
 }
 
+/// Computes the offscreen export tile cap, bounded by both 4096 and GL_MAX_TEXTURE_SIZE.
+pub fn export_tile_cap(gl_max_tex: i32) -> u32 {
+    let cap: u32 = if gl_max_tex >= 256 && gl_max_tex < 4096 { gl_max_tex.to_u32() } else { 4096 }
+    cap
+}
+
 pub fn render_export_pixels(mut st: GpuState, w: u32, h: u32, how: [f32], mut rgba_out: [u8]) -> i32 needs { Gl, GlShim, std.Unsafe } {
     if w == 0 || h == 0 || w > 8192 || h > 8192 || how.len() < 9 || rgba_out.len() < w.to_u64() * h.to_u64() * 4 {
         return 0
@@ -2087,17 +2093,43 @@ pub fn render_export_pixels(mut st: GpuState, w: u32, h: u32, how: [f32], mut rg
         }
     }
 
-    let total_bytes = w.to_u64() * h.to_u64() * 4
-    let raw = GlShim.alloc(total_bytes)
-    if raw == 0 { return 0 }
-    let ok = render_region_pixels(mut st, f, layers, draws, raw, w, h)
-    if ok != 0 {
-        let p = std.ffi.MutPtr.from_raw<u8>(raw)
-        for i in 0..total_bytes {
-            rgba_out[i] = std.ffi.MutPtr.read_at(p, i)
+    let tile_max = export_tile_cap(GlShim.gl_get_int(GL_MAX_TEXTURE_SIZE))
+    let max_tw = if w < tile_max { w } else { tile_max }
+    let max_th = if h < tile_max { h } else { tile_max }
+    let tile_raw = GlShim.alloc(max_tw.to_u64() * max_th.to_u64() * 4)
+    if tile_raw == 0 { return 0 }
+
+    let ok: i32 = 1
+    let oy: u32 = 0
+    while oy < h && ok != 0 {
+        let th = if h - oy < tile_max { h - oy } else { tile_max }
+        let ox: u32 = 0
+        while ox < w && ok != 0 {
+            let tw = if w - ox < tile_max { w - ox } else { tile_max }
+            let tf = f
+            tf.m2 = f.m2 - ox.to_f32()
+            tf.m5 = f.m5 - oy.to_f32()
+            tf.w = tw.to_f32()
+            tf.h = th.to_f32()
+            if render_region_pixels(mut st, tf, layers, draws, tile_raw, tw, th) == 0 {
+                ok = 0
+            } else {
+                let p = std.ffi.MutPtr.from_raw<u8>(tile_raw)
+                let row_bytes = tw.to_u64() * 4
+                let full_stride = w.to_u64() * 4
+                for ry in 0..th.to_u64() {
+                    let src_off = ry * row_bytes
+                    let dst_off = (oy.to_u64() + ry) * full_stride + ox.to_u64() * 4
+                    for b in 0..row_bytes {
+                        rgba_out[dst_off + b] = std.ffi.MutPtr.read_at(p, src_off + b)
+                    }
+                }
+            }
+            ox += tw
         }
+        oy += th
     }
-    GlShim.free(raw)
+    GlShim.free(tile_raw)
     ok
 }
 

@@ -131,3 +131,10 @@ test "mip_count_for and cell_box compute expected bounds" {
     cell_box(10.0, 20.0, 30.0, 40.0, 2.0, 16, mut x0, mut y0, mut x1, mut y1)
     assert(x0 == 12 && y0 == 32 && x1 == 68 && y1 == 88)
 }
+
+test "export_tile_cap bounds tile size by 4096 and GL_MAX_TEXTURE_SIZE" {
+    assert(export_tile_cap(16384) == 4096)
+    assert(export_tile_cap(4096) == 4096)
+    assert(export_tile_cap(2048) == 2048)
+    assert(export_tile_cap(0) == 4096)
+}
