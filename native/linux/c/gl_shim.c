@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 /* Minimal Khronos EGL + GLES 3.2 extern prototypes (no -dev headers in vsection). */
 extern "C" {
@@ -30,7 +31,9 @@ EGLBoolean eglQuerySurface(EGLDisplay, EGLSurface, EGLint, EGLint *);
 void *eglGetProcAddress(const char *);
 
 void glGetIntegerv(GLenum, GLint *);
+const unsigned char *glGetString(GLenum);
 const unsigned char *glGetStringi(GLenum, GLuint);
+void glBindBuffer(GLenum, GLuint);
 void glGenTextures(GLsizei, GLuint *);
 void glDeleteTextures(GLsizei, const GLuint *);
 void glGenBuffers(GLsizei, GLuint *);
@@ -120,6 +123,53 @@ uint64_t dslx_clock_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+void dslx_egl_preinit(void) {
+    /* In rootless sandboxes without /sys/class/drm, Mesa DRI2 probing fails and prints
+       5 warnings before falling back to llvmpipe. Setting LIBGL_ALWAYS_SOFTWARE=1 avoids
+       the warnings while leaving real Linux hosts with /sys/class/drm on hardware GPU. */
+    if (!getenv("LIBGL_ALWAYS_SOFTWARE") && access("/sys/class/drm", R_OK) != 0) {
+        setenv("LIBGL_ALWAYS_SOFTWARE", "1", 0);
+    }
+}
+
+int32_t dslx_gl_is_software(void) {
+    const char *r = (const char *)glGetString(0x1F01 /* GL_RENDERER */);
+    if (!r) return 0;
+    return (strstr(r, "llvmpipe") || strstr(r, "softpipe") || strstr(r, "swrast")) ? 1 : 0;
+}
+
+void dslx_gl_upload_ubo(uint32_t buf, const float *data, size_t count, uint64_t *cap_bytes) {
+    if (!buf || !data || count == 0) return;
+    size_t bytes = count * sizeof(float);
+    glBindBuffer(0x8A11 /* GL_UNIFORM_BUFFER */, buf);
+    if (!cap_bytes || *cap_bytes < bytes) {
+        glBufferData(0x8A11, (GLsizeiptr)bytes, data, 0x88E0 /* GL_STREAM_DRAW */);
+        if (cap_bytes) *cap_bytes = bytes;
+    } else {
+        glBufferSubData(0x8A11, 0, (GLsizeiptr)bytes, data);
+    }
+}
+
+void dslx_gl_upload_vtx_stream(uint32_t buf, const void *data, size_t count, uint64_t *cap_bytes) {
+    if (!buf || !data || count == 0) return;
+    size_t bytes = count * 32;
+    glBindBuffer(0x8F37 /* GL_COPY_WRITE_BUFFER */, buf);
+    if (!cap_bytes || *cap_bytes < bytes) {
+        size_t alloc_sz = bytes < 4096 ? 4096 : bytes * 2;
+        glBufferData(0x8F37, (GLsizeiptr)alloc_sz, NULL, 0x88E0 /* GL_STREAM_DRAW */);
+        glBufferSubData(0x8F37, 0, (GLsizeiptr)bytes, data);
+        if (cap_bytes) *cap_bytes = alloc_sz;
+    } else {
+        glBufferSubData(0x8F37, 0, (GLsizeiptr)bytes, data);
+    }
+}
+
+void dslx_gl_upload_vtx_sub(uint32_t buf, uint64_t off_verts, const void *data, size_t count) {
+    if (!buf || !data || count == 0) return;
+    glBindBuffer(0x8F37 /* GL_COPY_WRITE_BUFFER */, buf);
+    glBufferSubData(0x8F37, (GLintptr)(off_verts * 32), (GLsizeiptr)(count * 32), data);
 }
 
 uint64_t dslx_egl_choose_config(uint64_t dpy) {

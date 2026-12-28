@@ -539,7 +539,7 @@ priv fn gl_blit_full(mut st: GpuState, dst: Tex2D, src: Tex2D) needs { Gl, GlShi
 
 // --- Constant buffer uploads ---
 
-priv fn upload_frame_ubo(mut st: GpuState, mut buf: GlBuf, f: GFrame, tw: u32, th: u32, old_mode: i32, ident: bool, update_zoom: bool) needs { Gl, GlShim, std.Unsafe } {
+priv fn upload_frame_ubo(mut st: GpuState, mut buf: GlBuf, f: GFrame, tw: u32, th: u32, old_mode: i32, ident: bool, update_zoom: bool) needs { Gl, GlShim } {
     if update_zoom {
         st.zoom_now = if ident { 1.0 } else { f32_abs(f.m0 * f.m4 - f.m1 * f.m3).to_f64().sqrt().to_f32() }
     }
@@ -568,35 +568,36 @@ priv fn upload_frame_ubo(mut st: GpuState, mut buf: GlBuf, f: GFrame, tw: u32, t
     k[16] = f.br; k[17] = f.bg; k[18] = f.bb; k[19] = f.ba
     k[20] = f.dr; k[21] = f.dg; k[22] = f.db; k[23] = f.da
     k[24] = f.paper; k[25] = f.time; k[26] = f.grid; k[27] = f.nav
-    let raw = GlShim.alloc(28 * 4)
-    if raw != 0 {
-        let p = std.ffi.MutPtr.from_raw<f32>(raw)
-        for i in 0..28u64 { std.ffi.MutPtr.write_at(p, i, k[i]) }
-        gl_buf_upload_stream(mut buf, raw, 28 * 4, true)
-        GlShim.free(raw)
+    if buf.id == 0 {
+        buf.id = GlShim.gl_gen_one(1)
     }
+    let cap = buf.cap_bytes
+    GlShim.gl_upload_ubo(buf.id, k, mut cap)
+    buf.cap_bytes = cap
 }
 
-priv fn upload_comp_ubo(mut st: GpuState, k: [f32]) needs { Gl, GlShim, std.Unsafe } {
-    let raw = GlShim.alloc(64)
-    if raw != 0 {
-        let p = std.ffi.MutPtr.from_raw<f32>(raw)
-        let n = if k.len() < 16 { k.len() } else { 16 }
-        for i in 0..n { std.ffi.MutPtr.write_at(p, i, k[i]) }
-        gl_buf_upload_stream(mut st.cb_c, raw, 64, true)
-        GlShim.free(raw)
+priv fn upload_comp_ubo(mut st: GpuState, k: [f32]) needs { GlShim } {
+    if st.cb_c.id == 0 {
+        st.cb_c.id = GlShim.gl_gen_one(1)
     }
+    let buf16: Vec<f32> = Vec.filled(16, 0.0)
+    let n = if k.len() < 16 { k.len() } else { 16 }
+    for i in 0..n { buf16[i] = k[i] }
+    let cap = st.cb_c.cap_bytes
+    GlShim.gl_upload_ubo(st.cb_c.id, buf16, mut cap)
+    st.cb_c.cap_bytes = cap
 }
 
-priv fn upload_sim_ubo(mut st: GpuState, b: [f32]) needs { Gl, GlShim, std.Unsafe } {
-    let raw = GlShim.alloc(96)
-    if raw != 0 {
-        let p = std.ffi.MutPtr.from_raw<f32>(raw)
-        let n = if b.len() < 24 { b.len() } else { 24 }
-        for i in 0..n { std.ffi.MutPtr.write_at(p, i, b[i]) }
-        gl_buf_upload_stream(mut st.cb_b, raw, 96, true)
-        GlShim.free(raw)
+priv fn upload_sim_ubo(mut st: GpuState, b: [f32]) needs { GlShim } {
+    if st.cb_b.id == 0 {
+        st.cb_b.id = GlShim.gl_gen_one(1)
     }
+    let buf24: Vec<f32> = Vec.filled(24, 0.0)
+    let n = if b.len() < 24 { b.len() } else { 24 }
+    for i in 0..n { buf24[i] = b[i] }
+    let cap = st.cb_b.cap_bytes
+    GlShim.gl_upload_ubo(st.cb_b.id, buf24, mut cap)
+    st.cb_b.cap_bytes = cap
 }
 
 // --- Core draw helpers ---
@@ -683,6 +684,10 @@ priv fn begin_layer(mut st: GpuState, mut ts: TargetSet, from_t: Tex2D, was_m: L
         return
     }
     let same = same_matrix(was_m, now_f)
+    if same && ts.ms_t.samples <= 1 {
+        gl_blit_full(mut st, ts.ms_t, from_t)
+        return
+    }
     if !same {
         let wr = warp_matrix(was_m.m0, was_m.m1, was_m.m2, was_m.m3, was_m.m4, was_m.m5, now_f.m0, now_f.m1, now_f.m2, now_f.m3, now_f.m4, now_f.m5)
         let k: Vec<f32> = [0.0, 0.0, 0.0, 0.0, wr.r0, wr.r1, wr.r2, wr.r3, wr.r4, wr.r5, wr.r6, wr.r7]
@@ -1552,7 +1557,42 @@ priv fn render_scene(
     }
     ts.stack_k = 0
 
-    if ts.art_t.id != 0 && ts.art_k == art_k && !changed {
+    // While drawing a live stroke, cache the composited stack below `live_at` in `art_t`
+    // so subsequent pen/mouse motion frames skip re-compositing background layers.
+    let keep: u64 = 0
+    let from_ly: u64 = 0
+    let under_k = art_k
+    if live_at >= 0 && !in_nav && !changed {
+        while keep < layers.len() {
+            let kt = layers[keep].tex.to_u64() % MAX_LAYERS
+            if kt.to_i32() == live_at { break }
+            if layers[keep].visible != 0 && !same_matrix(target_set_get_ls(ts, kt), f) { break }
+            keep += 1
+        }
+        if keep >= layers.len() || (layers[keep].tex.to_u64() % MAX_LAYERS).to_i32() != live_at {
+            keep = 0
+        }
+        if keep > 0 {
+            for i in 0..keep {
+                let ly = layers[i]
+                under_k = fnv1a_f32(under_k, ly.opacity)
+                under_k = fnv1a_u32(under_k, ly.blend)
+                under_k = fnv1a_u32(under_k, ly.clip)
+                under_k = fnv1a_u32(under_k, ly.visible)
+                under_k = fnv1a_u32(under_k, ly.tex)
+                under_k = fnv1a_u32(under_k, ly.grain)
+            }
+            under_k = fnv1a_u64(under_k, keep * 2 + 1) | 1
+        }
+    }
+    if changed && ts.art_k != art_k {
+        ts.art_k = 0
+    }
+    if keep > 0 && ts.art_t.id != 0 && ts.art_k == under_k {
+        from_ly = keep
+    }
+
+    if ts.art_t.id != 0 && (from_ly > 0 || ts.art_k == art_k) {
         gl_blit_full(mut st, ts.ac0, ts.art_t)
     } else {
         let art_slots = TexSlots { t1: st.grain_t.id }
@@ -1584,6 +1624,14 @@ priv fn render_scene(
         if ly.clip == 0 {
             base_idx = if ly.visible != 0 { t.to_i32() } else { -1 }
             base_grain = ly.grain
+        }
+        if i < from_ly {
+            continue
+        }
+        if keep > 0 && from_ly == 0 && i == keep && ts.art_t.id != 0 {
+            let cur_ac = if acc == 0 { ts.ac0 } else { ts.ac1 }
+            gl_blit_full(mut st, ts.art_t, cur_ac)
+            ts.art_k = under_k
         }
         let ly_tex = target_set_get_ly(ts, t)
         if ly.visible == 0 || ly.visible == 2 || ly_tex.id == 0 || (ly.clip != 0 && base_idx < 0) {
@@ -1764,52 +1812,74 @@ pub fn render_frame(
         draws_buf.push(d)
     }
 
-    // Upload live vertices & UI vertices
+    // Upload live vertices directly from slice (only allocate CPU copy if live mix strokes exist)
+    let has_live_mix = for i in 0..draws_buf.len() {
+        if draws_buf[i].src != 0 && draws_buf[i].kind == 7 { break true }
+    } else {
+        false
+    }
     let live_raw: u64 = 0
     if live_buf.len() > 0 {
-        let bytes = live_buf.len() * 32
-        live_raw = GlShim.alloc(bytes)
-        if live_raw != 0 {
-            let lp = std.ffi.MutPtr.from_raw<Vtx>(live_raw)
-            for i in 0..live_buf.len() { std.ffi.MutPtr.write_at(lp, i, live_buf[i]) }
-            gl_buf_upload_stream(mut st.vb_l, live_raw, bytes, false)
-        }
-    }
-
-    // Apply thumbnail UV warp for layers painted in an older view
-    let ui_buf: Vec<Vtx> = Vec.with_capacity(ui.len())
-    for i in 0..ui.len() { ui_buf.push(ui[i]) }
-    let twf = if st.main_set.tw > 0 { st.main_set.tw.to_f32() } else { 1.0 }
-    let thf = if st.main_set.th > 0 { st.main_set.th.to_f32() } else { 1.0 }
-    for i in 0..uc.len() {
-        let u = uc[i]
-        if u.kind == 2 && u.start.to_u64() + u.count.to_u64() <= ui_buf.len() {
-            let t = u.tex.to_u64() % MAX_LAYERS
-            let ly_t = target_set_get_ly(st.main_set, t)
-            let ls = target_set_get_ls(st.main_set, t)
-            if ly_t.id != 0 && !same_matrix(ls, f) {
-                let wr = warp_matrix(ls.m0, ls.m1, ls.m2, ls.m3, ls.m4, ls.m5, f.m0, f.m1, f.m2, f.m3, f.m4, f.m5)
-                for j in 0..u.count.to_u64() {
-                    let v = ui_buf[u.start.to_u64() + j]
-                    let x = v.u * twf
-                    let y = v.v * thf
-                    v.u = (wr.r0 * x + wr.r1 * y + wr.r2) / twf
-                    v.v = (wr.r4 * x + wr.r5 * y + wr.r6) / thf
-                    ui_buf[u.start.to_u64() + j] = v
-                }
+        if st.vb_l.id == 0 { st.vb_l.id = GlShim.gl_gen_one(1) }
+        let lcap = st.vb_l.cap_bytes
+        GlShim.gl_upload_vtx_stream(st.vb_l.id, live_buf, mut lcap)
+        st.vb_l.cap_bytes = lcap
+        if has_live_mix {
+            let bytes = live_buf.len() * 32
+            live_raw = GlShim.alloc(bytes)
+            if live_raw != 0 {
+                let lp = std.ffi.MutPtr.from_raw<Vtx>(live_raw)
+                for i in 0..live_buf.len() { std.ffi.MutPtr.write_at(lp, i, live_buf[i]) }
             }
         }
     }
 
-    if ui_buf.len() > 0 {
-        let bytes = ui_buf.len() * 32
-        let u_raw = GlShim.alloc(bytes)
-        if u_raw != 0 {
-            let up = std.ffi.MutPtr.from_raw<Vtx>(u_raw)
-            for i in 0..ui_buf.len() { std.ffi.MutPtr.write_at(up, i, ui_buf[i]) }
-            gl_buf_upload_stream(mut st.vb_u, u_raw, bytes, false)
-            GlShim.free(u_raw)
+    // Apply thumbnail UV warp only when a thumb actually needs warping
+    let any_thumb_warp = for i in 0..uc.len() {
+        let u = uc[i]
+        if u.kind == 2 && u.start.to_u64() + u.count.to_u64() <= ui.len() {
+            let t = u.tex.to_u64() % MAX_LAYERS
+            let ly_t = target_set_get_ly(st.main_set, t)
+            let ls = target_set_get_ls(st.main_set, t)
+            if ly_t.id != 0 && !same_matrix(ls, f) {
+                break true
+            }
         }
+    } else {
+        false
+    }
+    if ui.len() > 0 {
+        if st.vb_u.id == 0 { st.vb_u.id = GlShim.gl_gen_one(1) }
+        let ucap = st.vb_u.cap_bytes
+        if any_thumb_warp {
+            let ui_buf: Vec<Vtx> = Vec.with_capacity(ui.len())
+            for i in 0..ui.len() { ui_buf.push(ui[i]) }
+            let twf = if st.main_set.tw > 0 { st.main_set.tw.to_f32() } else { 1.0 }
+            let thf = if st.main_set.th > 0 { st.main_set.th.to_f32() } else { 1.0 }
+            for i in 0..uc.len() {
+                let u = uc[i]
+                if u.kind == 2 && u.start.to_u64() + u.count.to_u64() <= ui_buf.len() {
+                    let t = u.tex.to_u64() % MAX_LAYERS
+                    let ly_t = target_set_get_ly(st.main_set, t)
+                    let ls = target_set_get_ls(st.main_set, t)
+                    if ly_t.id != 0 && !same_matrix(ls, f) {
+                        let wr = warp_matrix(ls.m0, ls.m1, ls.m2, ls.m3, ls.m4, ls.m5, f.m0, f.m1, f.m2, f.m3, f.m4, f.m5)
+                        for j in 0..u.count.to_u64() {
+                            let v = ui_buf[u.start.to_u64() + j]
+                            let x = v.u * twf
+                            let y = v.v * thf
+                            v.u = (wr.r0 * x + wr.r1 * y + wr.r2) / twf
+                            v.v = (wr.r4 * x + wr.r5 * y + wr.r6) / thf
+                            ui_buf[u.start.to_u64() + j] = v
+                        }
+                    }
+                }
+            }
+            GlShim.gl_upload_vtx_stream(st.vb_u.id, ui_buf, mut ucap)
+        } else {
+            GlShim.gl_upload_vtx_stream(st.vb_u.id, ui, mut ucap)
+        }
+        st.vb_u.cap_bytes = ucap
     }
 
     // Render scene & navigator
@@ -1819,14 +1889,17 @@ pub fn render_frame(
     if live_raw != 0 { GlShim.free(live_raw) }
     render_navigator(mut st, f, layers, draws_buf)
 
-    // Snapshot frame/layers/draws for ds_export
+    // Snapshot frame/layers/draws for ds_export (reusing buffers across frames)
     st.acc_i = a
     st.last_frame = f
     st.part_painted = 1.0
     st.pending = 0
-    if st.last_layers_ptr != 0 { GlShim.free(st.last_layers_ptr); st.last_layers_ptr = 0 }
     if layers.len() > 0 {
-        st.last_layers_ptr = GlShim.alloc(layers.len() * std.mem.size_of<GLayer>())
+        if layers.len() > st.last_layers_cap.to_u64() {
+            let ncap = if layers.len() * 2 > 16 { layers.len() * 2 } else { 16 }
+            st.last_layers_ptr = GlShim.realloc(st.last_layers_ptr, ncap * std.mem.size_of<GLayer>())
+            st.last_layers_cap = if st.last_layers_ptr != 0 { ncap.to_u32() } else { 0 }
+        }
         if st.last_layers_ptr != 0 {
             let lp = std.ffi.MutPtr.from_raw<GLayer>(st.last_layers_ptr)
             for i in 0..layers.len() { std.ffi.MutPtr.write_at(lp, i, layers[i]) }
@@ -1835,9 +1908,12 @@ pub fn render_frame(
     } else {
         st.last_layers_len = 0
     }
-    if st.last_draws_ptr != 0 { GlShim.free(st.last_draws_ptr); st.last_draws_ptr = 0 }
     if draws_buf.len() > 0 {
-        st.last_draws_ptr = GlShim.alloc(draws_buf.len() * std.mem.size_of<GDraw>())
+        if draws_buf.len() > st.last_draws_cap.to_u64() {
+            let ncap = if draws_buf.len() * 2 > 64 { draws_buf.len() * 2 } else { 64 }
+            st.last_draws_ptr = GlShim.realloc(st.last_draws_ptr, ncap * std.mem.size_of<GDraw>())
+            st.last_draws_cap = if st.last_draws_ptr != 0 { ncap.to_u32() } else { 0 }
+        }
         if st.last_draws_ptr != 0 {
             let dp = std.ffi.MutPtr.from_raw<GDraw>(st.last_draws_ptr)
             for i in 0..draws_buf.len() { std.ffi.MutPtr.write_at(dp, i, draws_buf[i]) }
@@ -1847,10 +1923,14 @@ pub fn render_frame(
         st.last_draws_len = 0
     }
 
-    // Copy composited canvas ac[a] -> ms_t via pscopy
+    // Copy composited canvas ac[a] -> ms_t (fast blit when 1x MSAA and opaque bg)
     let all = RectI { left: 0, top: 0, right: st.main_set.tw.to_i32(), bottom: st.main_set.th.to_i32() }
     let ac_t = if a == 0 { st.main_set.ac0 } else { st.main_set.ac1 }
-    draw_quad(mut st, PS_COPY, st.main_set.ms_t, Tex2D {}, BLEND_NONE, STENCIL_OFF, 0, TexSlots { t0: ac_t.id }, st.cb_f.id, st.cb_c.id, st.cb_f.id, st.cb_c.id, st.main_set.tw, st.main_set.th, all)
+    if st.main_set.ms_t.samples <= 1 && f.ba >= 0.999 {
+        gl_blit_full(mut st, st.main_set.ms_t, ac_t)
+    } else {
+        draw_quad(mut st, PS_COPY, st.main_set.ms_t, Tex2D {}, BLEND_NONE, STENCIL_OFF, 0, TexSlots { t0: ac_t.id }, st.cb_f.id, st.cb_c.id, st.cb_f.id, st.cb_c.id, st.main_set.tw, st.main_set.th, all)
+    }
 
     // UI pass (all GUi kinds: 0=ui, 1=engine, 2=thumb, 3=scissor, 4=engine-nostencil, 5=nav, 6=dabs, 7=dual, 8=outline, 9=cover, 10=photo, 20=pic)
     let cbi = st.cb_i
@@ -1944,7 +2024,7 @@ pub fn render_frame(
 
         let slots = TexSlots {}
         if is_engine {
-            let soak = if x.start.to_u64() < ui_buf.len() { soak_tex_for(st, ui_buf[x.start.to_u64()].s) } else { 0 }
+            let soak = if x.start.to_u64() < ui.len() { soak_tex_for(st, ui[x.start.to_u64()].s) } else { 0 }
             slots = TexSlots { t0: st.shapes_t.id, t1: st.grain_t.id, t8: soak }
         } else {
             let z_tex: u32 = 0
@@ -1996,11 +2076,16 @@ pub fn render_frame(
         }
     }
 
-    // Resolve MSAA -> swap_t and present vertically flipped to EGL window surface
-    if st.swap_t.id != 0 && st.main_set.ms_t.id != 0 {
-        finish_layer(mut st, st.main_set, st.swap_t, false)
-        let swap_fbo = fbo_cache_get(mut st.fbos, st.swap_t, Tex2D {}, Tex2D {})
-        egl_present_fbo(mut st.egl, swap_fbo, st.swap_t.w, st.swap_t.h)
+    // Present vertically flipped to EGL window surface (skip intermediate swap_t resolve at 1x MSAA)
+    if st.main_set.ms_t.id != 0 {
+        if st.main_set.ms_t.samples <= 1 {
+            let ms_fbo = fbo_cache_get(mut st.fbos, st.main_set.ms_t, Tex2D {}, Tex2D {})
+            egl_present_fbo(mut st.egl, ms_fbo, st.main_set.ms_t.w, st.main_set.ms_t.h)
+        } else if st.swap_t.id != 0 {
+            finish_layer(mut st, st.main_set, st.swap_t, false)
+            let swap_fbo = fbo_cache_get(mut st.fbos, st.swap_t, Tex2D {}, Tex2D {})
+            egl_present_fbo(mut st.egl, swap_fbo, st.swap_t.w, st.swap_t.h)
+        }
     }
 
     let t_end = GlShim.clock_ns()

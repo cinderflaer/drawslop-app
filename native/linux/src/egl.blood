@@ -209,6 +209,11 @@ pub extern service GlShim {
     fn memcpy(dst: u64, src: u64, bytes: u64) = "dslx_memcpy"
     fn memset(dst: u64, val: u32, bytes: u64) = "dslx_memset"
     fn clock_ns() -> u64 = "dslx_clock_ns"
+    fn egl_preinit() = "dslx_egl_preinit"
+    fn gl_is_software() -> i32 = "dslx_gl_is_software"
+    fn gl_upload_ubo(buf: u32, data: [f32], mut cap_bytes: u64) = "dslx_gl_upload_ubo"
+    fn gl_upload_vtx_stream(buf: u32, data: [Vtx], mut cap_bytes: u64) = "dslx_gl_upload_vtx_stream"
+    fn gl_upload_vtx_sub(buf: u32, off_verts: u64, data: [Vtx]) = "dslx_gl_upload_vtx_sub"
     fn egl_choose_config(dpy: u64) -> u64 = "dslx_egl_choose_config"
     fn egl_create_context(dpy: u64, cfg: u64) -> u64 = "dslx_egl_create_context"
     fn egl_create_pbuffer(dpy: u64, cfg: u64, w: i32, h: i32) -> u64 = "dslx_egl_create_pbuffer"
@@ -253,6 +258,7 @@ pub struct EglState {
     win_h: u32 = 800
     scale: f32 = 1.0
     msaa: u32 = 4
+    is_software: u32 = 0
     dual_src: u32 = 0
     fetch_kind: i32 = 0
     context_lost: u32 = 0
@@ -303,6 +309,7 @@ pub fn egl_init_context(mut egl: EglState, wl_display: u64, wl_surface: u64, w: 
     egl.oom_flag = 0
     egl.sized = 1
 
+    GlShim.egl_preinit()
     let dpy = Egl.get_display(wl_display)
     if dpy == EGL_NO_DISPLAY {
         return 0
@@ -340,7 +347,8 @@ pub fn egl_init_context(mut egl: EglState, wl_display: u64, wl_surface: u64, w: 
         return 0
     }
     if surf != EGL_NO_SURFACE {
-        let _ = Egl.swap_interval(dpy, 1)
+        // Non-blocking swap on Wayland avoids stalling pointer/tablet input polling
+        let _ = Egl.swap_interval(dpy, 0)
     }
 
     egl.egl_dpy = dpy
@@ -359,13 +367,19 @@ pub fn egl_init_context(mut egl: EglState, wl_display: u64, wl_surface: u64, w: 
         Gl.enable(GL_FETCH_PER_SAMPLE_ARM)
     }
 
-    let max_samples = GlShim.gl_get_int(GL_MAX_SAMPLES)
-    if max_samples >= 4 {
-        egl.msaa = 4
-    } else if max_samples >= 2 {
-        egl.msaa = 2
-    } else {
+    egl.is_software = if GlShim.gl_is_software() != 0 { 1 } else { 0 }
+    if egl.is_software != 0 {
+        // Drop to 1x MSAA on software llvmpipe/swrast for responsive drawing
         egl.msaa = 1
+    } else {
+        let max_samples = GlShim.gl_get_int(GL_MAX_SAMPLES)
+        if max_samples >= 4 {
+            egl.msaa = 4
+        } else if max_samples >= 2 {
+            egl.msaa = 2
+        } else {
+            egl.msaa = 1
+        }
     }
     Gl.disable(GL_DITHER)
     egl.initialized = 1
