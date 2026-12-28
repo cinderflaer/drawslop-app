@@ -4,6 +4,10 @@
 
 A vector drawing app for iPad, Android tablets and Windows that feels like a sketchbook. Every stroke stays an editable path: change its brush, texture, width or shape after you drew it. Watercolour flows between strokes, oil carries colour along its bristles, and all of it stays vector.
 
+<a href="https://drawslop.pages.dev/film.mp4"><img src="assets/film.webp" width="720" alt="A few seconds of the Drawslop film: a sketch of a wave turns into an oil painting. Click to watch all of it."></a>
+
+[Watch the film](https://drawslop.pages.dev/film.mp4) (two minutes, with music). Everything painted in it is painted by the app.
+
 **This program is vibe coded.** Nearly all of the code was written by AI models, steered and tested by one person who draws. It has a lot of tests, but nobody has read every line. Keep copies of drawings you care about.
 
 Downloads: <https://drawslop.pages.dev>. What does not work yet: [docs/KNOWN-PROBLEMS.md](docs/KNOWN-PROBLEMS.md).
