@@ -1,0 +1,77 @@
+/// Linux native EGL + OpenGL ES 3.2 GPU host exports (18 ds_* ops).
+/// Stub implementation for Wave 1A; replaced by graphics-eng in Wave 1B.
+namespace drawslop_linux
+
+pub fn gpu_init_impl(_wl_display: u64, _wl_surface: u64, _w: u32, _h: u32, _scale: f32) -> i32 { 0 }
+
+pub fn gpu_resize_impl(_w: u32, _h: u32, _scale: f32) {}
+
+pub fn gpu_shutdown_impl() {}
+
+pub fn gpu_upload_font_atlas_impl(_w: u32, _h: u32, _pixels: [u8]) -> i32 { 0 }
+
+pub fn gpu_upload_pic_impl(_slot: u32, _w: u32, _h: u32, _rgba: [u8]) -> i32 { 0 }
+
+pub fn gpu_upload_photo_impl(_w: u32, _h: u32, _rgba: [u8]) -> i32 { 0 }
+
+pub fn gpu_render_export_impl(_w: u32, _h: u32, _how: [f32], mut _rgba_out: [u8]) -> i32 { 0 }
+
+pub fn gpu_stats_impl(mut gpu_ms: f32, mut tick: f32, mut msaa: u32) {
+    gpu_ms = 0.0
+    tick = 0.0
+    msaa = 1
+}
+
+@export("ds_verts")
+pub fn ds_verts(_at: u64, _v: [Vtx], _keep: u32) -> i32 { 1 }
+
+@export("ds_shapes")
+pub fn ds_shapes(_s: [GShape]) {}
+
+@export("ds_run")
+pub fn ds_run(_slot: u32, _from: u32, _v: [Vtx]) {}
+
+@export("ds_frame")
+pub fn ds_frame(_f: GFrame, _l: [GLayer], _d: [GDraw], _live: [Vtx], _ui: [Vtx], _uc: [GUi]) {}
+
+@export("ds_region")
+pub fn ds_region(_f: GFrame, _l: [GLayer], _d: [GDraw], mut _out: [u8]) -> i32 { 0 }
+
+@export("ds_region_go")
+pub fn ds_region_go(_f: GFrame, _l: [GLayer], _d: [GDraw]) -> i32 { 0 }
+
+@export("ds_region_ahead")
+pub fn ds_region_ahead(_f: GFrame, _l: [GLayer], _d: [GDraw], _from: i32, _left: f32) -> i32 { -2 }
+
+@export("ds_region_get")
+pub fn ds_region_get(_id: i32, _x: u32, _y: u32, _w: u32, _h: u32, _at: u64, _row: u64, mut _out: [u8]) -> i32 { 0 }
+
+@export("ds_texture")
+pub fn ds_texture(_path: [u8]) -> i32 { 0 }
+
+@export("ds_tile")
+pub fn ds_tile(_kind: u32, _slice: u32, _w: u32, _h: u32, _px: [u8]) -> i32 { 1 }
+
+@export("ds_water")
+pub fn ds_water(_slot: u32, _w: u32, _h: u32, _x0: u32, _y0: u32, _x1: u32, _y1: u32, _px: [u8]) -> i32 { 1 }
+
+@export("ds_look")
+pub fn ds_look(_x: u32, _y: u32, _r: u32, mut _o: [f32]) -> i32 { 0 }
+
+@export("ds_sheet")
+pub fn ds_sheet(_w: u32, _h: u32, _px: [u8]) -> i32 { 1 }
+
+@export("ds_shader")
+pub fn ds_shader(_src: [u8], mut _err: [u8]) -> i64 { 0 }
+
+@export("ds_left")
+pub fn ds_left() -> u32 { 0 }
+
+@export("ds_exporting")
+pub fn ds_exporting(_on: u32) {}
+
+@export("ds_doing")
+pub fn ds_doing(_what: [u8]) {}
+
+@export("ds_painted")
+pub fn ds_painted() -> f32 { 1.0 }

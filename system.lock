@@ -23,7 +23,9 @@
     "libglvnd",
     "freetype",
     "fontconfig",
-    "dejavu_fonts"
+    "dejavu_fonts",
+    "libpng",
+    "libjpeg_turbo"
   ],
   "x86_64_linux": {
     "root_packages": [
@@ -57,6 +59,9 @@
       "/nix/store/6xykgw2bgwf1hc3299142m17xf4qzkys-jq-1.8.2-bin",
       "/nix/store/08dv67w585sm3qpmnl8nr78j6xfi03fz-jq-1.8.2",
       "/nix/store/270lhqjk19l9fbq4ya2j6cp39qkw111v-libglvnd-1.7.0",
+      "/nix/store/xhdyl7fr66lavrjzfmcmb1inlvyc2ix9-libjpeg-turbo-3.1.4-bin",
+      "/nix/store/k9npf1mzkkcdmi71hkw2ajrm2n4qf5sv-libjpeg-turbo-3.1.4",
+      "/nix/store/nk87k639sj3p14r77w674snz6zad64ia-libpng-apng-1.6.59",
       "/nix/store/d4q2343h3kyxwsg703ivll3gjf4chzam-libxkbcommon-1.13.1",
       "/nix/store/jwc6j4kdg0nnz2y118lz6pl89knnby4c-clang-wrapper-21.1.8",
       "/nix/store/i4wdbr5n9zcrg5mza4dfg4jg7c02q873-lld-21.1.8",
@@ -1669,6 +1674,19 @@
         "sig": "cache.nixos.org-1:CeY5NagoGU8AKp8A3oZjWvr6YjyXLSnqkdiMi+iO9dVJXrP9isr6mGvO4boQbhMcnKP93GZ1f1w3SuR0LbCpAQ=="
       },
       {
+        "path": "/nix/store/k9npf1mzkkcdmi71hkw2ajrm2n4qf5sv-libjpeg-turbo-3.1.4",
+        "url": "nar/0abad3v3in645wzyx1v01csssq176l90i21ws4w2iwrwg2jfxprc.nar.zst",
+        "compression": "zstd",
+        "file_hash": "sha256:00d5wvm8g60widaib4sdjy6wqj4vfzhmvggyc1bz73h154ncqpj4",
+        "file_size": 399633,
+        "nar_hash": "sha256:0abad3v3in645wzyx1v01csssq176l90i21ws4w2iwrwg2jfxprc",
+        "nar_size": 2057832,
+        "references": [
+          "pagq7gjgxqbi09g0091x2cxwq2kwxyx8-glibc-2.42-103"
+        ],
+        "sig": "cache.nixos.org-1:gKbsacUccwTgjfPmB/Vh4Okabbdkw3KjkjQThRfqKHM7NNwxpn0u5O7sx6GY0BIi+dCL56oUe+QRsjkumLQCAA=="
+      },
+      {
         "path": "/nix/store/k9xrx25rwpayzjrhr6wfcwkbyqi124pp-gzip-1.14",
         "url": "nar/1c9css7ry85f6c2gfl9wlig0ij7v9da7ifyl2rw77a5px266c82f.nar.zst",
         "compression": "zstd",
@@ -2492,6 +2510,20 @@
           "xd05wl3vwfly9icsyh6psiirlkzp7gcs-libxml2-2.15.4"
         ],
         "sig": "cache.nixos.org-1:YMj6l1p3jl81SXYgbtOGEu2ZxLHZgB04cmwQI6lSR73lXCty6nFCEP2+xyXpLh1fvw1LXdMiOhI0V9LyMBxcDA=="
+      },
+      {
+        "path": "/nix/store/xhdyl7fr66lavrjzfmcmb1inlvyc2ix9-libjpeg-turbo-3.1.4-bin",
+        "url": "nar/0mm4j0hlm01wvzlbxmd61qqqx9x2b0xlch0ja1qhmp7c1g9hbjzr.nar.zst",
+        "compression": "zstd",
+        "file_hash": "sha256:032km7v31lcj6q80xisn1hk502l9dxfhz0yvksrdpg1xr0schd7y",
+        "file_size": 117743,
+        "nar_hash": "sha256:0mm4j0hlm01wvzlbxmd61qqqx9x2b0xlch0ja1qhmp7c1g9hbjzr",
+        "nar_size": 352736,
+        "references": [
+          "k9npf1mzkkcdmi71hkw2ajrm2n4qf5sv-libjpeg-turbo-3.1.4",
+          "pagq7gjgxqbi09g0091x2cxwq2kwxyx8-glibc-2.42-103"
+        ],
+        "sig": "cache.nixos.org-1:lty1JLMB0DlCdRVrr8NqzPU3Dj0X/Cgcdj6U4p9WyEcYzB3Qvz0++I7a9evZ8u6vq/BM6TPVFvhDBj0k235eCw=="
       },
       {
         "path": "/nix/store/xhpj0jalvkgl7gzwwm25pfiny9fdzv8i-perl5.42.3-Try-Tiny-0.31",

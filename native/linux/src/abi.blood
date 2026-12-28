@@ -1,0 +1,38 @@
+/// C-ABI wire structs shared between drawslop (src/host.blood) and drawslop_linux.
+namespace drawslop_linux
+
+@repr(C) @derive(Copy)
+pub struct Ev { kind: u32 = 0, dev: u32 = 0, id: u32 = 0, flags: u32 = 0, key: u32 = 0, t: u32 = 0, x: f32 = 0.0, y: f32 = 0.0, p: f32 = 0.0, tx: f32 = 0.0, ty: f32 = 0.0, tw: f32 = 0.0 }
+
+@repr(C) @derive(Copy)
+pub struct Vtx { x: f32 = 0.0, y: f32 = 0.0, u: f32 = 0.0, v: f32 = 0.0, a: f32 = 1.0, w: f32 = 0.0, t: f32 = 0.0, s: u32 = 0 }
+
+@repr(C) @derive(Copy)
+pub struct GShape { r0: f32 = 0.0, g0: f32 = 0.0, b0: f32 = 0.0, a0: f32 = 1.0, r1: f32 = 0.0, g1: f32 = 0.0, b1: f32 = 0.0, a1: f32 = 1.0, mat: f32 = 0.0, scale: f32 = 1.0, amount: f32 = 0.5, angle: f32 = 0.0, soft: f32 = 0.0, rough: f32 = 0.0, follow: f32 = 0.0, seed: f32 = 0.0 }
+
+@repr(C) @derive(Copy)
+pub struct GDraw { kind: u32 = 0, start: u32 = 0, count: u32 = 0, src: u32 = 0, row: u32 = 0, cost: u32 = 0, ver: u32 = 0, more: u32 = 0, x0: f32 = 0.0, y0: f32 = 0.0, x1: f32 = 0.0, y1: f32 = 0.0 }
+
+@repr(C) @derive(Copy)
+pub struct GLayer { first: u32 = 0, count: u32 = 0, opacity: f32 = 1.0, blend: u32 = 0, clip: u32 = 0, dirty: u32 = 1, visible: u32 = 1, tex: u32 = 0, grain: u32 = 0, ink0: u32 = 0, ink1: u32 = 0, ink2: u32 = 0, ink3: u32 = 0, part: u32 = 0, state: u32 = 0, how: u32 = 0, v0: f32 = 1.0, v1: f32 = 0.0, v2: f32 = 0.0, v3: f32 = 0.0, v4: f32 = 1.0, v5: f32 = 0.0, v6: f32 = 0.0, v7: f32 = 0.0 }
+
+@repr(C) @derive(Copy)
+pub struct GUi { kind: u32 = 0, start: u32 = 0, count: u32 = 0, tex: u32 = 0, x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0 }
+
+@repr(C) @derive(Copy)
+pub struct GFrame {
+    m0: f32 = 1.0, m1: f32 = 0.0, m2: f32 = 0.0, m3: f32 = 0.0, m4: f32 = 1.0, m5: f32 = 0.0
+    w: f32 = 0.0, h: f32 = 0.0
+    ax: f32 = 0.0, ay: f32 = 0.0, aw: f32 = 0.0, ah: f32 = 0.0
+    br: f32 = 1.0, bg: f32 = 1.0, bb: f32 = 1.0, ba: f32 = 1.0
+    dr: f32 = 0.1, dg: f32 = 0.1, db: f32 = 0.1, da: f32 = 1.0
+    paper: f32 = 0.0, time: f32 = 0.0, grid: f32 = 0.0, nav: f32 = 0.0
+    px: f32 = 0.0, py: f32 = 0.0, pw: f32 = 0.0, ph: f32 = 0.0, pa: f32 = 0.0, p0: f32 = 0.0, p1: f32 = 0.0, p2: f32 = 0.0
+    sw: f32 = 0.0, sa: f32 = 0.0, sg: f32 = 0.0, s0: f32 = 0.0
+}
+
+@repr(C) @derive(Copy)
+pub struct GInfo { w: f32 = 0.0, h: f32 = 0.0, scale: f32 = 1.0, ms: f32 = 0.0, cpu: f32 = 0.0, tick: f32 = 0.0, ok: u32 = 0, msaa: u32 = 0 }
+
+@repr(C) @derive(Copy)
+pub struct Glyph { u0: f32 = 0.0, v0: f32 = 0.0, u1: f32 = 0.0, v1: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0, ox: f32 = 0.0, oy: f32 = 0.0, adv: f32 = 0.0 }

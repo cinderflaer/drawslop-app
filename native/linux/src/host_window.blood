@@ -1,0 +1,108 @@
+/// Linux native window, input, font, image, and OS filesystem host exports (24 ds_* ops).
+/// Stub implementation for Wave 1A; replaced by window-eng in Wave 1B.
+namespace drawslop_linux
+
+pub fn window_dims_impl(mut w: f32, mut h: f32, mut scale: f32) {
+    w = 1280.0
+    h = 800.0
+    scale = 1.0
+}
+
+pub fn image_decode_rgba_impl(_path: [u8], _max_dim: u32, mut out_w: u32, mut out_h: u32) -> Vec<u8> {
+    out_w = 0
+    out_h = 0
+    []
+}
+
+@export("ds_open")
+pub fn ds_open() -> i32 { 0 }
+
+@export("ds_info")
+pub fn ds_info(mut i: GInfo) {
+    let w: f32 = 0.0
+    let h: f32 = 0.0
+    let scale: f32 = 1.0
+    window_dims(mut w, mut h, mut scale)
+    let gpu_ms: f32 = 0.0
+    let tick: f32 = 0.0
+    let msaa: u32 = 0
+    gpu_stats(mut gpu_ms, mut tick, mut msaa)
+    i.w = w
+    i.h = h
+    i.scale = scale
+    i.ms = 0.0
+    i.cpu = gpu_ms
+    i.tick = tick
+    i.ok = 0
+    i.msaa = msaa
+}
+
+@export("ds_pump")
+pub fn ds_pump(mut _evs: [Ev], _wait_ms: u32) -> i64 { -1 }
+
+@export("ds_peek")
+pub fn ds_peek(mut _evs: [Ev]) -> i64 { 0 }
+
+@export("ds_glyphs")
+pub fn ds_glyphs(mut g: [Glyph]) {
+    for idx in 0..g.len() {
+        g[idx] = Glyph { adv: 7.0 }
+    }
+}
+
+@export("ds_hands")
+pub fn ds_hands() -> i32 { 0 }
+
+@export("ds_export")
+pub fn ds_export(_path: [u8], _w: u32, _h: u32, _how: [f32]) -> i32 { 0 }
+
+@export("ds_share")
+pub fn ds_share(_path: [u8]) -> i32 { 0 }
+
+@export("ds_opened")
+pub fn ds_opened(mut _out: [u8]) -> i64 { 0 }
+
+@export("ds_dialog")
+pub fn ds_dialog(_kind: u32, mut _out: [u8]) -> i64 { 0 }
+
+@export("ds_files")
+pub fn ds_files(_dir: [u8], mut _out: [u8]) -> i64 { 0 }
+
+@export("ds_image")
+pub fn ds_image(_kind: u32, _path: [u8], mut _out: [u8]) -> i32 { 0 }
+
+@export("ds_grey")
+pub fn ds_grey(_path: [u8], _most: u32, mut _out: [u8], mut _size: [f32]) -> i32 { 0 }
+
+@export("ds_pic")
+pub fn ds_pic(_slot: u32, _path: [u8]) -> i32 { 0 }
+
+@export("ds_put")
+pub fn ds_put(_path: [u8], _data: [u8]) -> i32 { -1 }
+
+@export("ds_photo")
+pub fn ds_photo(_path: [u8], mut _size: [f32]) -> i32 { 0 }
+
+@export("ds_reveal")
+pub fn ds_reveal(_path: [u8]) {}
+
+@export("ds_datadir")
+pub fn ds_datadir(mut _out: [u8]) -> i64 { 0 }
+
+@export("ds_mtime")
+pub fn ds_mtime(_path: [u8]) -> u64 { 0 }
+
+@export("ds_cursor")
+pub fn ds_cursor(_kind: u32) {}
+
+@export("ds_fullscreen")
+pub fn ds_fullscreen() -> i32 { 0 }
+
+@export("ds_typing")
+pub fn ds_typing(_on: u32) {}
+
+@export("ds_title")
+pub fn ds_title(_t: [u8]) {}
+
+@export("ds_export_log")
+pub fn ds_export_log(_what: [u8], _path: [u8]) {}

@@ -1,0 +1,7 @@
+Package {
+    name: "drawslop_linux"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["ds_*", "wl_*", "egl*", "gl*", "xkb_*", "FT_*", "Fc*", "png_*", "tj*", "jpeg_*", "dslx_*"]
+    }
+}

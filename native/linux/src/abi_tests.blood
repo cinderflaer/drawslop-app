@@ -1,0 +1,36 @@
+namespace drawslop_linux
+
+test "abi structs construct with expected defaults" {
+    let e = Ev {}
+    let v = Vtx {}
+    let s = GShape {}
+    let d = GDraw {}
+    let l = GLayer {}
+    let u = GUi {}
+    let f = GFrame {}
+    let i = GInfo {}
+    let g = Glyph {}
+    assert(e.kind == 0)
+    assert(v.a == 1.0)
+    assert(s.scale == 1.0)
+    assert(d.kind == 0)
+    assert(l.visible == 1)
+    assert(u.kind == 0)
+    assert(f.m0 == 1.0 && f.m4 == 1.0)
+    assert(i.scale == 1.0)
+    assert(g.adv == 0.0)
+}
+
+test "bridge defaults report valid dimensions and stats" {
+    let w: f32 = 0.0
+    let h: f32 = 0.0
+    let scale: f32 = 0.0
+    window_dims(mut w, mut h, mut scale)
+    assert(w == 1280.0 && h == 800.0 && scale == 1.0)
+
+    let gpu_ms: f32 = -1.0
+    let tick: f32 = -1.0
+    let msaa: u32 = 0
+    gpu_stats(mut gpu_ms, mut tick, mut msaa)
+    assert(gpu_ms == 0.0 && tick == 0.0 && msaa == 1)
+}
