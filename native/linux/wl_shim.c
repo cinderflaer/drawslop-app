@@ -23,10 +23,17 @@
 
 #define EV_CAP 2048
 #define MAX_TABLET_TOOLS 16
+#define MAX_TOUCH_POINTS 16
 
 struct pen_tool {
     struct zwp_tablet_tool_v2 *tool;
     int32_t is_eraser;
+};
+
+struct touch_pt {
+    int32_t active;
+    int32_t id;
+    float x, y;
 };
 
 static struct {
@@ -89,6 +96,9 @@ static struct {
     uint32_t pen_pending_kind;
     float pen_x, pen_y, pen_p, pen_tx, pen_ty, pen_tw;
     int32_t pen_dirty;
+
+    /* Touch state */
+    struct touch_pt touches[MAX_TOUCH_POINTS];
 
     /* Ring buffer */
     DsEv q[EV_CAP];
@@ -538,34 +548,74 @@ static const struct wl_keyboard_listener kb_l = {
 };
 
 /* ---- wl_touch listener ---- */
+static void touch_set(int32_t id, float x, float y) {
+    int free_idx = -1;
+    for (int i = 0; i < MAX_TOUCH_POINTS; i++) {
+        if (g_wl.touches[i].active && g_wl.touches[i].id == id) {
+            g_wl.touches[i].x = x;
+            g_wl.touches[i].y = y;
+            return;
+        }
+        if (!g_wl.touches[i].active && free_idx < 0) free_idx = i;
+    }
+    if (free_idx >= 0) {
+        g_wl.touches[free_idx].active = 1;
+        g_wl.touches[free_idx].id = id;
+        g_wl.touches[free_idx].x = x;
+        g_wl.touches[free_idx].y = y;
+    }
+}
+
+static void touch_take(int32_t id, float *out_x, float *out_y) {
+    for (int i = 0; i < MAX_TOUCH_POINTS; i++) {
+        if (g_wl.touches[i].active && g_wl.touches[i].id == id) {
+            *out_x = g_wl.touches[i].x;
+            *out_y = g_wl.touches[i].y;
+            g_wl.touches[i].active = 0;
+            return;
+        }
+    }
+}
+
 static void touch_down(void *data, struct wl_touch *t, uint32_t serial, uint32_t time, struct wl_surface *s, int32_t id, wl_fixed_t x, wl_fixed_t y) {
     (void)data; (void)t; (void)serial; (void)s;
+    float fx = (float)wl_fixed_to_double(x) * g_wl.scale;
+    float fy = (float)wl_fixed_to_double(y) * g_wl.scale;
+    touch_set(id, fx, fy);
     DsEv ev = {0};
     ev.kind = 1; ev.dev = 2; ev.id = (uint32_t)(id + 1); ev.flags = g_wl.mods; ev.t = time;
-    ev.x = (float)wl_fixed_to_double(x) * g_wl.scale;
-    ev.y = (float)wl_fixed_to_double(y) * g_wl.scale;
+    ev.x = fx;
+    ev.y = fy;
     ev.p = 0.5f;
     q_push(ev);
 }
 static void touch_up(void *data, struct wl_touch *t, uint32_t serial, uint32_t time, int32_t id) {
     (void)data; (void)t; (void)serial;
+    float fx = 0.0f, fy = 0.0f;
+    touch_take(id, &fx, &fy);
     DsEv ev = {0};
     ev.kind = 3; ev.dev = 2; ev.id = (uint32_t)(id + 1); ev.flags = g_wl.mods; ev.t = time;
+    ev.x = fx;
+    ev.y = fy;
     ev.p = 0.5f;
     q_push(ev);
 }
 static void touch_motion(void *data, struct wl_touch *t, uint32_t time, int32_t id, wl_fixed_t x, wl_fixed_t y) {
     (void)data; (void)t;
+    float fx = (float)wl_fixed_to_double(x) * g_wl.scale;
+    float fy = (float)wl_fixed_to_double(y) * g_wl.scale;
+    touch_set(id, fx, fy);
     DsEv ev = {0};
     ev.kind = 2; ev.dev = 2; ev.id = (uint32_t)(id + 1); ev.flags = g_wl.mods; ev.t = time;
-    ev.x = (float)wl_fixed_to_double(x) * g_wl.scale;
-    ev.y = (float)wl_fixed_to_double(y) * g_wl.scale;
+    ev.x = fx;
+    ev.y = fy;
     ev.p = 0.5f;
     q_push(ev);
 }
 static void touch_frame(void *data, struct wl_touch *t) { (void)data; (void)t; }
 static void touch_cancel(void *data, struct wl_touch *t) {
     (void)data; (void)t;
+    memset(g_wl.touches, 0, sizeof(g_wl.touches));
     DsEv ev = {0};
     ev.kind = 11; ev.dev = 2; ev.flags = 128;
     q_push(ev);
@@ -1007,7 +1057,9 @@ int32_t dslx_wl_pump(uint32_t wait_ms) {
 }
 
 int32_t dslx_wl_peek(void) {
-    return wl_poll_dispatch(0);
+    if (g_wl.q_head != g_wl.q_tail) return 1;
+    if (wl_poll_dispatch(0) < 0) return -1;
+    return (g_wl.q_head != g_wl.q_tail) ? 1 : 0;
 }
 
 int32_t dslx_wl_pop_event(DsEv *out) {
