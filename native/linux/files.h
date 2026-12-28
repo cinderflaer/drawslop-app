@@ -54,6 +54,12 @@ static std::string linuxEnsureSaveExt(std::string path, uint32_t k) {
 static int linuxRunCapture(const std::vector<std::string> &args, std::string &stdoutOut) {
   stdoutOut.clear();
   if (args.empty()) return -1;
+  // Build argv in parent before fork() so child only executes async-signal-safe syscalls.
+  std::vector<char *> argv;
+  argv.reserve(args.size() + 1);
+  for (const auto &a : args) argv.push_back(const_cast<char *>(a.c_str()));
+  argv.push_back(nullptr);
+
   int pipefd[2];
   if (pipe(pipefd) != 0) return -1;
 
@@ -73,10 +79,6 @@ static int linuxRunCapture(const std::vector<std::string> &args, std::string &st
       dup2(devnull, STDERR_FILENO);
       if (devnull > 2) close(devnull);
     }
-    std::vector<char *> argv;
-    argv.reserve(args.size() + 1);
-    for (const auto &a : args) argv.push_back(const_cast<char *>(a.c_str()));
-    argv.push_back(nullptr);
     execvp(argv[0], argv.data());
     _exit(127);
   }
@@ -103,6 +105,12 @@ static int linuxRunCapture(const std::vector<std::string> &args, std::string &st
 // Launches a detached process (double-fork to avoid zombies) with no shell.
 static void linuxSpawnDetached(const std::vector<std::string> &args) {
   if (args.empty()) return;
+  // Build argv in parent before fork() so child only executes async-signal-safe syscalls.
+  std::vector<char *> argv;
+  argv.reserve(args.size() + 1);
+  for (const auto &a : args) argv.push_back(const_cast<char *>(a.c_str()));
+  argv.push_back(nullptr);
+
   const pid_t pid = fork();
   if (pid < 0) return;
   if (pid == 0) {
@@ -115,10 +123,6 @@ static void linuxSpawnDetached(const std::vector<std::string> &args) {
         dup2(devnull, STDERR_FILENO);
         if (devnull > 2) close(devnull);
       }
-      std::vector<char *> argv;
-      argv.reserve(args.size() + 1);
-      for (const auto &a : args) argv.push_back(const_cast<char *>(a.c_str()));
-      argv.push_back(nullptr);
       execvp(argv[0], argv.data());
       _exit(127);
     }
@@ -269,10 +273,14 @@ API int64_t ds_dialog(uint32_t k, uint8_t *o, size_t n) {
   std::string picked;
   int rc = linuxRunCapture(zargs, picked);
   if (rc == 127) {
+    std::string kStart = ".";
+    if (save) {
+      kStart = (!proposed.empty() && proposed[0] == '-') ? ("./" + proposed) : proposed;
+    }
     std::vector<std::string> kargs = {
         "kdialog",
         save ? "--getsavefilename" : "--getopenfilename",
-        save ? proposed : ".",
+        kStart,
         kFilters[k],
         "--title",
         titles[k],
@@ -311,6 +319,7 @@ API uint32_t ds_left(void) {
     }
     fclose(f);
   }
+  if (left <= 0.0) return 0;
   if (getenv("DS_SCRIPT")) {
     if (const char *z = getenv("DS_LEFT"); z && *z) {
       long a = 0, r = 0;
@@ -321,7 +330,6 @@ API uint32_t ds_left(void) {
       left = atof(z) - (double)r * (double)sysconf(_SC_PAGESIZE) / 1048576.0;
     }
   }
-  if (left <= 0.0) return 0;
   return (uint32_t)std::clamp(left, 1.0, 1e6);
 }
 

@@ -116,14 +116,14 @@ static void linuxPngReadCb(png_structp png, png_bytep dst, png_size_t n) {
   m->pos += n;
 }
 
-static bool linuxDecodePng(const uint8_t *data, size_t len, std::vector<uint8_t> &out, int &outW, int &outH) {
-  if (!data || len < 8 || png_sig_cmp(data, 0, 8) != 0) return false;
+static bool linuxDecodePngImpl(
+    const uint8_t *data, size_t len, std::vector<uint8_t> &out, std::vector<png_bytep> &rows,
+    int &outW, int &outH) {
   png_structp png = png_create_read_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
   if (!png) return false;
   png_infop info = png_create_info_struct(png);
   if (!info) { png_destroy_read_struct(&png, nullptr, nullptr); return false; }
 
-  std::vector<png_bytep> rows;
   if (setjmp(png_jmpbuf(png))) {
     png_destroy_read_struct(&png, &info, nullptr);
     out.clear();
@@ -161,6 +161,16 @@ static bool linuxDecodePng(const uint8_t *data, size_t len, std::vector<uint8_t>
   png_read_end(png, nullptr);
   png_destroy_read_struct(&png, &info, nullptr);
 
+  outW = (int)w;
+  outH = (int)h;
+  return true;
+}
+
+static bool linuxDecodePng(const uint8_t *data, size_t len, std::vector<uint8_t> &out, int &outW, int &outH) {
+  if (!data || len < 8 || png_sig_cmp(data, 0, 8) != 0) return false;
+  std::vector<png_bytep> rows;
+  if (!linuxDecodePngImpl(data, len, out, rows, outW, outH)) return false;
+
   // Premultiply RGB by alpha before any resampling.
   for (size_t i = 0; i < out.size(); i += 4) {
     const uint32_t a = out[i + 3];
@@ -172,8 +182,6 @@ static bool linuxDecodePng(const uint8_t *data, size_t len, std::vector<uint8_t>
       out[i + 2] = (uint8_t)((out[i + 2] * a + 127) / 255);
     }
   }
-  outW = (int)w;
-  outH = (int)h;
   return true;
 }
 
@@ -191,17 +199,15 @@ static void linuxJpegErrorExit(j_common_ptr cinfo) {
 
 static void linuxJpegOutputMessage(j_common_ptr) {}
 
-static bool linuxDecodeJpeg(const uint8_t *data, size_t len, std::vector<uint8_t> &out, int &outW, int &outH) {
-  if (!data || len < 3 || data[0] != 0xFF || data[1] != 0xD8) return false;
-  const int orient = linuxJpegExifOrientation(data, len);
-
+static bool linuxDecodeJpegImpl(
+    const uint8_t *data, size_t len, std::vector<uint8_t> &out, std::vector<uint8_t> &rowBuf,
+    int &outW, int &outH) {
   jpeg_decompress_struct cinfo = {};
   LinuxJpegErr jerr = {};
   cinfo.err = jpeg_std_error(&jerr.pub);
   jerr.pub.error_exit = linuxJpegErrorExit;
   jerr.pub.output_message = linuxJpegOutputMessage;
 
-  std::vector<uint8_t> rowBuf;
   if (setjmp(jerr.jb)) {
     jpeg_destroy_decompress(&cinfo);
     out.clear();
@@ -241,7 +247,17 @@ static bool linuxDecodeJpeg(const uint8_t *data, size_t len, std::vector<uint8_t
   jpeg_finish_decompress(&cinfo);
   jpeg_destroy_decompress(&cinfo);
 
-  int iw = (int)w, ih = (int)h;
+  outW = (int)w;
+  outH = (int)h;
+  return true;
+}
+
+static bool linuxDecodeJpeg(const uint8_t *data, size_t len, std::vector<uint8_t> &out, int &outW, int &outH) {
+  if (!data || len < 3 || data[0] != 0xFF || data[1] != 0xD8) return false;
+  const int orient = linuxJpegExifOrientation(data, len);
+  std::vector<uint8_t> rowBuf;
+  int iw = 0, ih = 0;
+  if (!linuxDecodeJpegImpl(data, len, out, rowBuf, iw, ih)) return false;
   linuxApplyOrientation(out, iw, ih, orient);
   outW = iw;
   outH = ih;
@@ -405,21 +421,16 @@ static std::vector<uint8_t> linuxDecode(const std::string &path, int most, int h
 
 // ---- PNG & JPEG encode (premultiplied RGBA -> straight PNG/JPEG, atomic rename) ----
 
-static bool linuxWritePng(
-    const std::string &part, const uint8_t *rgba, UINT w, UINT h, UINT pitch,
-    float res, const std::atomic<bool> *no) {
-  FILE *f = fopen(part.c_str(), "wb");
-  if (!f) return false;
-
+static bool linuxWritePngImpl(
+    FILE *f, const uint8_t *rgba, UINT w, UINT h, UINT pitch,
+    float res, const std::atomic<bool> *no, uint8_t *row) {
   png_structp png = png_create_write_struct(PNG_LIBPNG_VER_STRING, nullptr, nullptr, nullptr);
-  if (!png) { fclose(f); return false; }
+  if (!png) return false;
   png_infop info = png_create_info_struct(png);
-  if (!info) { png_destroy_write_struct(&png, nullptr); fclose(f); return false; }
+  if (!info) { png_destroy_write_struct(&png, nullptr); return false; }
 
-  std::vector<uint8_t> row((size_t)w * 4);
   if (setjmp(png_jmpbuf(png))) {
     png_destroy_write_struct(&png, &info);
-    fclose(f);
     return false;
   }
 
@@ -435,7 +446,6 @@ static bool linuxWritePng(
   for (UINT y = 0; y < h; y++) {
     if (no && *no) {
       png_destroy_write_struct(&png, &info);
-      fclose(f);
       return false;
     }
     const uint8_t *src = rgba + (size_t)y * pitch;
@@ -457,31 +467,36 @@ static bool linuxWritePng(
         row[x * 4 + 3] = a;
       }
     }
-    png_write_row(png, row.data());
+    png_write_row(png, row);
   }
 
   png_write_end(png, nullptr);
   png_destroy_write_struct(&png, &info);
-  const bool ok = !ferror(f) && fclose(f) == 0;
-  return ok;
+  return true;
 }
 
-static bool linuxWriteJpeg(
+static bool linuxWritePng(
     const std::string &part, const uint8_t *rgba, UINT w, UINT h, UINT pitch,
-    float res, float quality, const std::atomic<bool> *no) {
+    float res, const std::atomic<bool> *no) {
   FILE *f = fopen(part.c_str(), "wb");
   if (!f) return false;
+  std::vector<uint8_t> row((size_t)w * 4);
+  const bool wrote = linuxWritePngImpl(f, rgba, w, h, pitch, res, no, row.data());
+  const bool closed = !ferror(f) && fclose(f) == 0;
+  return wrote && closed;
+}
 
+static bool linuxWriteJpegImpl(
+    FILE *f, const uint8_t *rgba, UINT w, UINT h, UINT pitch,
+    float res, float quality, const std::atomic<bool> *no, uint8_t *row) {
   jpeg_compress_struct cinfo = {};
   LinuxJpegErr jerr = {};
   cinfo.err = jpeg_std_error(&jerr.pub);
   jerr.pub.error_exit = linuxJpegErrorExit;
   jerr.pub.output_message = linuxJpegOutputMessage;
 
-  std::vector<uint8_t> row((size_t)w * 3);
   if (setjmp(jerr.jb)) {
     jpeg_destroy_compress(&cinfo);
-    fclose(f);
     return false;
   }
 
@@ -505,7 +520,6 @@ static bool linuxWriteJpeg(
   for (UINT y = 0; y < h; y++) {
     if (no && *no) {
       jpeg_destroy_compress(&cinfo);
-      fclose(f);
       return false;
     }
     const uint8_t *src = rgba + (size_t)y * pitch;
@@ -524,14 +538,24 @@ static bool linuxWriteJpeg(
         row[x * 3 + 2] = (uint8_t)std::min(255.f, src[x * 4 + 2] / al + 0.5f);
       }
     }
-    JSAMPROW rp = row.data();
+    JSAMPROW rp = row;
     jpeg_write_scanlines(&cinfo, &rp, 1);
   }
 
   jpeg_finish_compress(&cinfo);
   jpeg_destroy_compress(&cinfo);
-  const bool ok = !ferror(f) && fclose(f) == 0;
-  return ok;
+  return true;
+}
+
+static bool linuxWriteJpeg(
+    const std::string &part, const uint8_t *rgba, UINT w, UINT h, UINT pitch,
+    float res, float quality, const std::atomic<bool> *no) {
+  FILE *f = fopen(part.c_str(), "wb");
+  if (!f) return false;
+  std::vector<uint8_t> row((size_t)w * 3);
+  const bool wrote = linuxWriteJpegImpl(f, rgba, w, h, pitch, res, quality, no, row.data());
+  const bool closed = !ferror(f) && fclose(f) == 0;
+  return wrote && closed;
 }
 
 static bool linuxWriteImage(
