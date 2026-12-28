@@ -71,26 +71,6 @@ pub extern service GpuBridge {
     fn stats(mut gpu_ms: f32, mut tick: f32, mut msaa: u32) = "dslx_gpu_stats"
 }
 
-pub fn gpu_init_impl(_wl_display: u64, _wl_surface: u64, _w: u32, _h: u32, _scale: f32) -> i32 { 0 }
-
-pub fn gpu_resize_impl(_w: u32, _h: u32, _scale: f32) {}
-
-pub fn gpu_shutdown_impl() {}
-
-pub fn gpu_upload_font_atlas_impl(_w: u32, _h: u32, _pixels: [u8]) -> i32 { 0 }
-
-pub fn gpu_upload_pic_impl(_slot: u32, _w: u32, _h: u32, _rgba: [u8]) -> i32 { 0 }
-
-pub fn gpu_upload_photo_impl(_w: u32, _h: u32, _rgba: [u8]) -> i32 { 0 }
-
-pub fn gpu_render_export_impl(_w: u32, _h: u32, _how: [f32], mut _rgba_out: [u8]) -> i32 { 0 }
-
-pub fn gpu_stats_impl(mut gpu_ms: f32, mut tick: f32, mut msaa: u32) {
-    gpu_ms = 0.0
-    tick = 0.0
-    msaa = 1
-}
-
 @export("dslx_gpu_init")
 pub fn dslx_gpu_init(wl_display: u64, wl_surface: u64, w: u32, h: u32, scale: f32) -> i32 {
     provide { std.Unsafe } {
@@ -960,9 +940,13 @@ pub fn ds_shader(src: [u8], mut err: [u8]) -> i64 {
     if src.len() == 0 {
         return 0
     }
-    let s = std.text.from_utf8_slice(src) catch { Malformed => "" }
-    if s.contains("fbm(p*.02*s.scale+s.seed)") {
-        return 0
+    match try std.text.from_utf8_slice(src) {
+        .Ok(s) => {
+            if s.contains("fbm(p*.02*s.scale+s.seed)") {
+                return 0
+            }
+        }
+        .Err(_) => {}
     }
     let msg = std.bytes.of_str("Custom brush shaders are not yet supported on Linux GLES")
     let n = if msg.len() < err.len() { msg.len() } else { err.len() }

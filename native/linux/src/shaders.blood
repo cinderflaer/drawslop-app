@@ -272,19 +272,22 @@ pub fn vs_has_vertex_inputs(vs_idx: u32) -> bool {
     vs_idx != VS_QUAD && vs_idx != VS_COV
 }
 
-priv fn read_shader_src_str(name: str) -> str needs { GlShim, std.Unsafe } {
+priv fn read_shader_src_str(name: str) -> Option<str> needs { GlShim, std.Unsafe } {
     let nb = std.bytes.of_str(name)
     let raw = GlShim.shader_src(nb)
     let slen = GlShim.shader_src_len(nb)
     if raw == 0 || slen == 0 {
-        return ""
+        return .None
     }
     let buf: Vec<u8> = Vec.with_capacity(slen)
     let p = std.ffi.Ptr.from_raw<u8>(raw)
     for i in 0..slen {
         buf.push(std.ffi.Ptr.read_at(p, i))
     }
-    std.text.from_utf8(buf) catch { Malformed => "" }
+    match try std.text.from_utf8(buf) {
+        .Ok(s) => .Some(s)
+        .Err(_) => .None
+    }
 }
 
 pub fn compile_gl_shader(kind: u32, src: str) -> u32 needs { Gl, GlShim } {
@@ -380,27 +383,38 @@ pub fn shader_bank_init(mut bank: ShaderBank, dual_src: bool, fetch_kind: i32) -
 
     let all_ok = true
     for i in 0..VS_COUNT {
-        let src = read_shader_src_str(vs_stage_name(i))
-        let id = compile_gl_shader(GL_VERTEX_SHADER, src)
+        let id: u32 = match read_shader_src_str(vs_stage_name(i)) {
+            .Some(src) => compile_gl_shader(GL_VERTEX_SHADER, src)
+            .None => 0
+        }
         std.ffi.MutPtr.write_at(vs_p, i.to_u64(), id)
         if id == 0 { all_ok = false }
     }
     for i in 0..PS_COUNT {
-        let src = read_shader_src_str(ps_stage_name(i))
-        let patched = if i == PS_MIX0 || i == PS_MIX1 {
-            patch_psmix(src, dual_src, fetch_kind)
-        } else {
-            src
+        let id: u32 = match read_shader_src_str(ps_stage_name(i)) {
+            .Some(src) => {
+                let patched = if i == PS_MIX0 || i == PS_MIX1 {
+                    patch_psmix(src, dual_src, fetch_kind)
+                } else {
+                    src
+                }
+                compile_gl_shader(GL_FRAGMENT_SHADER, patched)
+            }
+            .None => 0
         }
-        let id = compile_gl_shader(GL_FRAGMENT_SHADER, patched)
         std.ffi.MutPtr.write_at(ps_p, i.to_u64(), id)
         if id == 0 { all_ok = false }
     }
     for i in 0..CS_COUNT {
-        let src = read_shader_src_str(cs_stage_name(i))
-        let sh = compile_gl_shader(GL_COMPUTE_SHADER, src)
-        let prog = link_gl_program(sh, 0, i.to_u64())
-        if sh != 0 { Gl.delete_shader(sh) }
+        let prog = match read_shader_src_str(cs_stage_name(i)) {
+            .Some(src) => {
+                let sh = compile_gl_shader(GL_COMPUTE_SHADER, src)
+                let linked = link_gl_program(sh, 0, i.to_u64())
+                if sh != 0 { Gl.delete_shader(sh) }
+                linked
+            }
+            .None => GlProgram {}
+        }
         std.ffi.MutPtr.write_at(cs_p, i.to_u64(), prog)
         if prog.prog == 0 { all_ok = false }
     }
