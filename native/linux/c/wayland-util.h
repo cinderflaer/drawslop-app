@@ -38,6 +38,22 @@ struct wl_array {
 
 typedef int32_t wl_fixed_t;
 
+static inline double wl_fixed_to_double(wl_fixed_t f) {
+    return (double)f / 256.0;
+}
+
+static inline int wl_fixed_to_int(wl_fixed_t f) {
+    return f / 256;
+}
+
+static inline wl_fixed_t wl_fixed_from_double(double d) {
+    return (wl_fixed_t)(d * 256.0);
+}
+
+static inline wl_fixed_t wl_fixed_from_int(int i) {
+    return (wl_fixed_t)(i * 256);
+}
+
 union wl_argument {
     int32_t i;
     uint32_t u;
