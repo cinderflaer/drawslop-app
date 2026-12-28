@@ -29,7 +29,7 @@ Drawings save themselves to `Documents/Drawslop`. The app exports PNG, JPG, SVG,
 
 ## Build it
 
-All of it needs [Blood](https://github.com/anomalyco/blood) **0.0.22**, the language most of the app is written in. Its releases have ready compilers for macOS on Apple silicon and for Linux; its [website](https://blood-lang.org) tells how to install one. Newer versions may work, they were not tried.
+All of it needs [Blood](https://github.com/anomalyco/blood) **0.0.26**, the language most of the app is written in. Its releases have ready compilers for macOS on Apple silicon and for Linux; its [website](https://blood-lang.org) tells how to install one.
 
 **Tests**, on a Mac or Linux: `blood test`. They use a stand-in for the screen, `native/host_stub.c`.
 

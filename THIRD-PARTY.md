@@ -40,7 +40,7 @@ The standard library names these sources for parts the app may use:
 - Packing of files (deflate), written after Zstandard, Copyright (c) Meta Platforms, Inc. and affiliates, BSD License, and libdeflate, Copyright 2016 Eric Biggers, Copyright 2024 Google LLC, MIT License.
 - Some mathematics, after musl, Copyright © 2005-2020 Rich Felker, et al., MIT License, and FDLIBM, Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved: "Developed at SunPro, a Sun Microsystems, Inc. business. Permission to use, copy, modify, and distribute this software is freely granted, provided that this notice is preserved."
 
-The full texts are in Blood's [THIRD-PARTY-NOTICES.md](https://github.com/anomalyco/blood/blob/v0.0.22/THIRD-PARTY-NOTICES.md). The BSD License of Zstandard:
+The full texts are in Blood's [THIRD-PARTY-NOTICES.md](https://github.com/anomalyco/blood/blob/v0.0.26/THIRD-PARTY-NOTICES.md). The BSD License of Zstandard:
 
 ```text
 BSD License
