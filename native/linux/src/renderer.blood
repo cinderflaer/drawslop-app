@@ -1,0 +1,2141 @@
+/// Linux native GLES 3.2 Drawslop renderer.
+/// Faithfully ports native/host_win.cpp + native/win/{ground,pieces,ahead,thumbs}.h + native/android/d3d.h.
+namespace drawslop_linux
+
+// --- Blend modes ---
+pub const BLEND_NONE: u32 = 0
+pub const BLEND_OVER: u32 = 1
+pub const BLEND_ZAP: u32 = 2
+pub const BLEND_NO_COL: u32 = 3
+pub const BLEND_DAB: u32 = 4
+pub const BLEND_ATOP: u32 = 5
+pub const BLEND_MIX: u32 = 6
+pub const BLEND_MUL: u32 = 7
+
+// --- Stencil modes ---
+pub const STENCIL_OFF: u32 = 0
+pub const STENCIL_RIB: u32 = 1
+pub const STENCIL_FAN: u32 = 2
+pub const STENCIL_COV: u32 = 3
+pub const STENCIL_WND: u32 = 4
+pub const STENCIL_UNI: u32 = 5
+pub const STENCIL_INS: u32 = 6
+pub const STENCIL_OUT: u32 = 7
+
+// --- Input layouts ---
+pub const LAYOUT_NONE: u32 = 0
+pub const LAYOUT_VTX: u32 = 1
+pub const LAYOUT_FAN: u32 = 2
+pub const LAYOUT_DAB: u32 = 3
+
+pub const DRAW_GROUND: u32 = 10
+
+@repr(C) @derive(Copy)
+pub struct RectI {
+    left: i32 = 0
+    top: i32 = 0
+    right: i32 = 0
+    bottom: i32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct WarpRows {
+    r0: f32 = 1.0
+    r1: f32 = 0.0
+    r2: f32 = 0.0
+    r3: f32 = 0.0
+    r4: f32 = 0.0
+    r5: f32 = 1.0
+    r6: f32 = 0.0
+    r7: f32 = 0.0
+}
+
+@repr(C) @derive(Copy)
+pub struct TexSlots {
+    t0: u32 = 0
+    t1: u32 = 0
+    t2: u32 = 0
+    t3: u32 = 0
+    t4: u32 = 0
+    t5: u32 = 0
+    t6: u32 = 0
+    t7: u32 = 0
+    t8: u32 = 0
+}
+
+pub fn tex_slots_get(s: TexSlots, slot: i32) -> u32 {
+    match slot {
+        0 => s.t0
+        1 => s.t1
+        2 => s.t2
+        3 => s.t3
+        4 => s.t4
+        5 => s.t5
+        6 => s.t6
+        7 => s.t7
+        8 => s.t8
+        _ => 0
+    }
+}
+
+// --- Pure Blood geometry, hashing & cost helpers ---
+
+pub fn f32_abs(x: f32) -> f32 {
+    if x < 0.0 { -x } else { x }
+}
+
+pub fn f32_min(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+pub fn f32_max(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+pub fn i32_min(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+pub fn i32_max(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+/// Computes the 2x4 affine warp matrix taking a pixel in `now` to the same spot in `was`
+/// (exact port of host_win.cpp:warp()).
+pub fn warp_matrix(
+    w0: f32, w1: f32, w2: f32, w3: f32, w4: f32, w5: f32,
+    n0: f32, n1: f32, n2: f32, n3: f32, n4: f32, n5: f32
+) -> WarpRows {
+    let det = n0 * n4 - n1 * n3
+    if f32_abs(det) < 1e-12 {
+        return WarpRows {}
+    }
+    let a = n4 / det
+    let b = -n1 / det
+    let c = -n3 / det
+    let d = n0 / det
+    let p0 = w0 * a + w1 * c
+    let q0 = w0 * b + w1 * d
+    let t0 = w2 - p0 * n2 - q0 * n5
+    let p1 = w3 * a + w4 * c
+    let q1 = w3 * b + w4 * d
+    let t1 = w5 - p1 * n2 - q1 * n5
+    WarpRows { r0: p0, r1: q0, r2: t0, r3: 0.0, r4: p1, r5: q1, r6: t1, r7: 0.0 }
+}
+
+/// Projects world-space AABB (x0,y0)-(x1,y1) through 2x3 affine matrix `m` into screen scissor box.
+pub fn screen_box(
+    m0: f32, m1: f32, m2: f32, m3: f32, m4: f32, m5: f32,
+    x0: f32, y0: f32, x1: f32, y1: f32,
+    tw: u32, th: u32, old_mode: i32, mut out: RectI
+) -> bool {
+    let a: f32 = 1e30
+    let b: f32 = 1e30
+    let c: f32 = -1e30
+    let d: f32 = -1e30
+    for i in 0..4u32 {
+        let x = if (i & 1) != 0 { x1 } else { x0 }
+        let y = if (i & 2) != 0 { y1 } else { y0 }
+        let u = m0 * x + m1 * y + m2
+        let v = m3 * x + m4 * y + m5
+        a = f32_min(a, u)
+        b = f32_min(b, v)
+        c = f32_max(c, u)
+        d = f32_max(d, v)
+    }
+    let e: f32 = 2.0
+    if old_mode < 0 {
+        let z = f32_abs(m0 * m4 - m1 * m3).to_f64().sqrt().to_f32()
+        if z > 1.0 {
+            e += 2.6 * z
+        }
+    }
+    let l = f32_max(0.0, a - e).to_i32()
+    let t = f32_max(0.0, b - e).to_i32()
+    let r = f32_min(tw.to_f32(), c + e).to_i32()
+    let bot = f32_min(th.to_f32(), d + e).to_i32()
+    out = RectI { left: l, top: t, right: r, bottom: bot }
+    r > l && bot > t
+}
+
+pub fn cell_box(x0: f32, y0: f32, x1: f32, y1: f32, sg: f32, n_grid: i32, mut ox0: i32, mut oy0: i32, mut ox1: i32, mut oy1: i32) {
+    let half = n_grid / 2
+    ox0 = (x0 * sg).to_f64().floor().to_i32() - half
+    oy0 = (y0 * sg).to_f64().floor().to_i32() - half
+    ox1 = (x1 * sg).to_f64().ceil().to_i32() + half
+    oy1 = (y1 * sg).to_f64().ceil().to_i32() + half
+}
+
+pub fn fnv1a_init() -> u64 { 1469598103934665603 }
+
+@overflow(wrap)
+pub fn fnv1a_u32(h: u64, v: u32) -> u64 {
+    (h ^ v.to_u64()) * 1099511628211
+}
+
+@overflow(wrap)
+pub fn fnv1a_u64(h: u64, v: u64) -> u64 {
+    (h ^ v) * 1099511628211
+}
+
+pub fn fnv1a_f32(h: u64, v: f32) -> u64 {
+    fnv1a_u32(h, v.to_bits())
+}
+
+pub fn draw_cost_est(x: GDraw, m0: f32, m1: f32, m2: f32, m3: f32, m4: f32, m5: f32, tw: u32, th: u32) -> f32 {
+    if x.kind == 8 { return 0.0 }
+    let r = RectI {}
+    if x.kind == 10 {
+        return if screen_box(m0, m1, m2, m3, m4, m5, x.x0, x.y0, x.x1, x.y1, tw, th, 0, mut r) {
+            tw.to_f32() * th.to_f32() * 3.0
+        } else {
+            0.0
+        }
+    }
+    if x.kind == 9 { return tw.to_f32() * th.to_f32() * 4.0 }
+    if x.kind < 4 { return x.count.to_f32() * 20.0 }
+    let z = f32_abs(m0 * m4 - m1 * m3)
+    if !screen_box(m0, m1, m2, m3, m4, m5, x.x0, x.y0, x.x1, x.y1, tw, th, 0, mut r) {
+        return 0.0
+    }
+    let all = f32_max(1.0, (x.x1 - x.x0) * (x.y1 - x.y0) * z)
+    let inside = (r.right - r.left).to_f32() * (r.bottom - r.top).to_f32()
+    let ratio = f32_min(1.0, inside / all)
+    let mix_extra = if x.kind == 7 { inside + x.count.to_f32() * 4000.0 } else { 0.0 }
+    x.cost.to_f32() * 256.0 * z * ratio + x.count.to_f32() * 40.0 + inside * 2.0 + 60000.0 + mix_extra
+}
+
+pub fn past_ground_idx(draws: [GDraw], q: u64, end: u64) -> u64 {
+    let next = if draws[q].kind == DRAW_GROUND { q + 1 + draws[q].count.to_u64() } else { q + 1 }
+    if next < end { next } else { end }
+}
+
+pub fn is_line_draw(kind: u32) -> bool {
+    kind < 4 || kind == 6
+}
+
+pub fn same_matrix(ls: LayerState, f: GFrame) -> bool {
+    ls.m0 == f.m0 && ls.m1 == f.m1 && ls.m2 == f.m2 && ls.m3 == f.m3 && ls.m4 == f.m4 && ls.m5 == f.m5
+}
+
+// --- Shape / tile lookup helpers ---
+
+priv fn shape_at(st: GpuState, idx: u32) -> GShape needs { std.Unsafe } {
+    if st.shapes_cpu_ptr == 0 || idx >= st.shapes_len {
+        return GShape {}
+    }
+    std.ffi.MutPtr.read_at(std.ffi.MutPtr.from_raw<GShape>(st.shapes_cpu_ptr), idx.to_u64())
+}
+
+priv fn pad_of_row(st: GpuState, row: u32, zoom: f32) -> i32 needs { std.Unsafe } {
+    let s1 = shape_at(st, row + 1)
+    if s1.a1 < -0.5 { return 0 }
+    let b = shape_at(st, row + 2)
+    let r = f32_max(b.a1 * zoom, 1.0)
+    let raw = if b.r0 + b.g0 > 0.0 {
+        r * 3.0 + 4.0
+    } else if b.a0 > 0.0 {
+        r * 0.2 + 4.0
+    } else {
+        0.0
+    }
+    f32_min(8192.0, raw).to_i32()
+}
+
+priv fn tip_or_blank(st: GpuState, idx_f: f32) -> u32 needs { std.Unsafe } {
+    if idx_f < 0.0 || st.tips_ptr == 0 {
+        return st.blank_t.id
+    }
+    let idx = idx_f.to_u64()
+    if idx >= MAX_TILES {
+        return st.blank_t.id
+    }
+    let t = std.ffi.MutPtr.read_at(std.ffi.MutPtr.from_raw<Tex2D>(st.tips_ptr), idx)
+    if t.id != 0 { t.id } else { st.blank_t.id }
+}
+
+priv fn gr_or_blank(st: GpuState, idx_f: f32) -> u32 needs { std.Unsafe } {
+    if idx_f < 0.0 || st.grs_ptr == 0 {
+        return st.blank_t.id
+    }
+    let idx = idx_f.to_u64()
+    if idx >= MAX_TILES {
+        return st.blank_t.id
+    }
+    let t = std.ffi.MutPtr.read_at(std.ffi.MutPtr.from_raw<Tex2D>(st.grs_ptr), idx)
+    if t.id != 0 { t.id } else { st.blank_t.id }
+}
+
+priv fn gr_raw(st: GpuState, idx: u64) -> u32 needs { std.Unsafe } {
+    if st.grs_ptr == 0 || idx >= MAX_TILES { return 0 }
+    std.ffi.MutPtr.read_at(std.ffi.MutPtr.from_raw<Tex2D>(st.grs_ptr), idx).id
+}
+
+priv fn pic_raw(st: GpuState, idx: u64) -> u32 needs { std.Unsafe } {
+    if st.pics_ptr == 0 || idx >= MAX_PICS { return 0 }
+    std.ffi.MutPtr.read_at(std.ffi.MutPtr.from_raw<Tex2D>(st.pics_ptr), idx).id
+}
+
+priv fn soak_tex_for(st: GpuState, row: u32) -> u32 needs { std.Unsafe } {
+    let s = shape_at(st, row & ROW_MASK)
+    if s.mat > 17.5 {
+        return gr_raw(st, 255)
+    }
+    if s.mat < 15.5 {
+        return 0
+    }
+    let idx = (s.follow + 0.5).to_u64()
+    if st.pools_ptr == 0 || idx >= MAX_POOLS {
+        return 0
+    }
+    std.ffi.MutPtr.read_at(std.ffi.MutPtr.from_raw<Tex2D>(st.pools_ptr), idx).id
+}
+
+// --- Low-level GLES 3.2 state application ---
+
+priv fn gl_apply_blend(mode: u32, num_rts: u32, dual_src: bool) needs { Gl } {
+    for i in 0..num_rts {
+        if mode == BLEND_NONE {
+            Gl.disablei(GL_BLEND, i)
+            Gl.color_maski(i, 1, 1, 1, 1)
+        } else if mode == BLEND_NO_COL {
+            Gl.disablei(GL_BLEND, i)
+            Gl.color_maski(i, 0, 0, 0, 0)
+        } else if mode == BLEND_OVER {
+            Gl.enablei(GL_BLEND, i)
+            Gl.blend_func_separatei(i, GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
+            Gl.blend_equation_separatei(i, GL_FUNC_ADD, GL_FUNC_ADD)
+            Gl.color_maski(i, 1, 1, 1, 1)
+        } else if mode == BLEND_ZAP {
+            Gl.enablei(GL_BLEND, i)
+            Gl.blend_func_separatei(i, GL_ZERO, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE_MINUS_SRC_ALPHA)
+            Gl.blend_equation_separatei(i, GL_FUNC_ADD, GL_FUNC_ADD)
+            Gl.color_maski(i, 1, 1, 1, 1)
+        } else if mode == BLEND_ATOP {
+            Gl.enablei(GL_BLEND, i)
+            Gl.blend_func_separatei(i, GL_DST_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE)
+            Gl.blend_equation_separatei(i, GL_FUNC_ADD, GL_FUNC_ADD)
+            Gl.color_maski(i, 1, 1, 1, 1)
+        } else if mode == BLEND_MUL {
+            Gl.enablei(GL_BLEND, i)
+            Gl.blend_func_separatei(i, GL_ZERO, GL_SRC_COLOR, GL_ZERO, GL_ONE)
+            Gl.blend_equation_separatei(i, GL_FUNC_ADD, GL_FUNC_ADD)
+            Gl.color_maski(i, 1, 1, 1, 1)
+        } else if mode == BLEND_DAB {
+            Gl.enablei(GL_BLEND, i)
+            if i == 0 {
+                Gl.blend_func_separatei(i, GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA)
+                Gl.blend_equation_separatei(i, GL_FUNC_ADD, GL_FUNC_ADD)
+            } else {
+                Gl.blend_func_separatei(i, GL_ONE, GL_ONE, GL_ONE, GL_ONE)
+                Gl.blend_equation_separatei(i, GL_MAX, GL_MAX)
+            }
+            Gl.color_maski(i, 1, 1, 1, 1)
+        } else if mode == BLEND_MIX {
+            if dual_src {
+                Gl.enablei(GL_BLEND, i)
+                Gl.blend_func_separatei(i, GL_ONE, GL_ONE_MINUS_SRC1_COLOR_EXT, GL_ONE, GL_ONE_MINUS_SRC1_ALPHA_EXT)
+                Gl.blend_equation_separatei(i, GL_FUNC_ADD, GL_FUNC_ADD)
+            } else {
+                Gl.disablei(GL_BLEND, i)
+            }
+            Gl.color_maski(i, 1, 1, 1, 1)
+        }
+    }
+}
+
+priv fn gl_apply_stencil(mode: u32, ref_val: u32, has_ds: bool) needs { Gl } {
+    if !has_ds || mode == STENCIL_OFF {
+        Gl.disable(GL_STENCIL_TEST)
+        return
+    }
+    Gl.enable(GL_STENCIL_TEST)
+    let r = ref_val.to_i32()
+    if mode == STENCIL_RIB {
+        Gl.stencil_func_separate(GL_FRONT, GL_NOTEQUAL, r, 0x7f)
+        Gl.stencil_func_separate(GL_BACK, GL_NOTEQUAL, r, 0x7f)
+        Gl.stencil_mask(0x7f)
+        Gl.stencil_op_separate(GL_FRONT, GL_KEEP, GL_KEEP, GL_REPLACE)
+        Gl.stencil_op_separate(GL_BACK, GL_KEEP, GL_KEEP, GL_REPLACE)
+    } else if mode == STENCIL_FAN {
+        Gl.stencil_func_separate(GL_FRONT, GL_ALWAYS, 0, 0x80)
+        Gl.stencil_func_separate(GL_BACK, GL_ALWAYS, 0, 0x80)
+        Gl.stencil_mask(0x80)
+        Gl.stencil_op_separate(GL_FRONT, GL_KEEP, GL_KEEP, GL_INVERT)
+        Gl.stencil_op_separate(GL_BACK, GL_KEEP, GL_KEEP, GL_INVERT)
+    } else if mode == STENCIL_COV {
+        Gl.stencil_func_separate(GL_FRONT, GL_NOTEQUAL, 0, 0x80)
+        Gl.stencil_func_separate(GL_BACK, GL_NOTEQUAL, 0, 0x80)
+        Gl.stencil_mask(0x80)
+        Gl.stencil_op_separate(GL_FRONT, GL_KEEP, GL_KEEP, GL_ZERO)
+        Gl.stencil_op_separate(GL_BACK, GL_KEEP, GL_KEEP, GL_ZERO)
+    } else if mode == STENCIL_WND {
+        Gl.stencil_func_separate(GL_FRONT, GL_ALWAYS, 0, 0xff)
+        Gl.stencil_func_separate(GL_BACK, GL_ALWAYS, 0, 0xff)
+        Gl.stencil_mask(0xff)
+        Gl.stencil_op_separate(GL_FRONT, GL_KEEP, GL_KEEP, GL_INCR_WRAP)
+        Gl.stencil_op_separate(GL_BACK, GL_KEEP, GL_KEEP, GL_DECR_WRAP)
+    } else if mode == STENCIL_UNI {
+        Gl.stencil_func_separate(GL_FRONT, GL_ALWAYS, 0, 0xff)
+        Gl.stencil_func_separate(GL_BACK, GL_ALWAYS, 0, 0xff)
+        Gl.stencil_mask(0xff)
+        Gl.stencil_op_separate(GL_FRONT, GL_KEEP, GL_KEEP, GL_INCR)
+        Gl.stencil_op_separate(GL_BACK, GL_KEEP, GL_KEEP, GL_INCR)
+    } else if mode == STENCIL_INS {
+        Gl.stencil_func_separate(GL_FRONT, GL_NOTEQUAL, 0, 0xff)
+        Gl.stencil_func_separate(GL_BACK, GL_NOTEQUAL, 0, 0xff)
+        Gl.stencil_mask(0xff)
+        Gl.stencil_op_separate(GL_FRONT, GL_KEEP, GL_KEEP, GL_ZERO)
+        Gl.stencil_op_separate(GL_BACK, GL_KEEP, GL_KEEP, GL_ZERO)
+    } else if mode == STENCIL_OUT {
+        Gl.stencil_func_separate(GL_FRONT, GL_EQUAL, 0, 0xff)
+        Gl.stencil_func_separate(GL_BACK, GL_EQUAL, 0, 0xff)
+        Gl.stencil_mask(0)
+        Gl.stencil_op_separate(GL_FRONT, GL_KEEP, GL_KEEP, GL_KEEP)
+        Gl.stencil_op_separate(GL_BACK, GL_KEEP, GL_KEEP, GL_KEEP)
+    }
+}
+
+priv fn gl_bind_layout(mut st: GpuState, layout: u32, vb0: u32, vb1: u32, off0: u64, off1: u64, inst: u32) -> bool needs { Gl, GlShim } {
+    if st.vao == 0 {
+        st.vao = GlShim.gl_gen_one(3)
+        Gl.bind_vertex_array(st.vao)
+        Gl.disable(GL_DITHER)
+    } else {
+        Gl.bind_vertex_array(st.vao)
+    }
+    let on: u32 = 0
+    if layout == LAYOUT_VTX {
+        if vb0 == 0 { return false }
+        on = 0x3f // 6 attributes
+        Gl.bind_buffer(GL_ARRAY_BUFFER, vb0)
+        GlShim.gl_vertex_attrib_ptr(0, 2, GL_FLOAT, 0, 32, off0 + 0)
+        Gl.vertex_attrib_divisor(0, 0)
+        GlShim.gl_vertex_attrib_ptr(1, 2, GL_FLOAT, 0, 32, off0 + 8)
+        Gl.vertex_attrib_divisor(1, 0)
+        GlShim.gl_vertex_attrib_ptr(2, 1, GL_FLOAT, 0, 32, off0 + 16)
+        Gl.vertex_attrib_divisor(2, 0)
+        GlShim.gl_vertex_attrib_ptr(3, 1, GL_FLOAT, 0, 32, off0 + 20)
+        Gl.vertex_attrib_divisor(3, 0)
+        GlShim.gl_vertex_attrib_ptr(4, 1, GL_FLOAT, 0, 32, off0 + 24)
+        Gl.vertex_attrib_divisor(4, 0)
+        GlShim.gl_vertex_attrib_iptr(5, 1, GL_UNSIGNED_INT, 32, off0 + 28)
+        Gl.vertex_attrib_divisor(5, 0)
+    } else if layout == LAYOUT_DAB {
+        if vb0 == 0 { return false }
+        on = 0x3f
+        let base = off0 + inst.to_u64() * 32
+        Gl.bind_buffer(GL_ARRAY_BUFFER, vb0)
+        GlShim.gl_vertex_attrib_ptr(0, 2, GL_FLOAT, 0, 32, base + 0)
+        Gl.vertex_attrib_divisor(0, 1)
+        GlShim.gl_vertex_attrib_ptr(1, 2, GL_FLOAT, 0, 32, base + 8)
+        Gl.vertex_attrib_divisor(1, 1)
+        GlShim.gl_vertex_attrib_ptr(2, 1, GL_FLOAT, 0, 32, base + 16)
+        Gl.vertex_attrib_divisor(2, 1)
+        GlShim.gl_vertex_attrib_ptr(3, 1, GL_FLOAT, 0, 32, base + 20)
+        Gl.vertex_attrib_divisor(3, 1)
+        GlShim.gl_vertex_attrib_ptr(4, 1, GL_FLOAT, 0, 32, base + 24)
+        Gl.vertex_attrib_divisor(4, 1)
+        GlShim.gl_vertex_attrib_iptr(5, 1, GL_UNSIGNED_INT, 32, base + 28)
+        Gl.vertex_attrib_divisor(5, 1)
+    } else if layout == LAYOUT_FAN {
+        if vb0 == 0 || vb1 == 0 { return false }
+        on = 0x0f // 4 attributes
+        let b0 = off0 + inst.to_u64() * 32
+        let b1 = off1 + inst.to_u64() * 32
+        Gl.bind_buffer(GL_ARRAY_BUFFER, vb0)
+        GlShim.gl_vertex_attrib_ptr(0, 2, GL_FLOAT, 0, 32, b0 + 0)
+        Gl.vertex_attrib_divisor(0, 1)
+        GlShim.gl_vertex_attrib_ptr(1, 2, GL_FLOAT, 0, 32, b0 + 8)
+        Gl.vertex_attrib_divisor(1, 1)
+        GlShim.gl_vertex_attrib_ptr(2, 1, GL_FLOAT, 0, 32, b0 + 20)
+        Gl.vertex_attrib_divisor(2, 1)
+        Gl.bind_buffer(GL_ARRAY_BUFFER, vb1)
+        GlShim.gl_vertex_attrib_ptr(3, 2, GL_FLOAT, 0, 32, b1 + 0)
+        Gl.vertex_attrib_divisor(3, 1)
+    }
+    let diff = on ^ st.attrs_mask
+    for i in 0..8u32 {
+        if ((diff >> i) & 1) != 0 {
+            if ((on >> i) & 1) != 0 {
+                Gl.enable_vertex_attrib_array(i)
+            } else {
+                Gl.disable_vertex_attrib_array(i)
+            }
+        }
+    }
+    st.attrs_mask = on
+    true
+}
+
+priv fn gl_bind_samplers(st: GpuState, prog: GlProgram, slots: TexSlots) needs { Gl } {
+    for i in 0..prog.num_samplers {
+        let b = prog_get_sampler(prog, i)
+        let tid = tex_slots_get(slots, b.slot)
+        if tid == 0 && b.is_rows != 0 {
+            tid = st.shapes_t.id
+        }
+        if tid == 0 {
+            tid = st.blank_t.id
+        }
+        Gl.active_texture(GL_TEXTURE0 + i)
+        Gl.bind_texture(GL_TEXTURE_2D, tid)
+        let samp = if b.samp == 0 {
+            st.s_wrap
+        } else if b.samp == 1 {
+            st.s_clamp
+        } else {
+            st.s_nearest
+        }
+        Gl.bind_sampler(i, samp)
+    }
+}
+
+priv fn gl_bind_ubos(pc0: u32, pc1: u32, vc0: u32, vc1: u32) needs { Gl } {
+    if pc0 != 0 { Gl.bind_buffer_base(GL_UNIFORM_BUFFER, 0, pc0) }
+    if pc1 != 0 { Gl.bind_buffer_base(GL_UNIFORM_BUFFER, 1, pc1) }
+    if vc0 != 0 { Gl.bind_buffer_base(GL_UNIFORM_BUFFER, 4, vc0) }
+    if vc1 != 0 { Gl.bind_buffer_base(GL_UNIFORM_BUFFER, 5, vc1) }
+}
+
+priv fn gl_set_scissor(r: RectI) needs { Gl } {
+    Gl.enable(GL_SCISSOR_TEST)
+    let w = i32_max(0, r.right - r.left)
+    let h = i32_max(0, r.bottom - r.top)
+    Gl.scissor(r.left, r.top, w, h)
+}
+
+priv fn gl_clear_rt(mut st: GpuState, rt0: Tex2D, rt1: Tex2D, ds: Tex2D, idx: i32, r: f32, g: f32, b: f32, a: f32, use_scissor: bool, sc: RectI) needs { Gl, GlShim, std.Unsafe } {
+    let f = fbo_cache_get(mut st.fbos, rt0, rt1, ds)
+    Gl.bind_framebuffer(GL_FRAMEBUFFER, f)
+    if use_scissor {
+        gl_set_scissor(sc)
+    } else {
+        Gl.disable(GL_SCISSOR_TEST)
+    }
+    Gl.color_mask(1, 1, 1, 1)
+    GlShim.gl_clear_color_fv(idx, r, g, b, a)
+}
+
+priv fn gl_clear_stencil(mut st: GpuState, rt0: Tex2D, ds: Tex2D, val: i32) needs { Gl, GlShim, std.Unsafe } {
+    let f = fbo_cache_get(mut st.fbos, rt0, Tex2D {}, ds)
+    Gl.bind_framebuffer(GL_FRAMEBUFFER, f)
+    Gl.disable(GL_SCISSOR_TEST)
+    Gl.stencil_mask(0xff)
+    GlShim.gl_clear_stencil_iv(val)
+}
+
+priv fn gl_blit_full(mut st: GpuState, dst: Tex2D, src: Tex2D) needs { Gl, GlShim, std.Unsafe } {
+    if dst.id == 0 || src.id == 0 { return }
+    let fa = fbo_cache_get(mut st.fbos, src, Tex2D {}, Tex2D {})
+    let fb = fbo_cache_get(mut st.fbos, dst, Tex2D {}, Tex2D {})
+    let w = i32_min(src.w.to_i32(), dst.w.to_i32())
+    let h = i32_min(src.h.to_i32(), dst.h.to_i32())
+    Gl.disable(GL_SCISSOR_TEST)
+    Gl.bind_framebuffer(GL_READ_FRAMEBUFFER, fa)
+    Gl.bind_framebuffer(GL_DRAW_FRAMEBUFFER, fb)
+    Gl.blit_framebuffer(0, 0, w, h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST.to_u32())
+}
+
+// --- Constant buffer uploads ---
+
+priv fn upload_frame_ubo(mut st: GpuState, mut buf: GlBuf, f: GFrame, tw: u32, th: u32, old_mode: i32, ident: bool, update_zoom: bool) needs { Gl, GlShim, std.Unsafe } {
+    if update_zoom {
+        st.zoom_now = if ident { 1.0 } else { f32_abs(f.m0 * f.m4 - f.m1 * f.m3).to_f64().sqrt().to_f32() }
+    }
+    let k: Vec<f32> = Vec.filled(28, 0.0)
+    if ident {
+        k[0] = 1.0
+        k[4] = 0.0
+        k[5] = 1.0
+    } else {
+        k[0] = f.m0
+        k[1] = f.m1
+        k[2] = f.m2
+        k[3] = old_mode.to_f32()
+        k[4] = f.m3
+        k[5] = f.m4
+        k[6] = f.m5
+        k[7] = 0.0
+    }
+    let twf = if tw > 0 { tw.to_f32() } else { 1.0 }
+    let thf = if th > 0 { th.to_f32() } else { 1.0 }
+    k[8] = twf
+    k[9] = thf
+    k[10] = 1.0 / twf
+    k[11] = 1.0 / thf
+    k[12] = f.ax; k[13] = f.ay; k[14] = f.aw; k[15] = f.ah
+    k[16] = f.br; k[17] = f.bg; k[18] = f.bb; k[19] = f.ba
+    k[20] = f.dr; k[21] = f.dg; k[22] = f.db; k[23] = f.da
+    k[24] = f.paper; k[25] = f.time; k[26] = f.grid; k[27] = f.nav
+    let raw = GlShim.alloc(28 * 4)
+    if raw != 0 {
+        let p = std.ffi.MutPtr.from_raw<f32>(raw)
+        for i in 0..28u64 { std.ffi.MutPtr.write_at(p, i, k[i]) }
+        gl_buf_upload_stream(mut buf, raw, 28 * 4, true)
+        GlShim.free(raw)
+    }
+}
+
+priv fn upload_comp_ubo(mut st: GpuState, k: [f32]) needs { Gl, GlShim, std.Unsafe } {
+    let raw = GlShim.alloc(64)
+    if raw != 0 {
+        let p = std.ffi.MutPtr.from_raw<f32>(raw)
+        let n = if k.len() < 16 { k.len() } else { 16 }
+        for i in 0..n { std.ffi.MutPtr.write_at(p, i, k[i]) }
+        gl_buf_upload_stream(mut st.cb_c, raw, 64, true)
+        GlShim.free(raw)
+    }
+}
+
+priv fn upload_sim_ubo(mut st: GpuState, b: [f32]) needs { Gl, GlShim, std.Unsafe } {
+    let raw = GlShim.alloc(96)
+    if raw != 0 {
+        let p = std.ffi.MutPtr.from_raw<f32>(raw)
+        let n = if b.len() < 24 { b.len() } else { 24 }
+        for i in 0..n { std.ffi.MutPtr.write_at(p, i, b[i]) }
+        gl_buf_upload_stream(mut st.cb_b, raw, 96, true)
+        GlShim.free(raw)
+    }
+}
+
+// --- Core draw helpers ---
+
+priv fn draw_quad(
+    mut st: GpuState, ps_idx: u32, rt0: Tex2D, ds: Tex2D,
+    blend: u32, stencil: u32, ref_val: u32,
+    slots: TexSlots, pc0: u32, pc1: u32, vc0: u32, vc1: u32,
+    vp_w: u32, vp_h: u32, sc: RectI
+) needs { Gl, GlShim, std.Unsafe } {
+    if rt0.id == 0 { return }
+    let prog = shader_bank_get_prog(mut st.shaders, VS_QUAD, ps_idx)
+    if prog.prog == 0 { return }
+    let fbo = fbo_cache_get(mut st.fbos, rt0, Tex2D {}, ds)
+    Gl.bind_framebuffer(GL_FRAMEBUFFER, fbo)
+    Gl.use_program(prog.prog)
+    gl_bind_samplers(st, prog, slots)
+    gl_bind_ubos(pc0, pc1, vc0, vc1)
+    Gl.viewport(0, 0, vp_w.to_i32(), vp_h.to_i32())
+    gl_set_scissor(sc)
+    gl_apply_blend(blend, 1, st.egl.dual_src != 0)
+    gl_apply_stencil(stencil, ref_val, ds.id != 0)
+    let _ = gl_bind_layout(mut st, LAYOUT_NONE, 0, 0, 0, 0, 0)
+    Gl.draw_arrays(GL_TRIANGLES, 0, 3)
+}
+
+priv fn draw_outline(mut st: GpuState, ts: TargetSet, vb: u32, start: u32, count: u32, all_union: bool, sc: RectI) needs { Gl, GlShim, std.Unsafe } {
+    if count < 2 || vb == 0 || ts.ms_t.id == 0 || ts.ds_t.id == 0 { return }
+    let prog = shader_bank_get_prog(mut st.shaders, VS_FAN, PS_NULL)
+    if prog.prog == 0 { return }
+    let fbo = fbo_cache_get(mut st.fbos, ts.ms_t, Tex2D {}, ts.ds_t)
+    Gl.bind_framebuffer(GL_FRAMEBUFFER, fbo)
+    Gl.use_program(prog.prog)
+    gl_bind_ubos(st.cb_f.id, st.cb_c.id, st.cb_f.id, st.cb_c.id)
+    Gl.viewport(0, 0, ts.tw.to_i32(), ts.th.to_i32())
+    gl_set_scissor(sc)
+    gl_apply_blend(BLEND_NO_COL, 1, st.egl.dual_src != 0)
+    gl_apply_stencil(if all_union { STENCIL_UNI } else { STENCIL_WND }, 0, true)
+    let off0 = start.to_u64() * 32
+    let off1 = (start.to_u64() + 1) * 32
+    if gl_bind_layout(mut st, LAYOUT_FAN, vb, vb, off0, off1, 0) {
+        Gl.draw_arrays_instanced(GL_TRIANGLES, 0, 3, (count - 1).to_i32())
+    }
+}
+
+priv fn ensure_under(mut st: GpuState, mut ts: TargetSet) -> bool needs { Gl, GlShim, std.Unsafe } {
+    if ts.ms_t.id == 0 { return false }
+    if ts.ud_t.id == 0 {
+        ts.ud_t = tex_create(ts.tw, ts.th, FMT_RGBA8, false, 1, mut st.egl)
+        if ts.ud_t.id == 0 {
+            st.scant = 1
+            return false
+        }
+    }
+    gl_blit_full(mut st, ts.ud_t, ts.ms_t)
+    true
+}
+
+priv fn ensure_fine_mx(mut st: GpuState, mut ts: TargetSet) -> bool needs { Gl, GlShim } {
+    if ts.mx_t.id != 0 { return true }
+    ts.mx_t = tex_create(ts.tw, ts.th, FMT_RGBA16F, false, 1, mut st.egl)
+    if ts.mx_t.id == 0 {
+        st.scant = 1
+        return false
+    }
+    true
+}
+
+priv fn settle_msaa(mut st: GpuState, mut ts: TargetSet) needs { Gl, GlShim, std.Unsafe } {
+    ts.loose = 0
+    if !ensure_under(mut st, mut ts) { return }
+    let all = RectI { left: 0, top: 0, right: ts.tw.to_i32(), bottom: ts.th.to_i32() }
+    let slots = TexSlots { t0: ts.ud_t.id }
+    draw_quad(mut st, PS_LOAD, ts.ms_t, Tex2D {}, BLEND_NONE, STENCIL_OFF, 0, slots, st.cb_f.id, st.cb_c.id, st.cb_f.id, st.cb_c.id, ts.tw, ts.th, all)
+}
+
+priv fn begin_layer(mut st: GpuState, mut ts: TargetSet, from_t: Tex2D, was_m: LayerState, now_f: GFrame) needs { Gl, GlShim, std.Unsafe } {
+    if ts.ms_t.id == 0 || ts.ds_t.id == 0 { return }
+    gl_clear_stencil(mut st, ts.ms_t, ts.ds_t, 0)
+    ts.loose = 0
+    let all = RectI { left: 0, top: 0, right: ts.tw.to_i32(), bottom: ts.th.to_i32() }
+    if from_t.id == 0 {
+        gl_clear_rt(mut st, ts.ms_t, Tex2D {}, ts.ds_t, 0, 0.0, 0.0, 0.0, 0.0, false, all)
+        return
+    }
+    let same = same_matrix(was_m, now_f)
+    if !same {
+        let wr = warp_matrix(was_m.m0, was_m.m1, was_m.m2, was_m.m3, was_m.m4, was_m.m5, now_f.m0, now_f.m1, now_f.m2, now_f.m3, now_f.m4, now_f.m5)
+        let k: Vec<f32> = [0.0, 0.0, 0.0, 0.0, wr.r0, wr.r1, wr.r2, wr.r3, wr.r4, wr.r5, wr.r6, wr.r7]
+        upload_comp_ubo(mut st, k)
+    }
+    let slots = TexSlots { t0: from_t.id }
+    draw_quad(mut st, if same { PS_LOAD } else { PS_WARP }, ts.ms_t, ts.ds_t, BLEND_NONE, STENCIL_OFF, 0, slots, st.cb_f.id, st.cb_c.id, st.cb_f.id, st.cb_c.id, ts.tw, ts.th, all)
+}
+
+priv fn finish_layer(mut st: GpuState, ts: TargetSet, dst_t: Tex2D, keep_ms: bool) needs { Gl, GlShim, std.Unsafe } {
+    if dst_t.id == 0 || ts.ms_t.id == 0 { return }
+    // Invalidate stencil attachment before resolve
+    if ts.ds_t.id != 0 {
+        let f = fbo_cache_get(mut st.fbos, ts.ms_t, Tex2D {}, ts.ds_t)
+        Gl.bind_framebuffer(GL_FRAMEBUFFER, f)
+        GlShim.gl_invalidate_fbo(0, 1)
+    }
+    gl_blit_full(mut st, dst_t, ts.ms_t)
+    if !keep_ms {
+        let f = fbo_cache_get(mut st.fbos, ts.ms_t, Tex2D {}, ts.ds_t)
+        Gl.bind_framebuffer(GL_FRAMEBUFFER, f)
+        GlShim.gl_invalidate_fbo(1, if ts.ds_t.id != 0 { 1 } else { 0 })
+    }
+}
+
+priv fn capture_before(mut st: GpuState, mut ts: TargetSet, slot: u32) -> Tex2D needs { Gl, GlShim, std.Unsafe } {
+    if ts.ms_t.id == 0 { return Tex2D {} }
+    if slot == 0 {
+        if ts.bef0.id == 0 || ts.bef0.w != ts.tw || ts.bef0.h != ts.th {
+            tex_destroy(mut ts.bef0, mut st.fbos)
+            ts.bef0 = tex_create(ts.tw, ts.th, FMT_RGBA8, false, 1, mut st.egl)
+        }
+        if ts.bef0.id != 0 { gl_blit_full(mut st, ts.bef0, ts.ms_t) }
+        return ts.bef0
+    }
+    if ts.bef1.id == 0 || ts.bef1.w != ts.tw || ts.bef1.h != ts.th {
+        tex_destroy(mut ts.bef1, mut st.fbos)
+        ts.bef1 = tex_create(ts.tw, ts.th, FMT_RGBA8, false, 1, mut st.egl)
+    }
+    if ts.bef1.id != 0 { gl_blit_full(mut st, ts.bef1, ts.ms_t) }
+    ts.bef1
+}
+
+priv fn restore_outside(mut st: GpuState, ts: TargetSet, bef_t: Tex2D, mask: GDraw, r: RectI) needs { Gl, GlShim, std.Unsafe } {
+    if bef_t.id == 0 || ts.ms_t.id == 0 || ts.ds_t.id == 0 || st.vb_s.id == 0 { return }
+    gl_clear_stencil(mut st, ts.ms_t, ts.ds_t, 0)
+    draw_outline(mut st, ts, st.vb_s.id, mask.start, mask.count, false, r)
+    let slots = TexSlots { t0: bef_t.id }
+    draw_quad(mut st, PS_LOAD, ts.ms_t, ts.ds_t, BLEND_NONE, STENCIL_OUT, 0, slots, st.cb_f.id, st.cb_c.id, st.cb_f.id, st.cb_c.id, ts.tw, ts.th, r)
+}
+
+// --- Textured dab strokes (kinds 4 & 5) ---
+
+priv fn paint_dabs(mut st: GpuState, mut ts: TargetSet, vb: u32, start: u32, count: u32, at: u32, q: RectI, row: u32, fresh: bool, frame_ubo: u32) needs { Gl, GlShim, std.Unsafe } {
+    if vb == 0 || count == 0 { return }
+    let rt0 = if at == 0 { ts.pt0 } else { ts.pt2 }
+    let rt1 = if at == 0 { ts.pt1 } else { ts.pt3 }
+    if rt0.id == 0 || rt1.id == 0 { return }
+    if fresh {
+        let p = if at == 0 { pad_of_row(st, row, st.zoom_now) } else { 0 }
+        let w = RectI {
+            left: i32_max(0, q.left - p),
+            top: i32_max(0, q.top - p),
+            right: i32_min(ts.tw.to_i32(), q.right + p),
+            bottom: i32_min(ts.th.to_i32(), q.bottom + p)
+        }
+        gl_clear_rt(mut st, rt0, rt1, Tex2D {}, 0, 0.0, 0.0, 0.0, 0.0, true, w)
+        gl_clear_rt(mut st, rt0, rt1, Tex2D {}, 1, 0.0, 0.0, 0.0, 0.0, true, w)
+    }
+    let dr = shape_at(st, row + 1)
+    let is_ps = dr.a1 < -0.5
+    let prog = shader_bank_get_prog(mut st.shaders, VS_DAB, if is_ps { PS_DAB1 } else { PS_DAB0 })
+    if prog.prog == 0 { return }
+    let fbo = fbo_cache_get(mut st.fbos, rt0, rt1, Tex2D {})
+    Gl.bind_framebuffer(GL_FRAMEBUFFER, fbo)
+    Gl.use_program(prog.prog)
+    let slots = TexSlots {
+        t0: st.shapes_t.id,
+        t5: tip_or_blank(st, dr.r0),
+        t6: gr_or_blank(st, dr.g0)
+    }
+    gl_bind_samplers(st, prog, slots)
+    gl_bind_ubos(frame_ubo, st.cb_c.id, frame_ubo, st.cb_c.id)
+    Gl.viewport(0, 0, ts.tw.to_i32(), ts.th.to_i32())
+    gl_set_scissor(q)
+    gl_apply_blend(BLEND_DAB, 2, st.egl.dual_src != 0)
+    gl_apply_stencil(STENCIL_OFF, 0, false)
+    if gl_bind_layout(mut st, LAYOUT_DAB, vb, 0, 0, 0, start) {
+        Gl.draw_arrays_instanced(GL_TRIANGLE_STRIP, 0, 4, count.to_i32())
+    }
+}
+
+priv fn dab_stroke(
+    mut st: GpuState, mut ts: TargetSet,
+    vb: u32, start: u32, count: u32, row_raw: u32,
+    vb2: u32, start2: u32, count2: u32,
+    q: RectI, clip: RectI, out_t: Tex2D, own: bool, frame_ubo: u32
+) needs { Gl, GlShim, std.Unsafe } {
+    if !target_set_ensure_paint(mut ts, 0, mut st.egl) { return }
+    if count2 > 0 && !target_set_ensure_paint(mut ts, 2, mut st.egl) { return }
+    let row = row_raw & ROW_MASK
+    paint_dabs(mut st, mut ts, vb, start, count, 0, q, row, true, frame_ubo)
+    if count2 > 0 {
+        paint_dabs(mut st, mut ts, vb2, start2, count2, 2, q, row + 2, true, frame_ubo)
+    }
+    let use_own = own
+    if use_own && !ensure_under(mut st, mut ts) {
+        use_own = false
+    }
+    if (row_raw >> 31) != 0 {
+        tex_gen_mips(ts.pt0)
+    }
+    let s1 = shape_at(st, row + 1)
+    let s2 = shape_at(st, row + 2)
+    let s4 = shape_at(st, row + 4)
+    let psb = s1.a1 < -0.5
+    let k: Vec<f32> = [
+        q.left.to_f32(), q.top.to_f32(), q.right.to_f32(), q.bottom.to_f32(),
+        row.to_f32(), if count2 > 0 { 1.0 } else { 0.0 }, 0.0, 0.0
+    ]
+    upload_comp_ubo(mut st, k)
+    let gr_idx = if psb {
+        if s2.g1 > 0.0 { s1.g0 } else if s4.r0 >= 0.0 { s1.seed } else { -1.0 }
+    } else {
+        if s2.b0 > 0.0 { 0.0 } else { s1.seed }
+    }
+    let slots = TexSlots {
+        t0: st.shapes_t.id,
+        t1: if use_own { ts.ud_t.id } else { 0 },
+        t2: ts.pt0.id,
+        t3: ts.pt1.id,
+        t4: if count2 > 0 { ts.pt2.id } else { 0 },
+        t6: gr_or_blank(st, gr_idx),
+        t7: if count2 > 0 { ts.pt3.id } else { 0 }
+    }
+    let ps_idx = if use_own {
+        if psb { PS_COVB1 } else { PS_COVB0 }
+    } else {
+        if psb { PS_COV1 } else { PS_COV0 }
+    }
+    let prog = shader_bank_get_prog(mut st.shaders, VS_COV, ps_idx)
+    if prog.prog == 0 || out_t.id == 0 { return }
+    let fbo = fbo_cache_get(mut st.fbos, out_t, Tex2D {}, Tex2D {})
+    Gl.bind_framebuffer(GL_FRAMEBUFFER, fbo)
+    Gl.use_program(prog.prog)
+    gl_bind_samplers(st, prog, slots)
+    gl_bind_ubos(frame_ubo, st.cb_c.id, frame_ubo, st.cb_c.id)
+    Gl.viewport(0, 0, ts.tw.to_i32(), ts.th.to_i32())
+    gl_set_scissor(clip)
+    gl_apply_blend(if use_own { BLEND_NONE } else { BLEND_OVER }, 1, st.egl.dual_src != 0)
+    gl_apply_stencil(STENCIL_OFF, 0, false)
+    let _ = gl_bind_layout(mut st, LAYOUT_NONE, 0, 0, 0, 0, 0)
+    Gl.draw_arrays(GL_TRIANGLE_STRIP, 0, 4)
+}
+
+// --- Mixing & smudging compute simulation + psmix rendering (kind 7) ---
+
+@repr(C) @derive(Copy)
+pub struct MixStep {
+    v: Vtx = Vtx {}
+    state: i32 = 0
+    m: i32 = 0
+    first: u32 = 0
+}
+
+priv fn collect_mix_steps(v_ptr: u64, n: u64, from: u64, most: i32) -> Vec<MixStep> needs { std.Unsafe } {
+    let out: Vec<MixStep> = []
+    if v_ptr == 0 || from >= n { return out }
+    let vp = std.ffi.MutPtr.from_raw<Vtx>(v_ptr)
+    let m_u64 = if most > 0 { most.to_u64() } else { 1 }
+    let i = from
+    while i < n {
+        let vi = std.ffi.MutPtr.read_at(vp, i)
+        let s = vi.t.to_i32()
+        let e = i
+        while e < n && std.ffi.MutPtr.read_at(vp, e).t.to_i32() == s {
+            e += 1
+        }
+        let k = (e - i + m_u64 - 1) / m_u64
+        let j = i
+        while j < e {
+            let rem = e - j
+            let cnt = if k < rem { k } else { rem }
+            out.push(MixStep {
+                v: std.ffi.MutPtr.read_at(vp, j),
+                state: s,
+                m: cnt.to_i32(),
+                first: if j == i { 1 } else { 0 }
+            })
+            j += k
+        }
+        i = e
+    }
+    out
+}
+
+priv fn simulate_mix_steps(
+    mut st: GpuState, mut carry: CarryEntry, steps: [MixStep],
+    row: u32, sg: f32, base_tex: u32, bx: i32, by: i32, fresh: bool
+) needs { Gl, GlShim, std.Unsafe } {
+    if carry.tex.id == 0 || steps.len() == 0 { return }
+    let sf = GFrame { m0: sg, m4: sg }
+    let cbs = st.cb_s
+    upload_frame_ubo(mut st, mut cbs, sf, 1, 1, 0, false, false)
+    st.cb_s = cbs
+
+    let s1 = shape_at(st, row + 1)
+    let s4 = shape_at(st, row + 4)
+    let slots = TexSlots {
+        t0: st.shapes_t.id,
+        t1: base_tex,
+        t5: tip_or_blank(st, s1.r0),
+        t6: gr_or_blank(st, s1.g0)
+    }
+
+    let b: Vec<f32> = Vec.filled(24, 0.0)
+    b[12] = st.sim.x.to_f32()
+    b[13] = st.sim.y.to_f32()
+    b[14] = st.sim.w.to_f32()
+    b[15] = st.sim.h.to_f32()
+    b[16] = row.to_f32()
+    b[17] = carry.n_grid.to_f32()
+    b[18] = sg
+    b[19] = carry.cols.to_f32()
+
+    let cs_begin = shader_bank_get_cs(st.shaders, CS_BEGIN)
+    let cs_mix = shader_bank_get_cs(st.shaders, if s1.a1 < -0.5 { CS_MIX1 } else { CS_MIX0 })
+    if cs_begin.prog == 0 || cs_mix.prog == 0 { return }
+
+    if fresh {
+        st.sim.flip = 0
+        b[0] = (st.sim.x - bx).to_f32()
+        b[1] = (st.sim.y - by).to_f32()
+        upload_sim_ubo(mut st, b)
+        Gl.use_program(cs_begin.prog)
+        gl_bind_samplers(st, cs_begin, slots)
+        Gl.bind_buffer_base(GL_UNIFORM_BUFFER, 0, st.cb_s.id)
+        Gl.bind_buffer_base(GL_UNIFORM_BUFFER, 1, st.cb_c.id)
+        Gl.bind_buffer_base(GL_UNIFORM_BUFFER, 2, st.cb_b.id)
+        Gl.bind_image_texture(0, carry.tex.id, 0, 0, 0, GL_WRITE_ONLY, GL_RGBA8)
+        Gl.bind_buffer_base(GL_SHADER_STORAGE_BUFFER, 1, st.sim.cv.id)
+        Gl.bind_buffer_base(GL_SHADER_STORAGE_BUFFER, 2, st.sim.un.id)
+        Gl.bind_buffer_base(GL_SHADER_STORAGE_BUFFER, 3, st.sim.f_buf.id)
+        Gl.dispatch_compute(((st.sim.w + 7) / 8).to_u32(), ((st.sim.h + 7) / 8).to_u32(), 1)
+        Gl.memory_barrier(GL_SHADER_STORAGE_BARRIER_BIT)
+    }
+
+    Gl.use_program(cs_mix.prog)
+    gl_bind_samplers(st, cs_mix, slots)
+    Gl.bind_buffer_base(GL_UNIFORM_BUFFER, 0, st.cb_s.id)
+    Gl.bind_buffer_base(GL_UNIFORM_BUFFER, 1, st.cb_c.id)
+    Gl.bind_image_texture(0, carry.tex.id, 0, 0, 0, GL_WRITE_ONLY, GL_RGBA8)
+    Gl.bind_buffer_base(GL_SHADER_STORAGE_BUFFER, 1, st.sim.cv.id)
+    Gl.bind_buffer_base(GL_SHADER_STORAGE_BUFFER, 2, st.sim.un.id)
+    Gl.bind_buffer_base(GL_SHADER_STORAGE_BUFFER, 3, st.sim.f_buf.id)
+    let g_dim = (carry.n_grid / 8).to_u32()
+    for i in 0..steps.len() {
+        let stp = steps[i]
+        let q = stp.v
+        b[0] = q.x; b[1] = q.y; b[2] = q.u; b[3] = q.v
+        b[4] = q.w; b[5] = q.a; b[6] = stp.state.to_f32(); b[7] = stp.m.to_f32()
+        b[8] = stp.m.to_f32() * s4.rough
+        b[9] = if fresh && i == 0 { 1.0 } else { 0.0 }
+        b[10] = (stp.state + 1).to_f32()
+        b[11] = ((q.s >> 20) + (if stp.first != 0 { 0 } else { 4096 })).to_f32()
+        b[20] = (st.sim.flip * 4096).to_f32()
+        upload_sim_ubo(mut st, b)
+        Gl.bind_buffer_base(GL_UNIFORM_BUFFER, 2, st.cb_b.id)
+        Gl.dispatch_compute(g_dim, g_dim, 1)
+        Gl.memory_barrier(GL_SHADER_STORAGE_BARRIER_BIT)
+        st.sim.flip = 1 - st.sim.flip
+        if stp.state > carry.last {
+            carry.last = stp.state
+        }
+    }
+    Gl.memory_barrier(
+        GL_SHADER_STORAGE_BARRIER_BIT | GL_TEXTURE_FETCH_BARRIER_BIT |
+        GL_SHADER_IMAGE_ACCESS_BARRIER_BIT | GL_FRAMEBUFFER_BARRIER_BIT | GL_TEXTURE_UPDATE_BARRIER_BIT
+    )
+}
+
+priv fn mix_dabs(mut st: GpuState, out_t: Tex2D, r: RectI, vb: u32, start: u32, count: u32, row: u32, carry: CarryEntry) needs { Gl, GlShim, std.Unsafe } {
+    if out_t.id == 0 || vb == 0 || count == 0 || carry.tex.id == 0 { return }
+    let s1 = shape_at(st, row + 1)
+    let is_ps = s1.a1 < -0.5
+    let k: Vec<f32> = [0.0, 0.0, 0.0, 0.0, row.to_f32(), 0.0, carry.last.to_f32(), carry.factor]
+    upload_comp_ubo(mut st, k)
+    let prog = shader_bank_get_prog(mut st.shaders, VS_MIX, if is_ps { PS_MIX1 } else { PS_MIX0 })
+    if prog.prog == 0 { return }
+    let fbo = fbo_cache_get(mut st.fbos, out_t, Tex2D {}, Tex2D {})
+    Gl.bind_framebuffer(GL_FRAMEBUFFER, fbo)
+    Gl.use_program(prog.prog)
+    let slots = TexSlots {
+        t0: st.shapes_t.id,
+        t1: carry.tex.id,
+        t5: tip_or_blank(st, s1.r0),
+        t6: gr_or_blank(st, s1.g0)
+    }
+    gl_bind_samplers(st, prog, slots)
+    gl_bind_ubos(st.cb_f.id, st.cb_c.id, st.cb_f.id, st.cb_c.id)
+    Gl.viewport(0, 0, out_t.w.to_i32(), out_t.h.to_i32())
+    gl_set_scissor(r)
+    gl_apply_stencil(STENCIL_OFF, 0, false)
+
+    if st.egl.dual_src != 0 || st.egl.fetch_kind != 0 {
+        gl_apply_blend(BLEND_MIX, 1, st.egl.dual_src != 0)
+        if gl_bind_layout(mut st, LAYOUT_DAB, vb, 0, 0, 0, start) {
+            Gl.draw_arrays_instanced(GL_TRIANGLE_STRIP, 0, 4, count.to_i32())
+        }
+        return
+    }
+
+    // Two-pass halves fallback when neither dual-source blend nor framebuffer fetch is available
+    Gl.enablei(GL_BLEND, 0)
+    Gl.blend_equation_separatei(0, GL_FUNC_ADD, GL_FUNC_ADD)
+    for idx in 0..count {
+        if !gl_bind_layout(mut st, LAYOUT_DAB, vb, 0, 0, 0, start + idx) { break }
+        if prog.half_loc >= 0 { Gl.uniform1i(prog.half_loc, 0) }
+        Gl.color_maski(0, 1, 1, 1, 1)
+        Gl.blend_func_separatei(0, GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE_MINUS_SRC_ALPHA)
+        Gl.draw_arrays_instanced(GL_TRIANGLE_STRIP, 0, 4, 1)
+        if prog.half_loc >= 0 { Gl.uniform1i(prog.half_loc, 1) }
+        Gl.color_maski(0, 0, 0, 0, 1)
+        Gl.blend_func_separatei(0, GL_ZERO, GL_ONE, GL_ONE, GL_ONE)
+        Gl.draw_arrays_instanced(GL_TRIANGLE_STRIP, 0, 4, 1)
+    }
+    Gl.color_maski(0, 1, 1, 1, 1)
+}
+
+priv fn find_kept_verts(st: GpuState, start: u64, count: u64) -> u64 needs { std.Unsafe } {
+    if st.kept_ptr == 0 { return 0 }
+    let kp = std.ffi.MutPtr.from_raw<KeptSpan>(st.kept_ptr)
+    for i in 0..st.kept_len.to_u64() {
+        let sp = std.ffi.MutPtr.read_at(kp, i)
+        if start >= sp.off && start + count <= sp.off + sp.len {
+            return sp.ptr + (start - sp.off) * 32
+        }
+    }
+    0
+}
+
+priv fn find_carry(mut st: GpuState, key: u64) -> i32 needs { std.Unsafe } {
+    if st.carries_ptr == 0 { return -1 }
+    let cp = std.ffi.MutPtr.from_raw<CarryEntry>(st.carries_ptr)
+    for i in 0..st.carries_len.to_u64() {
+        let c = std.ffi.MutPtr.read_at(cp, i)
+        if c.key == key && c.tex.id != 0 {
+            c.used = st.stamp
+            std.ffi.MutPtr.write_at(cp, i, c)
+            return i.to_i32()
+        }
+    }
+    -1
+}
+
+priv fn store_carry(mut st: GpuState, entry: CarryEntry) -> i32 needs { GlShim, std.Unsafe } {
+    if st.carries_ptr == 0 { return -1 }
+    let cp = std.ffi.MutPtr.from_raw<CarryEntry>(st.carries_ptr)
+    if st.carries_len.to_u64() < MAX_CARRIES {
+        let idx = st.carries_len.to_u64()
+        std.ffi.MutPtr.write_at(cp, idx, entry)
+        st.carries_len += 1
+        return idx.to_i32()
+    }
+    // Evict LRU carry entry
+    let lru: u64 = 0
+    let min_used = std.ffi.MutPtr.read_at(cp, 0).used
+    for i in 1..MAX_CARRIES {
+        let c = std.ffi.MutPtr.read_at(cp, i)
+        if c.used < min_used {
+            min_used = c.used
+            lru = i
+        }
+    }
+    let old = std.ffi.MutPtr.read_at(cp, lru)
+    tex_destroy(mut old.tex, mut st.fbos)
+    std.ffi.MutPtr.write_at(cp, lru, entry)
+    lru.to_i32()
+}
+
+priv fn draw_key_for_mix(st: GpuState, draws: [GDraw], q: u64, layer_at: u64) -> u64 needs { std.Unsafe } {
+    let x = draws[q]
+    let h = fnv1a_init()
+    h = fnv1a_u32(h, x.kind)
+    h = fnv1a_u32(h, x.ver)
+    h = fnv1a_u32(h, x.count)
+    h = fnv1a_u32(h, if x.ver != 0 { 0 } else { x.start })
+    let s0 = shape_at(st, x.row & ROW_MASK)
+    h = fnv1a_f32(h, s0.r0)
+    h = fnv1a_f32(h, s0.g0)
+    h = fnv1a_f32(h, s0.b0)
+    h = fnv1a_f32(h, s0.a0)
+    h = fnv1a_u32(h, st.tile_gen)
+    for j in layer_at..q {
+        let y = draws[j]
+        if y.count > 0 && y.x0 - 4.0 < x.x1 && y.x1 + 4.0 > x.x0 && y.y0 - 4.0 < x.y1 && y.y1 + 4.0 > x.y0 {
+            h = fnv1a_u32(h, y.kind)
+            h = fnv1a_u32(h, y.start)
+            h = fnv1a_u32(h, y.count)
+        }
+    }
+    h | 1
+}
+
+priv fn mix_stroke(mut st: GpuState, mut ts: TargetSet, f: GFrame, draws: [GDraw], q: u64, r: RectI, layer_at: u64, live_v_ptr: u64) needs { Gl, GlShim, std.Unsafe } {
+    let x = draws[q]
+    let vb = if x.src != 0 { st.vb_l.id } else { st.vb_s.id }
+    if vb == 0 || x.count == 0 { return }
+    let row = x.row & ROW_MASK
+    let s4 = shape_at(st, row + 4)
+    let sg = if s4.a1 > 0.0 { s4.a1 } else { 1.0 }
+    let n_grid = if s4.b1 >= 16.0 { s4.b1.to_i32() } else { 16 }
+    let parts = if s4.g1 < 1.5 { 8 } else { 4 }
+
+    let v_ptr = if x.src != 0 {
+        if live_v_ptr != 0 { live_v_ptr + x.start.to_u64() * 32 } else { 0 }
+    } else {
+        find_kept_verts(st, x.start.to_u64(), x.count.to_u64())
+    }
+    if v_ptr == 0 { return }
+
+    let key = draw_key_for_mix(st, draws, q, layer_at)
+    let c_idx = if x.src == 0 { find_carry(mut st, key) } else { -1 }
+    let carry = CarryEntry {}
+    if c_idx >= 0 {
+        carry = std.ffi.MutPtr.read_at(std.ffi.MutPtr.from_raw<CarryEntry>(st.carries_ptr), c_idx.to_u64())
+    } else {
+        let steps = collect_mix_steps(v_ptr, x.count.to_u64(), 0, parts)
+        if steps.len() == 0 { return }
+        let last_state = steps[steps.len() - 1].state
+        let fac: f32 = 1.0
+        let ox0: i32 = 0
+        let oy0: i32 = 0
+        let ox1: i32 = 0
+        let oy1: i32 = 0
+        while true {
+            cell_box(x.x0, x.y0, x.x1, x.y1, sg, n_grid, mut ox0, mut oy0, mut ox1, mut oy1)
+            let w_cols = 4096 / n_grid
+            let cw = ox1 - ox0
+            let ch = oy1 - oy0
+            let need_h = (last_state / w_cols + 1) * n_grid
+            if (cw.to_u64() * ch.to_u64() <= 3 * 1024 * 1024) && cw <= 8192 && ch <= 8192 && need_h <= 8192 {
+                break
+            }
+            if n_grid <= 16 { break }
+            n_grid = n_grid / 2
+            sg = sg * 0.5
+            fac = fac * 0.5
+        }
+        let cw = i32_min(8192, i32_max(1, ox1 - ox0))
+        let ch = i32_min(8192, i32_max(1, oy1 - oy0))
+        let n_states = last_state + 1
+        let max_cols = 4096 / n_grid
+        let cols = if n_states < max_cols { n_states } else { max_cols }
+        let tex_w = (cols * n_grid).to_u32()
+        let tex_h = i32_min(8192, ((n_states - 1) / cols + 1) * n_grid).to_u32()
+        let c_tex = tex_create(tex_w, tex_h, FMT_RGBA8, false, 1, mut st.egl)
+        if c_tex.id == 0 || !sim_buffers_prep(mut st.sim, ox0, oy0, cw, ch) {
+            tex_destroy(mut c_tex, mut st.fbos)
+            return
+        }
+        carry = CarryEntry { key: key, tex: c_tex, last: -1, n_grid: n_grid, cols: cols, factor: fac, used: st.stamp }
+        if !ensure_under(mut st, mut ts) {
+            tex_destroy(mut carry.tex, mut st.fbos)
+            return
+        }
+        simulate_mix_steps(mut st, mut carry, steps, row, sg, ts.ud_t.id, 0, 0, true)
+        if x.src == 0 {
+            let _ = store_carry(mut st, carry)
+        }
+    }
+
+    let cbf = st.cb_f
+    upload_frame_ubo(mut st, mut cbf, f, ts.tw, ts.th, ts.old_mode, false, true)
+    st.cb_f = cbf
+    if !ensure_under(mut st, mut ts) || !ensure_fine_mx(mut st, mut ts) {
+        if x.src != 0 { tex_destroy(mut carry.tex, mut st.fbos) }
+        return
+    }
+    let slots_ud = TexSlots { t0: ts.ud_t.id }
+    draw_quad(mut st, PS_LOAD, ts.mx_t, Tex2D {}, BLEND_NONE, STENCIL_OFF, 0, slots_ud, st.cb_f.id, st.cb_c.id, st.cb_f.id, st.cb_c.id, ts.tw, ts.th, r)
+    mix_dabs(mut st, ts.mx_t, r, vb, x.start, x.count, row, carry)
+    let slots_mx = TexSlots { t0: ts.mx_t.id }
+    draw_quad(mut st, PS_LOAD, ts.ms_t, Tex2D {}, BLEND_NONE, STENCIL_OFF, 0, slots_mx, st.cb_f.id, st.cb_c.id, st.cb_f.id, st.cb_c.id, ts.tw, ts.th, r)
+    if x.src != 0 {
+        tex_destroy(mut carry.tex, mut st.fbos)
+    }
+}
+
+// --- Plain draw pass (kinds 0..9) & group/mask orchestration (kinds 8 & 10) ---
+
+priv fn render_plain(
+    mut st: GpuState, mut ts: TargetSet, f: GFrame, draws: [GDraw],
+    a: u64, b: u64, layer_at: u64, live_v_ptr: u64
+) needs { Gl, GlShim, std.Unsafe } {
+    let all = RectI { left: 0, top: 0, right: ts.tw.to_i32(), bottom: ts.th.to_i32() }
+    let ref_val: u32 = 126
+    let wrow: u32 = 0xffffffff
+    let pk: i32 = -1
+
+    for q in a..b {
+        let x = draws[q]
+        if x.count == 0 || x.kind == 5 || x.kind == 8 {
+            continue
+        }
+        let top_row = if x.kind == 6 && q + 1 < b && draws[q + 1].kind == 2 { draws[q + 1].row } else { x.row }
+        let how: i32 = if is_line_draw(x.kind) {
+            1 + (x.more & 3).to_i32() + ((top_row >> 30) & 1).to_i32() * 4
+        } else {
+            0
+        }
+        if ts.loose != 0 && how != ts.loose_how {
+            settle_msaa(mut st, mut ts)
+            pk = -1
+        }
+
+        // Kind 9: grain-burn
+        if x.kind == 9 {
+            let gr255 = gr_raw(st, 255)
+            if gr255 != 0 {
+                let bef = capture_before(mut st, mut ts, 1)
+                if bef.id != 0 {
+                    let s = shape_at(st, x.row & ROW_MASK)
+                    let k: Vec<f32> = [
+                        s.r1, s.g1, s.scale, s.angle, s.b1, s.a1, s.amount, 0.0,
+                        0.0, 0.0, 0.0, 0.0, s.r0, s.g0, s.b0, s.a0
+                    ]
+                    upload_comp_ubo(mut st, k)
+                    let slots = TexSlots { t0: bef.id, t8: gr255 }
+                    draw_quad(mut st, PS_BURN, ts.ms_t, Tex2D {}, BLEND_NONE, STENCIL_OFF, 0, slots, st.cb_f.id, st.cb_c.id, st.cb_f.id, st.cb_c.id, ts.tw, ts.th, all)
+                }
+            }
+            pk = -1
+            continue
+        }
+
+        let r = RectI {}
+        if !screen_box(f.m0, f.m1, f.m2, f.m3, f.m4, f.m5, x.x0, x.y0, x.x1, x.y1, ts.tw, ts.th, ts.old_mode, mut r) {
+            continue
+        }
+
+        // Kind 4 (+ optional paired Kind 5): textured dab strokes
+        if x.kind == 4 {
+            let has_dual = q + 1 < b && draws[q + 1].kind == 5 && draws[q + 1].count > 0
+            let vb1 = if x.src != 0 { st.vb_l.id } else { st.vb_s.id }
+            let vb2 = if has_dual {
+                if draws[q + 1].src != 0 { st.vb_l.id } else { st.vb_s.id }
+            } else {
+                0
+            }
+            let s2 = if has_dual { draws[q + 1].start } else { 0 }
+            let c2 = if has_dual { draws[q + 1].count } else { 0 }
+            dab_stroke(mut st, mut ts, vb1, x.start, x.count, x.row, vb2, s2, c2, r, all, ts.ms_t, ((x.row >> 30) & 1) != 0, st.cb_f.id)
+            pk = -1
+            continue
+        }
+
+        // Kind 7: mixing / smudging stroke
+        if x.kind == 7 {
+            mix_stroke(mut st, mut ts, f, draws, q, r, layer_at, live_v_ptr)
+            pk = -1
+            continue
+        }
+
+        // Kinds 0 (ribbon), 1 (fan), 2 (cover), 3 (stamps), 6 (outline)
+        let vb = if x.src != 0 { st.vb_l.id } else { st.vb_s.id }
+        if vb == 0 { continue }
+
+        if x.kind == 6 {
+            if wrow != x.row || (pk != 2 && pk != 6) {
+                gl_clear_stencil(mut st, ts.ms_t, ts.ds_t, 0)
+                ref_val = 0
+                wrow = x.row
+            }
+            let s = shape_at(st, x.row & ROW_MASK)
+            draw_outline(mut st, ts, vb, x.start, x.count, s.mat > 15.5, all)
+            pk = 6
+            continue
+        }
+
+        let ins = pk == 6
+        if x.kind == 0 {
+            ref_val += 1
+            if ref_val > 126 {
+                gl_clear_stencil(mut st, ts.ms_t, ts.ds_t, 0)
+                ref_val = 1
+            }
+        } else if x.kind == 1 && ref_val == 126 {
+            gl_clear_stencil(mut st, ts.ms_t, ts.ds_t, 0)
+            ref_val = 0
+        }
+
+        let st_mode = if x.kind == 0 {
+            STENCIL_RIB
+        } else if x.kind == 1 {
+            STENCIL_FAN
+        } else if x.kind == 2 {
+            if ins { STENCIL_INS } else { STENCIL_COV }
+        } else {
+            STENCIL_OFF
+        }
+        let zap = ((x.row >> 30) & 1) != 0
+        let bl_mode = if x.kind == 1 {
+            BLEND_NO_COL
+        } else if zap {
+            BLEND_ZAP
+        } else if (x.more & 1) != 0 {
+            BLEND_ATOP
+        } else {
+            BLEND_OVER
+        }
+        let ps_idx = if x.kind == 1 { PS_NULL } else { PS_MAIN }
+        let prog = shader_bank_get_prog(mut st.shaders, VS_MAIN, ps_idx)
+        if prog.prog == 0 { continue }
+        let fbo = fbo_cache_get(mut st.fbos, ts.ms_t, Tex2D {}, ts.ds_t)
+        Gl.bind_framebuffer(GL_FRAMEBUFFER, fbo)
+        Gl.use_program(prog.prog)
+        let slots = TexSlots {
+            t0: st.shapes_t.id,
+            t1: st.grain_t.id,
+            t8: if x.kind != 1 { soak_tex_for(st, x.row) } else { 0 }
+        }
+        gl_bind_samplers(st, prog, slots)
+        gl_bind_ubos(st.cb_f.id, st.cb_c.id, st.cb_f.id, st.cb_c.id)
+        Gl.viewport(0, 0, ts.tw.to_i32(), ts.th.to_i32())
+        gl_set_scissor(all)
+        gl_apply_blend(bl_mode, 1, st.egl.dual_src != 0)
+        gl_apply_stencil(st_mode, if x.kind == 0 { ref_val } else { 0 }, ts.ds_t.id != 0)
+        if gl_bind_layout(mut st, LAYOUT_VTX, vb, 0, 0, 0, 0) {
+            Gl.draw_arrays(GL_TRIANGLES, x.start.to_i32(), x.count.to_i32())
+        }
+        pk = x.kind.to_i32()
+        ts.loose = 1
+        ts.loose_how = how
+    }
+    Gl.disable(GL_STENCIL_TEST)
+}
+
+priv fn find_mask_before(draws: [GDraw], q: u64) -> u64 {
+    let i = q
+    while i > 0 && draws[i].kind != 8 {
+        i -= 1
+    }
+    i
+}
+
+priv fn render_ground(
+    mut st: GpuState, mut ts: TargetSet, f: GFrame, draws: [GDraw],
+    q: u64, z: u64, live_v_ptr: u64
+) needs { Gl, GlShim, std.Unsafe } {
+    if q + 1 >= z { return }
+    let r = RectI {}
+    if !screen_box(f.m0, f.m1, f.m2, f.m3, f.m4, f.m5, draws[q].x0, draws[q].y0, draws[q].x1, draws[q].y1, ts.tw, ts.th, ts.old_mode, mut r) {
+        return
+    }
+    if ts.sheet0.id == 0 || ts.sheet0.w != ts.tw || ts.sheet0.h != ts.th {
+        tex_destroy(mut ts.sheet0, mut st.fbos)
+        tex_destroy(mut ts.sheet1, mut st.fbos)
+        ts.sheet0 = tex_create(ts.tw, ts.th, FMT_RGBA8, false, 1, mut st.egl)
+        ts.sheet1 = tex_create(ts.tw, ts.th, FMT_RGBA8, false, 1, mut st.egl)
+    }
+    if ts.sheet0.id == 0 || ts.sheet1.id == 0 {
+        st.scant = 1
+        render_run(mut st, mut ts, f, draws, q + 1, z, q + 1, live_v_ptr)
+        return
+    }
+    let id_ls = LayerState { m0: f.m0, m1: f.m1, m2: f.m2, m3: f.m3, m4: f.m4, m5: f.m5 }
+    finish_layer(mut st, ts, ts.sheet0, false)
+    begin_layer(mut st, mut ts, Tex2D {}, id_ls, f)
+    render_run(mut st, mut ts, f, draws, q + 1, z, q + 1, live_v_ptr)
+    finish_layer(mut st, ts, ts.sheet1, false)
+    begin_layer(mut st, mut ts, ts.sheet0, id_ls, f)
+    // Lay sheet1 over ms_t
+    let all = RectI { left: 0, top: 0, right: ts.tw.to_i32(), bottom: ts.th.to_i32() }
+    let slots = TexSlots { t0: ts.sheet1.id }
+    draw_quad(mut st, PS_LOAD, ts.ms_t, ts.ds_t, BLEND_OVER, STENCIL_OFF, 0, slots, st.cb_f.id, st.cb_c.id, st.cb_f.id, st.cb_c.id, ts.tw, ts.th, all)
+}
+
+priv fn render_run(
+    mut st: GpuState, mut ts: TargetSet, f: GFrame, draws: [GDraw],
+    a: u64, b: u64, layer_at: u64, live_v_ptr: u64
+) needs { Gl, GlShim, std.Unsafe } {
+    if ts.ms_t.id == 0 || ts.ds_t.id == 0 { return }
+    let q = a
+    while q < b {
+        if draws[q].kind == 8 {
+            q += 1
+            continue
+        }
+        if draws[q].kind == DRAW_GROUND {
+            let z = past_ground_idx(draws, q, b)
+            render_ground(mut st, mut ts, f, draws, q, z, live_v_ptr)
+            q = z
+            continue
+        }
+        let in_mask = (draws[q].more & 2) != 0
+        let e = q
+        while e < b && draws[e].kind != DRAW_GROUND {
+            let m2 = (draws[e].more & 2) != 0
+            if in_mask {
+                if draws[e].kind == 8 || !m2 { break }
+            } else {
+                if m2 { break }
+            }
+            e += 1
+        }
+        if !in_mask {
+            render_plain(mut st, mut ts, f, draws, q, e, layer_at, live_v_ptr)
+            q = e
+            continue
+        }
+        let r = RectI { left: ts.tw.to_i32(), top: ts.th.to_i32(), right: 0, bottom: 0 }
+        for i in q..e {
+            let v = RectI {}
+            if draws[i].count > 0 && screen_box(f.m0, f.m1, f.m2, f.m3, f.m4, f.m5, draws[i].x0, draws[i].y0, draws[i].x1, draws[i].y1, ts.tw, ts.th, ts.old_mode, mut v) {
+                r.left = i32_min(r.left, v.left)
+                r.top = i32_min(r.top, v.top)
+                r.right = i32_max(r.right, v.right)
+                r.bottom = i32_max(r.bottom, v.bottom)
+            }
+        }
+        if r.right > r.left && r.bottom > r.top {
+            if ts.loose != 0 { settle_msaa(mut st, mut ts) }
+            let bef = capture_before(mut st, mut ts, 0)
+            render_plain(mut st, mut ts, f, draws, q, e, layer_at, live_v_ptr)
+            if ts.loose != 0 { settle_msaa(mut st, mut ts) }
+            if bef.id != 0 {
+                let m_idx = find_mask_before(draws, q)
+                restore_outside(mut st, ts, bef, draws[m_idx], r)
+                ts.loose = 1
+                ts.loose_how = -1
+            }
+        }
+        q = e
+    }
+}
+
+// --- Full scene composition (layers, art, photo, blend/clip/grain, rim, sheet) ---
+
+priv fn render_scene(
+    mut st: GpuState, mut ts: TargetSet, f: GFrame, layers: [GLayer], draws: [GDraw],
+    live_v_ptr: u64, force: bool, in_nav: bool, to_file: bool
+) -> i32 needs { Gl, GlShim, std.Unsafe } {
+    if !target_set_can_paint(ts) || st.egl.context_lost != 0 {
+        return 0
+    }
+    let cbf = st.cb_f
+    upload_frame_ubo(mut st, mut cbf, f, ts.tw, ts.th, ts.old_mode, false, true)
+    st.cb_f = cbf
+    let all = RectI { left: 0, top: 0, right: ts.tw.to_i32(), bottom: ts.th.to_i32() }
+
+    let live_at: i32 = -1
+    let changed = force
+
+    for i in 0..layers.len() {
+        let ly = layers[i]
+        let t = (ly.tex.to_u64()) % MAX_LAYERS
+        if ly.visible == 0 {
+            if in_nav || force || ly.dirty != 0 {
+                let z = target_set_get_ls(ts, t)
+                z.ok = 0
+                target_set_set_ls(ts, t, z)
+            }
+            continue
+        }
+        if !target_set_ensure_layer(mut ts, t, mut st.egl) {
+            st.scant = 1
+            continue
+        }
+        let a = ly.first.to_u64()
+        let b_raw = a + ly.count.to_u64()
+        let b = if b_raw < draws.len() { b_raw } else { draws.len() }
+        let c = b
+        while c > a {
+            let is_live = if in_nav { draws[c - 1].src == 1 } else { draws[c - 1].src != 0 }
+            if !is_live { break }
+            c -= 1
+        }
+        let n = (c - a).to_u32()
+        let z = target_set_get_ls(ts, t)
+        let same = z.ok != 0 && same_matrix(z, f)
+        if ly.dirty != 0 {
+            z.ok = 0
+            same = false
+        }
+
+        let ly_tex = target_set_get_ly(ts, t)
+        if !same || n < z.n || force {
+            begin_layer(mut st, mut ts, Tex2D {}, z, f)
+            render_run(mut st, mut ts, f, draws, a, c, a, live_v_ptr)
+            finish_layer(mut st, ts, ly_tex, false)
+            z.n = n
+            z.m0 = f.m0; z.m1 = f.m1; z.m2 = f.m2
+            z.m3 = f.m3; z.m4 = f.m4; z.m5 = f.m5
+            z.ok = 1
+            z.due = 1
+            target_set_set_ls(ts, t, z)
+            changed = true
+        } else if n > z.n {
+            if !same_matrix(z, f) && z.due != 0 {
+                tex_gen_mips(ly_tex)
+                z.due = 0
+            }
+            begin_layer(mut st, mut ts, ly_tex, z, f)
+            render_run(mut st, mut ts, f, draws, a + z.n.to_u64(), c, a, live_v_ptr)
+            finish_layer(mut st, ts, ly_tex, false)
+            z.n = n
+            z.due = 1
+            target_set_set_ls(ts, t, z)
+            changed = true
+        }
+
+        // Live stroke overlay on this layer
+        if c < b {
+            if ts.live_t.id == 0 || ts.live_t.w != ts.tw || ts.live_t.h != ts.th {
+                tex_destroy(mut ts.live_t, mut st.fbos)
+                ts.live_t = tex_create(ts.tw, ts.th, FMT_RGBA8, true, 1, mut st.egl)
+            }
+            if ts.live_t.id != 0 {
+                begin_layer(mut st, mut ts, ly_tex, z, f)
+                render_run(mut st, mut ts, f, draws, c, b, a, live_v_ptr)
+                finish_layer(mut st, ts, ts.live_t, false)
+                live_at = t.to_i32()
+            }
+        }
+    }
+
+    // Art paper background + reference photo
+    let h_art = fnv1a_init()
+    h_art = fnv1a_f32(h_art, f.m0); h_art = fnv1a_f32(h_art, f.m1); h_art = fnv1a_f32(h_art, f.m2)
+    h_art = fnv1a_f32(h_art, f.m3); h_art = fnv1a_f32(h_art, f.m4); h_art = fnv1a_f32(h_art, f.m5)
+    h_art = fnv1a_f32(h_art, f.paper); h_art = fnv1a_f32(h_art, f.grid)
+    h_art = fnv1a_f32(h_art, f.ax); h_art = fnv1a_f32(h_art, f.ay); h_art = fnv1a_f32(h_art, f.aw); h_art = fnv1a_f32(h_art, f.ah)
+    h_art = fnv1a_f32(h_art, f.br); h_art = fnv1a_f32(h_art, f.bg); h_art = fnv1a_f32(h_art, f.bb); h_art = fnv1a_f32(h_art, f.ba)
+    h_art = fnv1a_f32(h_art, f.dr); h_art = fnv1a_f32(h_art, f.dg); h_art = fnv1a_f32(h_art, f.db); h_art = fnv1a_f32(h_art, f.da)
+    if st.photo_t.id != 0 && f.pa > 0.0 {
+        h_art = fnv1a_f32(h_art, f.px); h_art = fnv1a_f32(h_art, f.py)
+        h_art = fnv1a_f32(h_art, f.pw); h_art = fnv1a_f32(h_art, f.ph)
+        h_art = fnv1a_f32(h_art, f.pa); h_art = fnv1a_u32(h_art, st.photo_gen)
+    }
+    let art_k = h_art | 1
+
+    let h_stack = art_k
+    for i in 0..layers.len() {
+        let ly = layers[i]
+        h_stack = fnv1a_f32(h_stack, ly.opacity)
+        h_stack = fnv1a_u32(h_stack, ly.blend)
+        h_stack = fnv1a_u32(h_stack, ly.clip)
+        h_stack = fnv1a_u32(h_stack, ly.visible)
+        h_stack = fnv1a_u32(h_stack, ly.tex)
+        h_stack = fnv1a_u32(h_stack, ly.grain)
+        h_stack = fnv1a_u32(h_stack, ly.ink0)
+        h_stack = fnv1a_u32(h_stack, ly.ink1)
+        h_stack = fnv1a_u32(h_stack, ly.ink2)
+        h_stack = fnv1a_u32(h_stack, ly.ink3)
+    }
+    let has_sheet = st.sheet_t.id != 0 && f.sw > 0.0 && f.sa > 0.0
+    if has_sheet {
+        h_stack = fnv1a_f32(h_stack, f.sw)
+        h_stack = fnv1a_f32(h_stack, f.sa)
+        h_stack = fnv1a_f32(h_stack, f.sg)
+        h_stack = fnv1a_u32(h_stack, st.sheet_gen)
+    }
+    let stack_k = h_stack | 1
+    if !changed && live_at < 0 && ts.stack_k == stack_k {
+        return ts.stack_a
+    }
+    ts.stack_k = 0
+
+    if ts.art_t.id != 0 && ts.art_k == art_k && !changed {
+        gl_blit_full(mut st, ts.ac0, ts.art_t)
+    } else {
+        let art_slots = TexSlots { t1: st.grain_t.id }
+        draw_quad(mut st, PS_ART, ts.ac0, Tex2D {}, BLEND_NONE, STENCIL_OFF, 0, art_slots, st.cb_f.id, st.cb_c.id, st.cb_f.id, st.cb_c.id, ts.tw, ts.th, all)
+        if st.photo_t.id != 0 && f.pa > 0.0 {
+            let pk: Vec<f32> = [f.px, f.py, f.pw, f.ph, f.pa, 0.0, 0.0, 0.0]
+            upload_comp_ubo(mut st, pk)
+            let ph_slots = TexSlots { t0: st.photo_t.id }
+            draw_quad(mut st, PS_PHOTO, ts.ac0, Tex2D {}, BLEND_OVER, STENCIL_OFF, 0, ph_slots, st.cb_f.id, st.cb_c.id, st.cb_f.id, st.cb_c.id, ts.tw, ts.th, all)
+        }
+        if !in_nav && !force {
+            if ts.art_t.id == 0 {
+                ts.art_t = tex_create(ts.tw, ts.th, FMT_RGBA8, false, 1, mut st.egl)
+            }
+            if ts.art_t.id != 0 {
+                gl_blit_full(mut st, ts.art_t, ts.ac0)
+                ts.art_k = art_k
+            }
+        }
+    }
+
+    // Composite layers with blend modes, clip masks, grain, ink, and view warp
+    let acc: i32 = 0
+    let base_idx: i32 = -1
+    let base_grain: u32 = 0
+    for i in 0..layers.len() {
+        let ly = layers[i]
+        let t = (ly.tex.to_u64()) % MAX_LAYERS
+        if ly.clip == 0 {
+            base_idx = if ly.visible != 0 { t.to_i32() } else { -1 }
+            base_grain = ly.grain
+        }
+        let ly_tex = target_set_get_ly(ts, t)
+        if ly.visible == 0 || ly.visible == 2 || ly_tex.id == 0 || (ly.clip != 0 && base_idx < 0) {
+            continue
+        }
+        let is_lv = t.to_i32() == live_at
+        let z = target_set_get_ls(ts, t)
+        let is_old = !is_lv && !same_matrix(z, f)
+        let k: Vec<f32> = Vec.filled(16, 0.0)
+        k[0] = ly.opacity
+        k[1] = ly.blend.to_f32()
+        k[2] = if ly.clip != 0 { 1.0 } else { 0.0 }
+        k[3] = if is_old { 1.0 } else { 0.0 }
+        if is_old {
+            if z.due != 0 { tex_gen_mips(ly_tex); z.due = 0; target_set_set_ls(ts, t, z) }
+            let wr = warp_matrix(z.m0, z.m1, z.m2, z.m3, z.m4, z.m5, f.m0, f.m1, f.m2, f.m3, f.m4, f.m5)
+            k[4] = wr.r0; k[5] = wr.r1; k[6] = wr.r2; k[7] = wr.r3
+            k[8] = wr.r4; k[9] = wr.r5; k[10] = wr.r6; k[11] = wr.r7
+        }
+        if ly.clip != 0 && base_idx >= 0 {
+            let bz = target_set_get_ls(ts, base_idx.to_u64())
+            let base_was = base_idx != live_at && !same_matrix(bz, f)
+            if base_was && bz.due != 0 {
+                let bt = target_set_get_ly(ts, base_idx.to_u64())
+                tex_gen_mips(bt)
+                bz.due = 0
+                target_set_set_ls(ts, base_idx.to_u64(), bz)
+            }
+            if is_old && !base_was {
+                k[3] = 2.0
+            } else if base_was && !is_old {
+                k[3] = 3.0
+                let wr = warp_matrix(bz.m0, bz.m1, bz.m2, bz.m3, bz.m4, bz.m5, f.m0, f.m1, f.m2, f.m3, f.m4, f.m5)
+                k[4] = wr.r0; k[5] = wr.r1; k[6] = wr.r2; k[7] = wr.r3
+                k[8] = wr.r4; k[9] = wr.r5; k[10] = wr.r6; k[11] = wr.r7
+            }
+        }
+        k[7] = ly.grain.to_f32()
+        k[11] = if ly.clip != 0 { base_grain.to_f32() } else { 0.0 }
+        k[12] = if ly.ink0 > 0xffffff { -1.0 } else { ly.ink0.to_f32() }
+        k[13] = if ly.ink1 > 0xffffff { -1.0 } else { ly.ink1.to_f32() }
+        k[14] = if ly.ink2 > 0xffffff { -1.0 } else { ly.ink2.to_f32() }
+        k[15] = if ly.ink3 > 0xffffff { -1.0 } else { ly.ink3.to_f32() }
+        upload_comp_ubo(mut st, k)
+
+        let src_id = if is_lv { ts.live_t.id } else { ly_tex.id }
+        let dst_in = if acc == 0 { ts.ac0 } else { ts.ac1 }
+        let dst_out = if acc == 0 { ts.ac1 } else { ts.ac0 }
+        let base_id = if base_idx < 0 {
+            0
+        } else if base_idx == live_at {
+            ts.live_t.id
+        } else {
+            target_set_get_ly(ts, base_idx.to_u64()).id
+        }
+        let gr_id = if k[7] > 0.0 || k[11] > 0.0 { gr_raw(st, 255) } else { 0 }
+        let slots = TexSlots { t0: src_id, t1: dst_in.id, t2: base_id, t8: gr_id }
+        draw_quad(mut st, PS_COMP, dst_out, Tex2D {}, BLEND_NONE, STENCIL_OFF, 0, slots, st.cb_f.id, st.cb_c.id, st.cb_f.id, st.cb_c.id, ts.tw, ts.th, all)
+        acc = 1 - acc
+    }
+
+    let final_rt = if acc == 0 { ts.ac0 } else { ts.ac1 }
+    if !in_nav && !to_file {
+        draw_quad(mut st, PS_RIM, final_rt, Tex2D {}, BLEND_OVER, STENCIL_OFF, 0, TexSlots {}, st.cb_f.id, st.cb_c.id, st.cb_f.id, st.cb_c.id, ts.tw, ts.th, all)
+    }
+    if has_sheet {
+        let sk: Vec<f32> = [f.sw, f.sa, f.sg, st.sheet_gen.to_f32()]
+        upload_comp_ubo(mut st, sk)
+        let sh_slots = TexSlots { t0: st.sheet_t.id }
+        draw_quad(mut st, PS_SHEET, final_rt, Tex2D {}, BLEND_MUL, STENCIL_OFF, 0, sh_slots, st.cb_f.id, st.cb_c.id, st.cb_f.id, st.cb_c.id, ts.tw, ts.th, all)
+    }
+    if live_at < 0 {
+        ts.stack_k = stack_k
+        ts.stack_a = acc
+    }
+    acc
+}
+
+// --- Navigator pass ---
+
+priv fn render_navigator(mut st: GpuState, f: GFrame, layers: [GLayer], draws: [GDraw]) needs { Gl, GlShim, std.Unsafe } {
+    if f.nav >= 1.0 && f.aw > 0.0 {
+        st.nav_owes = 1
+        st.nav_wide = f.nav
+    }
+    if st.nav_owes == 0 || f.aw <= 0.0 || f.ah <= 0.0 {
+        return
+    }
+    for i in 0..draws.len() {
+        if draws[i].src == 1 { return }
+    }
+    let nw_raw = st.nav_wide.to_u32()
+    let nw = if nw_raw > 2048 { 2048 } else if nw_raw < 1 { 1 } else { nw_raw }
+    let nh_raw = (nw.to_f32() * f.ah / f.aw + 0.5).to_u32()
+    let nh = if nh_raw > 2048 { 2048 } else if nh_raw < 1 { 1 } else { nh_raw }
+
+    let g = f
+    let sx = nw.to_f32() / f.aw
+    let sy = nh.to_f32() / f.ah
+    g.m0 = sx; g.m1 = 0.0; g.m2 = -f.ax * sx
+    g.m3 = 0.0; g.m4 = sy; g.m5 = -f.ay * sy
+    g.w = nw.to_f32()
+    g.h = nh.to_f32()
+    g.grid = 0.0
+
+    let nav_s = st.nav_set
+    if nav_s.tw != nw || nav_s.th != nh || !target_set_can_paint(nav_s) {
+        let _ = target_set_alloc(mut nav_s, nw, nh, st.egl.msaa, mut st.egl, mut st.fbos)
+    }
+    st.nav_i = render_scene(mut st, mut nav_s, g, layers, draws, 0, false, true, false)
+    st.nav_set = nav_s
+    st.nav_owes = 0
+}
+
+// --- Main frame render (ds_frame) ---
+
+pub fn render_frame(
+    mut st: GpuState, f: GFrame, layers: [GLayer], draws: [GDraw],
+    live: [Vtx], ui: [Vtx], uc: [GUi]
+) needs { Egl, Gl, GlShim, std.Unsafe } {
+    if st.egl.initialized == 0 || st.egl.context_lost != 0 {
+        return
+    }
+    let t_start = GlShim.clock_ns()
+    st.stamp += 1
+
+    // Resize main targets & swap texture if window dimensions changed
+    let cw = st.egl.win_w
+    let ch = st.egl.win_h
+    let force = false
+    if st.egl.sized != 0 || st.main_set.tw != cw || st.main_set.th != ch {
+        st.egl.sized = 0
+        tex_destroy(mut st.swap_t, mut st.fbos)
+        st.swap_t = tex_create(cw, ch, FMT_RGBA8, false, 1, mut st.egl)
+        let _ = target_set_alloc(mut st.main_set, cw, ch, st.egl.msaa, mut st.egl, mut st.fbos)
+        force = true
+    }
+
+    // Resolve ds_run live dab runs into combined live vertex stream
+    let live_buf: Vec<Vtx> = Vec.with_capacity(live.len())
+    for i in 0..live.len() { live_buf.push(live[i]) }
+    let draws_buf: Vec<GDraw> = Vec.with_capacity(draws.len())
+    for i in 0..draws.len() {
+        let d = draws[i]
+        if d.src == 1 && d.ver > 0 && st.runs_ptr != 0 {
+            let slot = (d.ver - 1).to_u64()
+            d.ver = 0
+            d.start = live_buf.len().to_u32()
+            if slot < MAX_RUNS {
+                let run = std.ffi.MutPtr.read_at(std.ffi.MutPtr.from_raw<LiveRun>(st.runs_ptr), slot)
+                if run.ptr != 0 && run.len >= d.count.to_u64() {
+                    let rp = std.ffi.MutPtr.from_raw<Vtx>(run.ptr)
+                    let base_idx = live_buf.len()
+                    for k in 0..d.count.to_u64() {
+                        live_buf.push(std.ffi.MutPtr.read_at(rp, k))
+                    }
+                    // Reverse triangles for kind 0 live ribbon so newest part stays on top
+                    if d.kind == 0 && d.cost == 0 && d.count >= 6 {
+                        let lo = base_idx
+                        let hi = base_idx + d.count.to_u64()
+                        while lo + 6 <= hi {
+                            hi -= 3
+                            for t in 0..3u64 {
+                                let tmp = live_buf[lo + t]
+                                live_buf[lo + t] = live_buf[hi + t]
+                                live_buf[hi + t] = tmp
+                            }
+                            lo += 3
+                        }
+                    }
+                } else {
+                    d.count = 0
+                }
+            } else {
+                d.count = 0
+            }
+        }
+        draws_buf.push(d)
+    }
+
+    // Upload live vertices & UI vertices
+    let live_raw: u64 = 0
+    if live_buf.len() > 0 {
+        let bytes = live_buf.len() * 32
+        live_raw = GlShim.alloc(bytes)
+        if live_raw != 0 {
+            let lp = std.ffi.MutPtr.from_raw<Vtx>(live_raw)
+            for i in 0..live_buf.len() { std.ffi.MutPtr.write_at(lp, i, live_buf[i]) }
+            gl_buf_upload_stream(mut st.vb_l, live_raw, bytes, false)
+        }
+    }
+
+    // Apply thumbnail UV warp for layers painted in an older view
+    let ui_buf: Vec<Vtx> = Vec.with_capacity(ui.len())
+    for i in 0..ui.len() { ui_buf.push(ui[i]) }
+    let twf = if st.main_set.tw > 0 { st.main_set.tw.to_f32() } else { 1.0 }
+    let thf = if st.main_set.th > 0 { st.main_set.th.to_f32() } else { 1.0 }
+    for i in 0..uc.len() {
+        let u = uc[i]
+        if u.kind == 2 && u.start.to_u64() + u.count.to_u64() <= ui_buf.len() {
+            let t = u.tex.to_u64() % MAX_LAYERS
+            let ly_t = target_set_get_ly(st.main_set, t)
+            let ls = target_set_get_ls(st.main_set, t)
+            if ly_t.id != 0 && !same_matrix(ls, f) {
+                let wr = warp_matrix(ls.m0, ls.m1, ls.m2, ls.m3, ls.m4, ls.m5, f.m0, f.m1, f.m2, f.m3, f.m4, f.m5)
+                for j in 0..u.count.to_u64() {
+                    let v = ui_buf[u.start.to_u64() + j]
+                    let x = v.u * twf
+                    let y = v.v * thf
+                    v.u = (wr.r0 * x + wr.r1 * y + wr.r2) / twf
+                    v.v = (wr.r4 * x + wr.r5 * y + wr.r6) / thf
+                    ui_buf[u.start.to_u64() + j] = v
+                }
+            }
+        }
+    }
+
+    if ui_buf.len() > 0 {
+        let bytes = ui_buf.len() * 32
+        let u_raw = GlShim.alloc(bytes)
+        if u_raw != 0 {
+            let up = std.ffi.MutPtr.from_raw<Vtx>(u_raw)
+            for i in 0..ui_buf.len() { std.ffi.MutPtr.write_at(up, i, ui_buf[i]) }
+            gl_buf_upload_stream(mut st.vb_u, u_raw, bytes, false)
+            GlShim.free(u_raw)
+        }
+    }
+
+    // Render scene & navigator
+    let ms = st.main_set
+    let a = render_scene(mut st, mut ms, f, layers, draws_buf, live_raw, force, false, false)
+    st.main_set = ms
+    if live_raw != 0 { GlShim.free(live_raw) }
+    render_navigator(mut st, f, layers, draws_buf)
+
+    // Snapshot frame/layers/draws for ds_export
+    st.acc_i = a
+    st.last_frame = f
+    st.part_painted = 1.0
+    st.pending = 0
+    if st.last_layers_ptr != 0 { GlShim.free(st.last_layers_ptr); st.last_layers_ptr = 0 }
+    if layers.len() > 0 {
+        st.last_layers_ptr = GlShim.alloc(layers.len() * std.mem.size_of<GLayer>())
+        if st.last_layers_ptr != 0 {
+            let lp = std.ffi.MutPtr.from_raw<GLayer>(st.last_layers_ptr)
+            for i in 0..layers.len() { std.ffi.MutPtr.write_at(lp, i, layers[i]) }
+            st.last_layers_len = layers.len().to_u32()
+        }
+    } else {
+        st.last_layers_len = 0
+    }
+    if st.last_draws_ptr != 0 { GlShim.free(st.last_draws_ptr); st.last_draws_ptr = 0 }
+    if draws_buf.len() > 0 {
+        st.last_draws_ptr = GlShim.alloc(draws_buf.len() * std.mem.size_of<GDraw>())
+        if st.last_draws_ptr != 0 {
+            let dp = std.ffi.MutPtr.from_raw<GDraw>(st.last_draws_ptr)
+            for i in 0..draws_buf.len() { std.ffi.MutPtr.write_at(dp, i, draws_buf[i]) }
+            st.last_draws_len = draws_buf.len().to_u32()
+        }
+    } else {
+        st.last_draws_len = 0
+    }
+
+    // Copy composited canvas ac[a] -> ms_t via pscopy
+    let all = RectI { left: 0, top: 0, right: st.main_set.tw.to_i32(), bottom: st.main_set.th.to_i32() }
+    let ac_t = if a == 0 { st.main_set.ac0 } else { st.main_set.ac1 }
+    draw_quad(mut st, PS_COPY, st.main_set.ms_t, Tex2D {}, BLEND_NONE, STENCIL_OFF, 0, TexSlots { t0: ac_t.id }, st.cb_f.id, st.cb_c.id, st.cb_f.id, st.cb_c.id, st.main_set.tw, st.main_set.th, all)
+
+    // UI pass (all GUi kinds: 0=ui, 1=engine, 2=thumb, 3=scissor, 4=engine-nostencil, 5=nav, 6=dabs, 7=dual, 8=outline, 9=cover, 10=photo, 20=pic)
+    let cbi = st.cb_i
+    upload_frame_ubo(mut st, mut cbi, f, st.main_set.tw, st.main_set.th, 0, true, false)
+    st.cb_i = cbi
+    gl_clear_stencil(mut st, st.main_set.ms_t, st.main_set.ds_t, 0)
+    let uref: u32 = 0
+    let uwnd = false
+    let uclip = all
+
+    for i in 0..uc.len() {
+        let x = uc[i]
+        if x.kind == 3 {
+            uclip = if x.w <= 0.0 {
+                all
+            } else {
+                RectI {
+                    left: x.x.to_i32(),
+                    top: x.y.to_i32(),
+                    right: (x.x + x.w).to_i32(),
+                    bottom: (x.y + x.h).to_i32()
+                }
+            }
+            continue
+        }
+        if x.count == 0 || x.kind == 7 { continue }
+
+        if x.kind == 6 {
+            let r = RectI {}
+            if !screen_box(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, x.x, x.y, x.x + x.w, x.y + x.h, st.main_set.tw, st.main_set.th, 0, mut r) {
+                continue
+            }
+            r.left = i32_max(r.left, uclip.left)
+            r.top = i32_max(r.top, uclip.top)
+            r.right = i32_min(r.right, uclip.right)
+            r.bottom = i32_min(r.bottom, uclip.bottom)
+            if r.right <= r.left || r.bottom <= r.top { continue }
+            let has_dual = i + 1 < uc.len() && uc[i + 1].kind == 7 && uc[i + 1].count > 0
+            let s2 = if has_dual { uc[i + 1].start } else { 0 }
+            let c2 = if has_dual { uc[i + 1].count } else { 0 }
+            let ms_u = st.main_set
+            dab_stroke(mut st, mut ms_u, st.vb_u.id, x.start, x.count, x.tex, st.vb_u.id, s2, c2, r, uclip, ms_u.ms_t, false, st.cb_i.id)
+            st.main_set = ms_u
+            continue
+        }
+
+        if x.kind == 8 {
+            if !uwnd {
+                gl_clear_stencil(mut st, st.main_set.ms_t, st.main_set.ds_t, 0)
+                uref = 0
+            }
+            uwnd = true
+            let prog = shader_bank_get_prog(mut st.shaders, VS_FAN, PS_NULL)
+            if prog.prog != 0 && st.vb_u.id != 0 && x.count >= 2 {
+                let fbo = fbo_cache_get(mut st.fbos, st.main_set.ms_t, Tex2D {}, st.main_set.ds_t)
+                Gl.bind_framebuffer(GL_FRAMEBUFFER, fbo)
+                Gl.use_program(prog.prog)
+                gl_bind_ubos(st.cb_i.id, st.cb_c.id, st.cb_i.id, st.cb_c.id)
+                Gl.viewport(0, 0, st.main_set.tw.to_i32(), st.main_set.th.to_i32())
+                gl_set_scissor(uclip)
+                gl_apply_blend(BLEND_NO_COL, 1, st.egl.dual_src != 0)
+                gl_apply_stencil(STENCIL_WND, 0, true)
+                let o0 = x.start.to_u64() * 32
+                let o1 = (x.start.to_u64() + 1) * 32
+                if gl_bind_layout(mut st, LAYOUT_FAN, st.vb_u.id, st.vb_u.id, o0, o1, 0) {
+                    Gl.draw_arrays_instanced(GL_TRIANGLES, 0, 3, (x.count - 1).to_i32())
+                }
+            }
+            continue
+        }
+
+        let ins = uwnd && x.kind == 9
+        uwnd = false
+        let st_mode = if ins {
+            STENCIL_INS
+        } else if x.kind == 1 {
+            uref += 1
+            if uref > 126 {
+                gl_clear_stencil(mut st, st.main_set.ms_t, st.main_set.ds_t, 0)
+                uref = 1
+            }
+            STENCIL_RIB
+        } else {
+            STENCIL_OFF
+        }
+
+        let is_engine = x.kind == 1 || x.kind == 4 || x.kind == 9
+        let vs_idx = if is_engine { VS_MAIN } else { VS_UI }
+        let is_thumb = x.kind == 2 || x.kind == 5 || x.kind == 10 || x.kind == 20
+        let ps_idx = if is_engine { PS_MAIN } else if is_thumb { PS_THUMB } else { PS_UI }
+
+        let slots = TexSlots {}
+        if is_engine {
+            let soak = if x.start.to_u64() < ui_buf.len() { soak_tex_for(st, ui_buf[x.start.to_u64()].s) } else { 0 }
+            slots = TexSlots { t0: st.shapes_t.id, t1: st.grain_t.id, t8: soak }
+        } else {
+            let z_tex: u32 = 0
+            if x.kind == 20 {
+                z_tex = pic_raw(st, x.tex.to_u64())
+            } else if x.kind == 10 {
+                z_tex = st.photo_t.id
+            } else if x.kind == 2 {
+                let t = x.tex.to_u64() % MAX_LAYERS
+                let has_draws = false
+                for li in 0..layers.len() {
+                    if (layers[li].tex.to_u64() % MAX_LAYERS) == t && layers[li].count > 0 {
+                        has_draws = true
+                        break
+                    }
+                }
+                if has_draws {
+                    let lt = target_set_get_ly(st.main_set, t)
+                    let ls = target_set_get_ls(st.main_set, t)
+                    if ls.due != 0 && lt.id != 0 {
+                        tex_gen_mips(lt)
+                        ls.due = 0
+                        target_set_set_ls(st.main_set, t, ls)
+                    }
+                    z_tex = lt.id
+                }
+            } else if x.kind == 5 {
+                let nav_t = if st.nav_i == 0 { st.nav_set.ac0 } else { st.nav_set.ac1 }
+                z_tex = nav_t.id
+            }
+            if is_thumb && z_tex == 0 { continue }
+            slots = TexSlots { t0: z_tex, t3: st.atlas_t.id }
+        }
+
+        let prog = shader_bank_get_prog(mut st.shaders, vs_idx, ps_idx)
+        if prog.prog == 0 || st.vb_u.id == 0 { continue }
+        let fbo = fbo_cache_get(mut st.fbos, st.main_set.ms_t, Tex2D {}, st.main_set.ds_t)
+        Gl.bind_framebuffer(GL_FRAMEBUFFER, fbo)
+        Gl.use_program(prog.prog)
+        gl_bind_samplers(st, prog, slots)
+        let vc0 = if is_engine { st.cb_i.id } else { st.cb_f.id }
+        gl_bind_ubos(st.cb_f.id, st.cb_c.id, vc0, st.cb_c.id)
+        Gl.viewport(0, 0, st.main_set.tw.to_i32(), st.main_set.th.to_i32())
+        gl_set_scissor(uclip)
+        gl_apply_blend(BLEND_OVER, 1, st.egl.dual_src != 0)
+        gl_apply_stencil(st_mode, if x.kind == 1 { uref } else { 0 }, st.main_set.ds_t.id != 0)
+        if gl_bind_layout(mut st, LAYOUT_VTX, st.vb_u.id, 0, 0, 0, 0) {
+            Gl.draw_arrays(GL_TRIANGLES, x.start.to_i32(), x.count.to_i32())
+        }
+    }
+
+    // Resolve MSAA -> swap_t and present vertically flipped to EGL window surface
+    if st.swap_t.id != 0 && st.main_set.ms_t.id != 0 {
+        finish_layer(mut st, st.main_set, st.swap_t, false)
+        let swap_fbo = fbo_cache_get(mut st.fbos, st.swap_t, Tex2D {}, Tex2D {})
+        egl_present_fbo(mut st.egl, swap_fbo, st.swap_t.w, st.swap_t.h)
+    }
+
+    let t_end = GlShim.clock_ns()
+    if t_end >= t_start {
+        st.gpu_ms = (t_end - t_start).to_f64().to_f32() / 1000000.0
+    }
+}
+
+// --- Offscreen region & export rendering + eyedropper readback ---
+
+pub fn render_region_pixels(mut st: GpuState, f: GFrame, layers: [GLayer], draws: [GDraw], out_ptr: u64, w: u32, h: u32) -> i32 needs { Gl, GlShim, std.Unsafe } {
+    if w == 0 || h == 0 || w > 4096 || h > 4096 || out_ptr == 0 || st.egl.context_lost != 0 {
+        return 0
+    }
+    st.stamp += 1
+    let rs = st.reg_set
+    if rs.tw != w || rs.th != h || !target_set_can_paint(rs) {
+        if !target_set_alloc(mut rs, w, h, st.egl.msaa, mut st.egl, mut st.fbos) {
+            st.reg_set = rs
+            return 0
+        }
+    }
+    let a = render_scene(mut st, mut rs, f, layers, draws, 0, true, true, true)
+    st.reg_set = rs
+    let ac = if a == 0 { st.reg_set.ac0 } else { st.reg_set.ac1 }
+    let fbo = fbo_cache_get(mut st.fbos, ac, Tex2D {}, Tex2D {})
+    Gl.bind_framebuffer(GL_FRAMEBUFFER, fbo)
+    Gl.pixel_storei(GL_PACK_ALIGNMENT, 1)
+    Gl.pixel_storei(GL_PACK_ROW_LENGTH, 0)
+    GlShim.gl_read_pixels_raw(0, 0, w.to_i32(), h.to_i32(), GL_RGBA, GL_UNSIGNED_BYTE, out_ptr)
+    1
+}
+
+pub fn render_export_pixels(mut st: GpuState, w: u32, h: u32, how: [f32], mut rgba_out: [u8]) -> i32 needs { Gl, GlShim, std.Unsafe } {
+    if w == 0 || h == 0 || w > 8192 || h > 8192 || how.len() < 9 || rgba_out.len() < w.to_u64() * h.to_u64() * 4 {
+        return 0
+    }
+    if st.egl.initialized == 0 || st.egl.context_lost != 0 {
+        return 0
+    }
+    let f = st.last_frame
+    let sx = w.to_f32() / how[2]
+    let sy = h.to_f32() / how[3]
+    f.m0 = sx; f.m1 = 0.0; f.m2 = -how[0] * sx
+    f.m3 = 0.0; f.m4 = sy; f.m5 = -how[1] * sy
+    f.w = w.to_f32()
+    f.h = h.to_f32()
+    f.grid = 0.0
+    f.pa = 0.0
+    f.ba = 1.0
+    if how[4] > 0.0 {
+        f.ba = 0.0
+        f.paper = 0.0
+    }
+    if how[8] > 0.0 {
+        f.sa = 0.0
+    }
+
+    let layers: Vec<GLayer> = Vec.with_capacity(st.last_layers_len.to_u64())
+    if st.last_layers_ptr != 0 {
+        let lp = std.ffi.MutPtr.from_raw<GLayer>(st.last_layers_ptr)
+        let base_i: u64 = 0
+        for i in 0..st.last_layers_len.to_u64() {
+            let ly = std.ffi.MutPtr.read_at(lp, i)
+            if how[5] >= 0.0 {
+                if ly.clip == 0 { base_i = i }
+                if i == how[5].to_u64() {
+                    ly.visible = 1
+                    if ly.clip != 0 && base_i < i {
+                        layers[base_i].visible = 2
+                    }
+                } else {
+                    ly.visible = 0
+                }
+            }
+            layers.push(ly)
+        }
+    }
+    let draws: Vec<GDraw> = Vec.with_capacity(st.last_draws_len.to_u64())
+    if st.last_draws_ptr != 0 {
+        let dp = std.ffi.MutPtr.from_raw<GDraw>(st.last_draws_ptr)
+        for i in 0..st.last_draws_len.to_u64() {
+            draws.push(std.ffi.MutPtr.read_at(dp, i))
+        }
+    }
+
+    let total_bytes = w.to_u64() * h.to_u64() * 4
+    let raw = GlShim.alloc(total_bytes)
+    if raw == 0 { return 0 }
+    let ok = render_region_pixels(mut st, f, layers, draws, raw, w, h)
+    if ok != 0 {
+        let p = std.ffi.MutPtr.from_raw<u8>(raw)
+        for i in 0..total_bytes {
+            rgba_out[i] = std.ffi.MutPtr.read_at(p, i)
+        }
+    }
+    GlShim.free(raw)
+    ok
+}
+
+pub fn eyedropper_look(mut st: GpuState, x: u32, y: u32, r: u32, mut out: [f32]) -> i32 needs { Gl, GlShim, std.Unsafe } {
+    if out.len() < 3 || r > 16 || st.egl.context_lost != 0 { return 0 }
+    let ac = if st.acc_i == 0 { st.main_set.ac0 } else { st.main_set.ac1 }
+    if ac.id == 0 { return 0 }
+    let x0 = i32_max(0, x.to_i32() - r.to_i32())
+    let y0 = i32_max(0, y.to_i32() - r.to_i32())
+    let x1 = i32_min(st.main_set.tw.to_i32(), (x + r + 1).to_i32())
+    let y1 = i32_min(st.main_set.th.to_i32(), (y + r + 1).to_i32())
+    let w = x1 - x0
+    let h = y1 - y0
+    if w < 1 || h < 1 { return 0 }
+
+    let bytes = (w * h * 4).to_u64()
+    let raw = GlShim.alloc(bytes)
+    if raw == 0 { return 0 }
+    let fbo = fbo_cache_get(mut st.fbos, ac, Tex2D {}, Tex2D {})
+    Gl.bind_framebuffer(GL_FRAMEBUFFER, fbo)
+    Gl.pixel_storei(GL_PACK_ALIGNMENT, 1)
+    Gl.pixel_storei(GL_PACK_ROW_LENGTH, 0)
+    GlShim.gl_read_pixels_raw(x0, y0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, raw)
+
+    let p = std.ffi.MutPtr.from_raw<u8>(raw)
+    let sr: f32 = 0.0
+    let sg: f32 = 0.0
+    let sb: f32 = 0.0
+    let count = (w * h).to_u64()
+    for i in 0..count {
+        sr += std.ffi.MutPtr.read_at(p, i * 4 + 0).to_f32()
+        sg += std.ffi.MutPtr.read_at(p, i * 4 + 1).to_f32()
+        sb += std.ffi.MutPtr.read_at(p, i * 4 + 2).to_f32()
+    }
+    GlShim.free(raw)
+    let denom = count.to_f32() * 255.0
+    out[0] = sr / denom
+    out[1] = sg / denom
+    out[2] = sb / denom
+    1
+}

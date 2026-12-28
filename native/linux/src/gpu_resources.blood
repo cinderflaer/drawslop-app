@@ -1,0 +1,678 @@
+/// GPU resource management: textures, FBO cache, UBO/VBO/SSBO, shapes table, weave grain & GpuState.
+namespace drawslop_linux
+
+pub const MAX_LAYERS: u64 = 64
+pub const MAX_PICS: u64 = 256
+pub const MAX_POOLS: u64 = 64
+pub const MAX_TILES: u64 = 4096
+pub const MAX_RUNS: u64 = 4096
+pub const MAX_FBOS: u64 = 256
+pub const MAX_CARRIES: u64 = 64
+pub const MAX_GOING: u64 = 32
+pub const MAX_KEPT: u64 = 4096
+pub const ROW_MASK: u32 = 0x3fffffff
+pub const CARRY_MAX_BYTES: u64 = 512 * 1024 * 1024
+
+// Format enum tags matching DXGI_FORMAT usage in host_win.cpp / d3d.h
+pub const FMT_RGBA8: u32 = 0
+pub const FMT_RGBA16F: u32 = 1
+pub const FMT_RG8: u32 = 2
+pub const FMT_R8: u32 = 3
+pub const FMT_D24S8: u32 = 4
+pub const FMT_RGBA32F: u32 = 5
+
+@repr(C) @derive(Copy)
+pub struct GlFormat {
+    internal_fmt: u32 = 0
+    fmt: u32 = 0
+    ty: u32 = 0
+    bpp: u32 = 4
+}
+
+pub fn gl_format_of(tag: u32) -> GlFormat {
+    match tag {
+        1 => GlFormat { internal_fmt: GL_RGBA16F, fmt: GL_RGBA, ty: GL_HALF_FLOAT, bpp: 8 }
+        2 => GlFormat { internal_fmt: GL_RG8, fmt: GL_RG, ty: GL_UNSIGNED_BYTE, bpp: 2 }
+        3 => GlFormat { internal_fmt: GL_R8, fmt: GL_RED, ty: GL_UNSIGNED_BYTE, bpp: 1 }
+        4 => GlFormat { internal_fmt: GL_DEPTH24_STENCIL8, fmt: 0, ty: 0, bpp: 4 }
+        5 => GlFormat { internal_fmt: GL_RGBA32F, fmt: GL_RGBA, ty: GL_FLOAT, bpp: 16 }
+        _ => GlFormat { internal_fmt: GL_RGBA8, fmt: GL_RGBA, ty: GL_UNSIGNED_BYTE, bpp: 4 }
+    }
+}
+
+pub fn mip_count_for(w: u32, h: u32) -> u32 {
+    let m = if w > h { w } else { h }
+    let levels: u32 = 1
+    let v = m
+    while (v >> levels) > 0 && levels < 16 {
+        levels += 1
+    }
+    levels
+}
+
+@repr(C) @derive(Copy)
+pub struct Tex2D {
+    id: u32 = 0
+    w: u32 = 0
+    h: u32 = 0
+    fmt: u32 = 0
+    mips: u32 = 1
+    samples: u32 = 1
+}
+
+pub fn tex_target(t: Tex2D) -> u32 {
+    if t.samples > 1 { GL_TEXTURE_2D_MULTISAMPLE } else { GL_TEXTURE_2D }
+}
+
+@repr(C) @derive(Copy)
+pub struct FboEntry {
+    c0: u32 = 0
+    c1: u32 = 0
+    ds: u32 = 0
+    fbo: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct FboCache {
+    entries_ptr: u64 = 0
+    len: u32 = 0
+}
+
+pub fn fbo_cache_init(mut c: FboCache) needs { GlShim } {
+    c.entries_ptr = GlShim.alloc(MAX_FBOS * std.mem.size_of<FboEntry>())
+    c.len = 0
+}
+
+pub fn fbo_cache_forget(mut c: FboCache, tex_id: u32) needs { GlShim, std.Unsafe } {
+    if c.entries_ptr == 0 || tex_id == 0 {
+        return
+    }
+    let p = std.ffi.MutPtr.from_raw<FboEntry>(c.entries_ptr)
+    let i: u64 = 0
+    while i < c.len.to_u64() {
+        let e = std.ffi.MutPtr.read_at(p, i)
+        if e.c0 == tex_id || e.c1 == tex_id || e.ds == tex_id {
+            if e.fbo != 0 {
+                GlShim.gl_del_one(2, e.fbo)
+            }
+            let last = c.len.to_u64() - 1
+            if i < last {
+                let tail = std.ffi.MutPtr.read_at(p, last)
+                std.ffi.MutPtr.write_at(p, i, tail)
+            }
+            c.len -= 1
+        } else {
+            i += 1
+        }
+    }
+}
+
+pub fn fbo_cache_clear(mut c: FboCache) needs { GlShim, std.Unsafe } {
+    if c.entries_ptr == 0 {
+        return
+    }
+    let p = std.ffi.MutPtr.from_raw<FboEntry>(c.entries_ptr)
+    for i in 0..c.len.to_u64() {
+        let e = std.ffi.MutPtr.read_at(p, i)
+        if e.fbo != 0 {
+            GlShim.gl_del_one(2, e.fbo)
+        }
+    }
+    c.len = 0
+}
+
+pub fn fbo_cache_destroy(mut c: FboCache) needs { GlShim, std.Unsafe } {
+    fbo_cache_clear(mut c)
+    if c.entries_ptr != 0 {
+        GlShim.free(c.entries_ptr)
+        c.entries_ptr = 0
+    }
+}
+
+pub fn fbo_cache_get(mut c: FboCache, a: Tex2D, b: Tex2D, z: Tex2D) -> u32 needs { Gl, GlShim, std.Unsafe } {
+    if c.entries_ptr == 0 {
+        return 0
+    }
+    let p = std.ffi.MutPtr.from_raw<FboEntry>(c.entries_ptr)
+    for i in 0..c.len.to_u64() {
+        let e = std.ffi.MutPtr.read_at(p, i)
+        if e.c0 == a.id && e.c1 == b.id && e.ds == z.id {
+            return e.fbo
+        }
+    }
+    if c.len.to_u64() >= MAX_FBOS {
+        // Evict oldest entry to keep bounded cache
+        let old = std.ffi.MutPtr.read_at(p, 0)
+        if old.fbo != 0 { GlShim.gl_del_one(2, old.fbo) }
+        for k in 1..c.len.to_u64() {
+            std.ffi.MutPtr.write_at(p, k - 1, std.ffi.MutPtr.read_at(p, k))
+        }
+        c.len -= 1
+    }
+    let f = GlShim.gl_gen_one(2)
+    Gl.bind_framebuffer(GL_FRAMEBUFFER, f)
+    if a.id != 0 {
+        Gl.framebuffer_texture_2d(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, tex_target(a), a.id, 0)
+    }
+    if b.id != 0 {
+        Gl.framebuffer_texture_2d(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, tex_target(b), b.id, 0)
+    }
+    if z.id != 0 {
+        Gl.framebuffer_texture_2d(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, tex_target(z), z.id, 0)
+    }
+    GlShim.gl_draw_buffers(if b.id != 0 { 2 } else { 1 })
+    let _ = Gl.check_framebuffer_status(GL_FRAMEBUFFER)
+    let entry = FboEntry { c0: a.id, c1: b.id, ds: z.id, fbo: f }
+    std.ffi.MutPtr.write_at(p, c.len.to_u64(), entry)
+    c.len += 1
+    f
+}
+
+pub fn tex_create(w: u32, h: u32, fmt: u32, gen_mips: bool, samples: u32, mut egl: EglState) -> Tex2D needs { Gl, GlShim } {
+    if w == 0 || h == 0 {
+        return Tex2D {}
+    }
+    let _ = gl_drain_errors(mut egl)
+    let id = GlShim.gl_gen_one(0)
+    if id == 0 {
+        return Tex2D {}
+    }
+    let gf = gl_format_of(fmt)
+    let mips = if gen_mips && samples <= 1 { mip_count_for(w, h) } else { 1 }
+    let tgt = if samples > 1 { GL_TEXTURE_2D_MULTISAMPLE } else { GL_TEXTURE_2D }
+    Gl.active_texture(GL_TEXTURE15)
+    Gl.bind_texture(tgt, id)
+    if samples > 1 {
+        Gl.tex_storage_2d_multisample(tgt, samples.to_i32(), gf.internal_fmt, w.to_i32(), h.to_i32(), 1)
+    } else {
+        Gl.tex_storage_2d(GL_TEXTURE_2D, mips.to_i32(), gf.internal_fmt, w.to_i32(), h.to_i32())
+    }
+    let err = gl_drain_errors(mut egl)
+    if err != 0 && egl.context_lost == 0 {
+        GlShim.gl_del_one(0, id)
+        return Tex2D {}
+    }
+    Tex2D { id: id, w: w, h: h, fmt: fmt, mips: mips, samples: if samples > 1 { samples } else { 1 } }
+}
+
+pub fn tex_destroy(mut t: Tex2D, mut fbos: FboCache) needs { GlShim, std.Unsafe } {
+    if t.id != 0 {
+        fbo_cache_forget(mut fbos, t.id)
+        GlShim.gl_del_one(0, t.id)
+        t = Tex2D {}
+    }
+}
+
+pub fn tex_upload_rect(t: Tex2D, level: i32, x: u32, y: u32, w: u32, h: u32, row_pixels: u32, src_ptr: u64) needs { Gl, GlShim } {
+    if t.id == 0 || w == 0 || h == 0 || src_ptr == 0 {
+        return
+    }
+    let gf = gl_format_of(t.fmt)
+    Gl.active_texture(GL_TEXTURE15)
+    Gl.bind_texture(GL_TEXTURE_2D, t.id)
+    Gl.pixel_storei(GL_UNPACK_ALIGNMENT, 1)
+    Gl.pixel_storei(GL_UNPACK_ROW_LENGTH, row_pixels.to_i32())
+    GlShim.gl_tex_sub_image_2d_raw(GL_TEXTURE_2D, level, x.to_i32(), y.to_i32(), w.to_i32(), h.to_i32(), gf.fmt, gf.ty, src_ptr)
+    Gl.pixel_storei(GL_UNPACK_ROW_LENGTH, 0)
+}
+
+pub fn tex_gen_mips(t: Tex2D) needs { Gl } {
+    if t.id == 0 || t.mips < 2 {
+        return
+    }
+    Gl.active_texture(GL_TEXTURE15)
+    Gl.bind_texture(GL_TEXTURE_2D, t.id)
+    Gl.generate_mipmap(GL_TEXTURE_2D)
+}
+
+// --- Pure Blood procedural weave grain & spread calculation ---
+/// Procedural 256x256 paper weave grain (exact LCG port of host_win.cpp:weave()).
+pub fn weave_pixels() -> Vec<u8> {
+    let n: u64 = 256
+    let out: Vec<u8> = Vec.with_capacity(n * n * 4)
+    let rn: u64 = 1
+    for y in 0..n {
+        for x in 0..n {
+            let weave_v: i64 = if (((x / 8) + (y / 8)) & 1) != 0 {
+                ((x % 8) * 6).to_i64()
+            } else {
+                ((y % 8) * 6).to_i64()
+            }
+            rn = (rn * 16807) % 2147483647
+            let v = 185 + weave_v - (rn % 40).to_i64()
+            let clamped = if v < 0 { 0u8 } else if v > 255 { 255u8 } else { v.to_u8() }
+            out.push(clamped)
+            out.push(clamped)
+            out.push(clamped)
+            out.push(255)
+        }
+    }
+    out
+}
+
+/// Computes grain variance spread for the smallest mipmap level (exact port of host_win.cpp:spreadOf()).
+pub fn spread_of(px: [u8], w: u32, h: u32, channels: u32) -> u8 {
+    if w == 0 || h == 0 || channels == 0 {
+        return 1
+    }
+    let wi = w.to_u64()
+    let hi = h.to_u64()
+    let ch = channels.to_u64()
+    let mx_x = if wi > 16 { wi - 16 } else { 1 }
+    let mx_y = if hi > 16 { hi - 16 } else { 1 }
+    let bw = if wi < 16 { wi } else { 16 }
+    let bh = if hi < 16 { hi } else { 16 }
+    let area = (bw * bh).to_f64()
+    let all: f64 = 0.0
+    for k in 0..400u64 {
+        let sx = (k * 7919) % mx_x
+        let sy = (k * 104729) % mx_y
+        let s: f64 = 0.0
+        let q: f64 = 0.0
+        for y in 0..bh {
+            for x in 0..bw {
+                let idx = ((sy + y) * wi + (sx + x)) * ch
+                if idx < px.len() {
+                    let v = px[idx].to_f64() / 255.0
+                    s += v
+                    q += v * v
+                }
+            }
+        }
+        let mean = s / area
+        all += (q / area) - mean * mean
+    }
+    let avg = all / 400.0
+    let clamped_var = if avg > 0.0 { avg } else { 0.0 }
+    let raw = clamped_var.sqrt() * 8.0 * 255.0 + 0.5
+    if raw < 1.0 { 1 } else if raw > 255.0 { 255 } else { raw.to_u8() }
+}
+
+// --- Layer state & target set ---
+@repr(C) @derive(Copy)
+pub struct LayerState {
+    n: u32 = 0
+    m0: f32 = 0.0
+    m1: f32 = 0.0
+    m2: f32 = 0.0
+    m3: f32 = 0.0
+    m4: f32 = 0.0
+    m5: f32 = 0.0
+    ok: u32 = 0
+    due: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct TargetSet {
+    ms_t: Tex2D = Tex2D {}
+    ds_t: Tex2D = Tex2D {}
+    ac0: Tex2D = Tex2D {}
+    ac1: Tex2D = Tex2D {}
+    pt0: Tex2D = Tex2D {}
+    pt1: Tex2D = Tex2D {}
+    pt2: Tex2D = Tex2D {}
+    pt3: Tex2D = Tex2D {}
+    ud_t: Tex2D = Tex2D {}
+    mx_t: Tex2D = Tex2D {}
+    live_t: Tex2D = Tex2D {}
+    back_t: Tex2D = Tex2D {}
+    art_t: Tex2D = Tex2D {}
+    bef0: Tex2D = Tex2D {}
+    bef1: Tex2D = Tex2D {}
+    sheet0: Tex2D = Tex2D {}
+    sheet1: Tex2D = Tex2D {}
+    ly_ptr: u64 = 0     // Tex2D[MAX_LAYERS]
+    ls_ptr: u64 = 0     // LayerState[MAX_LAYERS]
+    art_k: u64 = 0
+    stack_k: u64 = 0
+    stack_a: i32 = 0
+    tw: u32 = 0
+    th: u32 = 0
+    old_mode: i32 = 0
+    loose: u32 = 0
+    loose_how: i32 = 0
+}
+
+pub fn target_set_init(mut ts: TargetSet, old_mode: i32) needs { GlShim } {
+    ts.ly_ptr = GlShim.alloc(MAX_LAYERS * std.mem.size_of<Tex2D>())
+    ts.ls_ptr = GlShim.alloc(MAX_LAYERS * std.mem.size_of<LayerState>())
+    ts.old_mode = old_mode
+}
+
+pub fn target_set_get_ly(ts: TargetSet, idx: u64) -> Tex2D needs { std.Unsafe } {
+    if ts.ly_ptr == 0 || idx >= MAX_LAYERS { return Tex2D {} }
+    std.ffi.MutPtr.read_at(std.ffi.MutPtr.from_raw<Tex2D>(ts.ly_ptr), idx)
+}
+
+pub fn target_set_set_ly(ts: TargetSet, idx: u64, t: Tex2D) needs { std.Unsafe } {
+    if ts.ly_ptr == 0 || idx >= MAX_LAYERS { return }
+    std.ffi.MutPtr.write_at(std.ffi.MutPtr.from_raw<Tex2D>(ts.ly_ptr), idx, t)
+}
+
+pub fn target_set_get_ls(ts: TargetSet, idx: u64) -> LayerState needs { std.Unsafe } {
+    if ts.ls_ptr == 0 || idx >= MAX_LAYERS { return LayerState {} }
+    std.ffi.MutPtr.read_at(std.ffi.MutPtr.from_raw<LayerState>(ts.ls_ptr), idx)
+}
+
+pub fn target_set_set_ls(ts: TargetSet, idx: u64, s: LayerState) needs { std.Unsafe } {
+    if ts.ls_ptr == 0 || idx >= MAX_LAYERS { return }
+    std.ffi.MutPtr.write_at(std.ffi.MutPtr.from_raw<LayerState>(ts.ls_ptr), idx, s)
+}
+
+pub fn target_set_can_paint(ts: TargetSet) -> bool {
+    ts.ms_t.id != 0 && ts.ds_t.id != 0 && ts.ac0.id != 0 && ts.ac1.id != 0
+}
+
+pub fn target_set_drop_lean(mut ts: TargetSet, mut fbos: FboCache) needs { GlShim, std.Unsafe } {
+    tex_destroy(mut ts.pt0, mut fbos)
+    tex_destroy(mut ts.pt1, mut fbos)
+    tex_destroy(mut ts.pt2, mut fbos)
+    tex_destroy(mut ts.pt3, mut fbos)
+    tex_destroy(mut ts.ud_t, mut fbos)
+    tex_destroy(mut ts.mx_t, mut fbos)
+    tex_destroy(mut ts.live_t, mut fbos)
+    tex_destroy(mut ts.back_t, mut fbos)
+    tex_destroy(mut ts.art_t, mut fbos)
+    tex_destroy(mut ts.bef0, mut fbos)
+    tex_destroy(mut ts.bef1, mut fbos)
+    tex_destroy(mut ts.sheet0, mut fbos)
+    tex_destroy(mut ts.sheet1, mut fbos)
+    tex_destroy(mut ts.ms_t, mut fbos)
+    tex_destroy(mut ts.ds_t, mut fbos)
+    tex_destroy(mut ts.ac0, mut fbos)
+    tex_destroy(mut ts.ac1, mut fbos)
+    ts.art_k = 0
+    ts.stack_k = 0
+    ts.loose = 0
+}
+
+pub fn target_set_drop_all(mut ts: TargetSet, mut fbos: FboCache) needs { GlShim, std.Unsafe } {
+    target_set_drop_lean(mut ts, mut fbos)
+    if ts.ly_ptr != 0 {
+        for i in 0..MAX_LAYERS {
+            let t = target_set_get_ly(ts, i)
+            if t.id != 0 {
+                tex_destroy(mut t, mut fbos)
+                target_set_set_ly(ts, i, Tex2D {})
+            }
+            target_set_set_ls(ts, i, LayerState {})
+        }
+    }
+}
+
+pub fn target_set_destroy(mut ts: TargetSet, mut fbos: FboCache) needs { GlShim, std.Unsafe } {
+    target_set_drop_all(mut ts, mut fbos)
+    if ts.ly_ptr != 0 { GlShim.free(ts.ly_ptr); ts.ly_ptr = 0 }
+    if ts.ls_ptr != 0 { GlShim.free(ts.ls_ptr); ts.ls_ptr = 0 }
+}
+
+pub fn target_set_alloc(mut ts: TargetSet, w: u32, h: u32, msaa: u32, mut egl: EglState, mut fbos: FboCache) -> bool needs { Gl, GlShim, std.Unsafe } {
+    target_set_drop_all(mut ts, mut fbos)
+    ts.tw = w
+    ts.th = h
+    ts.ms_t = tex_create(w, h, FMT_RGBA8, false, msaa, mut egl)
+    ts.ds_t = tex_create(w, h, FMT_D24S8, false, msaa, mut egl)
+    ts.ac0 = tex_create(w, h, FMT_RGBA8, false, 1, mut egl)
+    ts.ac1 = tex_create(w, h, FMT_RGBA8, false, 1, mut egl)
+    target_set_can_paint(ts)
+}
+
+pub fn target_set_ensure_layer(mut ts: TargetSet, idx: u64, mut egl: EglState) -> bool needs { Gl, GlShim, std.Unsafe } {
+    if idx >= MAX_LAYERS { return false }
+    let cur = target_set_get_ly(ts, idx)
+    if cur.id != 0 { return true }
+    let t = tex_create(ts.tw, ts.th, FMT_RGBA8, true, 1, mut egl)
+    if t.id == 0 { return false }
+    target_set_set_ly(ts, idx, t)
+    let st = target_set_get_ls(ts, idx)
+    st.ok = 0
+    target_set_set_ls(ts, idx, st)
+    true
+}
+
+pub fn target_set_ensure_paint(mut ts: TargetSet, from: u32, mut egl: EglState) -> bool needs { Gl, GlShim } {
+    if from == 0 {
+        if ts.pt0.id == 0 { ts.pt0 = tex_create(ts.tw, ts.th, FMT_RGBA16F, true, 1, mut egl) }
+        if ts.pt1.id == 0 { ts.pt1 = tex_create(ts.tw, ts.th, FMT_RGBA8, false, 1, mut egl) }
+        return ts.pt0.id != 0 && ts.pt1.id != 0
+    }
+    if ts.pt2.id == 0 { ts.pt2 = tex_create(ts.tw, ts.th, FMT_RGBA16F, false, 1, mut egl) }
+    if ts.pt3.id == 0 { ts.pt3 = tex_create(ts.tw, ts.th, FMT_RGBA8, false, 1, mut egl) }
+    ts.pt2.id != 0 && ts.pt3.id != 0
+}
+
+// --- Buffers, shapes table, kept vertices, live runs, carries, going regions ---
+@repr(C) @derive(Copy)
+pub struct GlBuf {
+    id: u32 = 0
+    cap_bytes: u64 = 0
+}
+
+pub fn gl_buf_ensure(mut b: GlBuf, bytes: u64, usage: u32) -> bool needs { Gl, GlShim } {
+    if b.id != 0 && b.cap_bytes >= bytes {
+        return true
+    }
+    if b.id == 0 {
+        b.id = GlShim.gl_gen_one(1)
+    }
+    if b.id == 0 {
+        return false
+    }
+    let cap = if bytes < 4096 { 4096 } else { bytes }
+    Gl.bind_buffer(GL_COPY_WRITE_BUFFER, b.id)
+    GlShim.gl_buffer_data_raw(GL_COPY_WRITE_BUFFER, cap, 0, usage)
+    b.cap_bytes = cap
+    true
+}
+
+pub fn gl_buf_upload_stream(mut b: GlBuf, src_ptr: u64, bytes: u64, is_ubo: bool) needs { Gl, GlShim } {
+    if bytes == 0 || src_ptr == 0 {
+        return
+    }
+    if b.id == 0 {
+        b.id = GlShim.gl_gen_one(1)
+    }
+    if b.id == 0 {
+        return
+    }
+    let tgt = if is_ubo { GL_UNIFORM_BUFFER } else { GL_COPY_WRITE_BUFFER }
+    Gl.bind_buffer(tgt, b.id)
+    if is_ubo || bytes >= 4096 {
+        GlShim.gl_buffer_data_raw(tgt, bytes, src_ptr, GL_STREAM_DRAW)
+        b.cap_bytes = bytes
+    } else {
+        GlShim.gl_buffer_data_raw(tgt, 4096, 0, GL_STREAM_DRAW)
+        GlShim.gl_buffer_sub_data_raw(tgt, 0, bytes, src_ptr)
+        b.cap_bytes = 4096
+    }
+}
+
+pub fn gl_buf_destroy(mut b: GlBuf) needs { GlShim } {
+    if b.id != 0 {
+        GlShim.gl_del_one(1, b.id)
+        b = GlBuf {}
+    }
+}
+
+@repr(C) @derive(Copy)
+pub struct KeptSpan {
+    off: u64 = 0
+    len: u64 = 0
+    ptr: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct LiveRun {
+    ptr: u64 = 0
+    len: u64 = 0
+    cap: u64 = 0
+    sure: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct CarryEntry {
+    key: u64 = 0
+    tex: Tex2D = Tex2D {}
+    last: i32 = -1
+    n_grid: i32 = 0
+    cols: i32 = 0
+    factor: f32 = 1.0
+    used: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct SimBuffers {
+    cv: GlBuf = GlBuf {}
+    un: GlBuf = GlBuf {}
+    f_buf: GlBuf = GlBuf {}
+    cells_cap: u64 = 0
+    x: i32 = 0
+    y: i32 = 0
+    w: i32 = 0
+    h: i32 = 0
+    flip: i32 = 0
+}
+
+pub fn sim_buffers_prep(mut s: SimBuffers, x: i32, y: i32, w: i32, h: i32) -> bool needs { Gl, GlShim } {
+    s.x = x
+    s.y = y
+    s.w = w
+    s.h = h
+    let n = (w.to_u64() + 8) * (h.to_u64() + 8)
+    if n > s.cells_cap || s.cv.id == 0 || s.un.id == 0 {
+        let cap = n + n / 4
+        if !gl_buf_ensure(mut s.cv, cap * 8, GL_DYNAMIC_DRAW) { return false }
+        // GLES 3.2 packs under + seen into 16-byte elements (matching Android shadergen.cpp)
+        if !gl_buf_ensure(mut s.un, cap * 16, GL_DYNAMIC_DRAW) { return false }
+        s.cells_cap = cap
+    }
+    if s.f_buf.id == 0 {
+        // Both ping-pong rows of f (2 * 64 * 64 * 16 bytes)
+        if !gl_buf_ensure(mut s.f_buf, 2 * 64 * 64 * 16, GL_DYNAMIC_DRAW) { return false }
+    }
+    true
+}
+
+pub fn sim_buffers_destroy(mut s: SimBuffers) needs { GlShim } {
+    gl_buf_destroy(mut s.cv)
+    gl_buf_destroy(mut s.un)
+    gl_buf_destroy(mut s.f_buf)
+    s.cells_cap = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct GoingRegion {
+    id: i32 = 0
+    w: u32 = 0
+    h: u32 = 0
+    px_ptr: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct GpuState {
+    egl: EglState = EglState {}
+    shaders: ShaderBank = ShaderBank {}
+    fbos: FboCache = FboCache {}
+    s_wrap: u32 = 0
+    s_clamp: u32 = 0
+    s_nearest: u32 = 0
+    blank_t: Tex2D = Tex2D {}
+    vao: u32 = 0
+    attrs_mask: u32 = 0
+
+    swap_t: Tex2D = Tex2D {}
+    main_set: TargetSet = TargetSet {}
+    nav_set: TargetSet = TargetSet {}
+    reg_set: TargetSet = TargetSet {}
+
+    // Vertex & uniform buffers
+    vb_s: GlBuf = GlBuf {}
+    vb_s_verts: u64 = 0
+    vb_s_calm: u32 = 0
+    vb_l: GlBuf = GlBuf {}
+    vb_u: GlBuf = GlBuf {}
+    cb_f: GlBuf = GlBuf {}
+    cb_i: GlBuf = GlBuf {}
+    cb_c: GlBuf = GlBuf {}
+    cb_s: GlBuf = GlBuf {}
+    cb_b: GlBuf = GlBuf {}
+
+    // Shapes RGBA32F table (1024 x H, 256 shapes/row)
+    shapes_t: Tex2D = Tex2D {}
+    shapes_cap: u32 = 0
+    shapes_cpu_ptr: u64 = 0
+    shapes_len: u32 = 0
+    shapes_uploaded: u32 = 0
+
+    // Assets
+    atlas_t: Tex2D = Tex2D {}
+    grain_t: Tex2D = Tex2D {}
+    photo_t: Tex2D = Tex2D {}
+    sheet_t: Tex2D = Tex2D {}
+    tips_ptr: u64 = 0      // Tex2D[MAX_TILES]
+    tips_gen_ptr: u64 = 0  // u32[MAX_TILES]
+    grs_ptr: u64 = 0       // Tex2D[MAX_TILES]
+    grs_gen_ptr: u64 = 0   // u32[MAX_TILES]
+    pics_ptr: u64 = 0      // Tex2D[MAX_PICS]
+    pools_ptr: u64 = 0     // Tex2D[MAX_POOLS]
+    pools_gen_ptr: u64 = 0 // u32[MAX_POOLS]
+
+    // Retained CPU vertices (ds_verts keep=1) & live dab runs (ds_run)
+    kept_ptr: u64 = 0      // KeptSpan[MAX_KEPT]
+    kept_len: u32 = 0
+    runs_ptr: u64 = 0      // LiveRun[MAX_RUNS]
+
+    // Mixing / smudging compute cache
+    sim: SimBuffers = SimBuffers {}
+    carries_ptr: u64 = 0   // CarryEntry[MAX_CARRIES]
+    carries_len: u32 = 0
+
+    // Async region readback handles
+    going_ptr: u64 = 0     // GoingRegion[MAX_GOING]
+    going_next_id: i32 = 1
+
+    // Frame tracking & stats
+    last_frame: GFrame = GFrame {}
+    last_layers_ptr: u64 = 0
+    last_layers_len: u32 = 0
+    last_draws_ptr: u64 = 0
+    last_draws_len: u32 = 0
+    acc_i: i32 = 0
+    nav_i: i32 = 0
+    nav_owes: u32 = 0
+    nav_wide: f32 = 0.0
+    pending: u32 = 0
+    exporting: u32 = 0
+    part_painted: f32 = 1.0
+    gpu_ms: f32 = 0.0
+    zoom_now: f32 = 1.0
+    stamp: u64 = 1
+    tile_gen: u32 = 1
+    photo_gen: u32 = 1
+    sheet_gen: u32 = 1
+    scant: u32 = 0
+    torn: u32 = 0
+}
+
+pub fn gpu_state_get() -> std.ffi.MutPtr<GpuState> needs { GlShim, std.Unsafe } {
+    let raw = GlShim.gpu_state_get()
+    if raw == 0 {
+        return std.ffi.MutPtr.null<GpuState>()
+    }
+    std.ffi.MutPtr.from_raw<GpuState>(raw)
+}
+
+pub fn gpu_state_alloc_global() -> std.ffi.MutPtr<GpuState> needs { GlShim, std.Unsafe } {
+    let existing = gpu_state_get()
+    if !std.ffi.MutPtr.is_null(existing) {
+        return existing
+    }
+    let raw = GlShim.alloc(std.mem.size_of<GpuState>())
+    if raw == 0 {
+        return std.ffi.MutPtr.null<GpuState>()
+    }
+    GlShim.gpu_state_set(raw)
+    let p = std.ffi.MutPtr.from_raw<GpuState>(raw)
+    std.ffi.MutPtr.write(p, GpuState {})
+    p
+}

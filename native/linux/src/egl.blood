@@ -1,0 +1,431 @@
+/// Linux native Wayland-EGL + OpenGL ES 3.2 context & FFI bindings.
+namespace drawslop_linux
+
+// --- EGL constants ---
+pub const EGL_OPENGL_ES_API: u32 = 0x30A0
+pub const EGL_NO_DISPLAY: u64 = 0
+pub const EGL_NO_CONTEXT: u64 = 0
+pub const EGL_NO_SURFACE: u64 = 0
+
+// --- GLES 3.2 constants ---
+pub const GL_FALSE: u32 = 0
+pub const GL_TRUE: u32 = 1
+pub const GL_ZERO: u32 = 0
+pub const GL_ONE: u32 = 1
+pub const GL_SRC_COLOR: u32 = 0x0300
+pub const GL_SRC_ALPHA: u32 = 0x0302
+pub const GL_ONE_MINUS_SRC_ALPHA: u32 = 0x0303
+pub const GL_DST_ALPHA: u32 = 0x0304
+pub const GL_ONE_MINUS_SRC1_COLOR_EXT: u32 = 0x88FA
+pub const GL_ONE_MINUS_SRC1_ALPHA_EXT: u32 = 0x88FB
+
+pub const GL_FUNC_ADD: u32 = 0x8006
+pub const GL_MAX: u32 = 0x8008
+
+pub const GL_NEVER: u32 = 0x0200
+pub const GL_EQUAL: u32 = 0x0202
+pub const GL_NOTEQUAL: u32 = 0x0205
+pub const GL_ALWAYS: u32 = 0x0207
+pub const GL_KEEP: u32 = 0x1E00
+pub const GL_REPLACE: u32 = 0x1E01
+pub const GL_INCR: u32 = 0x1E02
+pub const GL_INVERT: u32 = 0x150A
+pub const GL_INCR_WRAP: u32 = 0x8507
+pub const GL_DECR_WRAP: u32 = 0x8508
+pub const GL_FRONT: u32 = 0x0404
+pub const GL_BACK: u32 = 0x0405
+
+pub const GL_TRIANGLES: u32 = 0x0004
+pub const GL_TRIANGLE_STRIP: u32 = 0x0005
+
+pub const GL_UNSIGNED_BYTE: u32 = 0x1401
+pub const GL_UNSIGNED_INT: u32 = 0x1405
+pub const GL_FLOAT: u32 = 0x1406
+pub const GL_HALF_FLOAT: u32 = 0x140B
+
+pub const GL_RED: u32 = 0x1903
+pub const GL_RG: u32 = 0x8227
+pub const GL_RGBA: u32 = 0x1908
+pub const GL_R8: u32 = 0x8229
+pub const GL_RG8: u32 = 0x822B
+pub const GL_RGBA8: u32 = 0x8058
+pub const GL_RGBA16F: u32 = 0x881A
+pub const GL_RGBA32F: u32 = 0x8814
+pub const GL_DEPTH24_STENCIL8: u32 = 0x88F0
+
+pub const GL_TEXTURE_2D: u32 = 0x0DE1
+pub const GL_TEXTURE_2D_MULTISAMPLE: u32 = 0x9100
+pub const GL_TEXTURE0: u32 = 0x84C0
+pub const GL_TEXTURE15: u32 = 0x84CF
+pub const GL_TEXTURE_MAG_FILTER: u32 = 0x2800
+pub const GL_TEXTURE_MIN_FILTER: u32 = 0x2801
+pub const GL_TEXTURE_WRAP_S: u32 = 0x2802
+pub const GL_TEXTURE_WRAP_T: u32 = 0x2803
+pub const GL_NEAREST: i32 = 0x2600
+pub const GL_LINEAR: i32 = 0x2601
+pub const GL_LINEAR_MIPMAP_LINEAR: i32 = 0x2703
+pub const GL_REPEAT: i32 = 0x2901
+pub const GL_CLAMP_TO_EDGE: i32 = 0x812F
+
+pub const GL_UNPACK_ROW_LENGTH: u32 = 0x0CF2
+pub const GL_UNPACK_ALIGNMENT: u32 = 0x0CF5
+pub const GL_PACK_ROW_LENGTH: u32 = 0x0D02
+pub const GL_PACK_ALIGNMENT: u32 = 0x0D05
+
+pub const GL_ARRAY_BUFFER: u32 = 0x8892
+pub const GL_UNIFORM_BUFFER: u32 = 0x8A11
+pub const GL_SHADER_STORAGE_BUFFER: u32 = 0x90D2
+pub const GL_PIXEL_PACK_BUFFER: u32 = 0x88EB
+pub const GL_COPY_READ_BUFFER: u32 = 0x8F36
+pub const GL_COPY_WRITE_BUFFER: u32 = 0x8F37
+pub const GL_STREAM_DRAW: u32 = 0x88E0
+pub const GL_STREAM_READ: u32 = 0x88E1
+pub const GL_DYNAMIC_DRAW: u32 = 0x88E8
+
+pub const GL_MAP_READ_BIT: u32 = 0x0001
+pub const GL_MAP_WRITE_BIT: u32 = 0x0002
+pub const GL_MAP_PERSISTENT_BIT_EXT: u32 = 0x0040
+pub const GL_MAP_COHERENT_BIT_EXT: u32 = 0x0080
+
+pub const GL_FRAMEBUFFER: u32 = 0x8D40
+pub const GL_READ_FRAMEBUFFER: u32 = 0x8CA8
+pub const GL_DRAW_FRAMEBUFFER: u32 = 0x8CA9
+pub const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0
+pub const GL_COLOR_ATTACHMENT1: u32 = 0x8CE1
+pub const GL_DEPTH_STENCIL_ATTACHMENT: u32 = 0x821A
+pub const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5
+pub const GL_COLOR_BUFFER_BIT: u32 = 0x00004000
+
+pub const GL_BLEND: u32 = 0x0BE2
+pub const GL_DITHER: u32 = 0x0BD0
+pub const GL_STENCIL_TEST: u32 = 0x0B90
+pub const GL_SCISSOR_TEST: u32 = 0x0C11
+pub const GL_FETCH_PER_SAMPLE_ARM: u32 = 0x8F65
+
+pub const GL_VERTEX_SHADER: u32 = 0x8B31
+pub const GL_FRAGMENT_SHADER: u32 = 0x8B30
+pub const GL_COMPUTE_SHADER: u32 = 0x91B9
+pub const GL_COMPILE_STATUS: u32 = 0x8B81
+pub const GL_LINK_STATUS: u32 = 0x8B82
+pub const GL_ACTIVE_UNIFORMS: u32 = 0x8B86
+pub const GL_SAMPLER_2D: u32 = 0x8B5E
+pub const GL_WRITE_ONLY: u32 = 0x88B9
+
+pub const GL_SHADER_STORAGE_BARRIER_BIT: u32 = 0x00002000
+pub const GL_TEXTURE_FETCH_BARRIER_BIT: u32 = 0x00000008
+pub const GL_SHADER_IMAGE_ACCESS_BARRIER_BIT: u32 = 0x00000020
+pub const GL_FRAMEBUFFER_BARRIER_BIT: u32 = 0x00000400
+pub const GL_TEXTURE_UPDATE_BARRIER_BIT: u32 = 0x00000100
+
+pub const GL_MAX_SAMPLES: u32 = 0x8D57
+pub const GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT: u32 = 0x8A34
+pub const GL_OUT_OF_MEMORY: u32 = 0x0505
+pub const GL_CONTEXT_LOST: u32 = 0x0507
+
+// --- Foreign services ---
+pub extern service WlEgl {
+    fn create(wl_surface: u64, w: i32, h: i32) -> u64 = "wl_egl_window_create"
+    fn resize(win: u64, w: i32, h: i32, dx: i32, dy: i32) = "wl_egl_window_resize"
+    fn destroy(win: u64) = "wl_egl_window_destroy"
+}
+
+pub extern service Egl {
+    fn get_display(native_dpy: u64) -> u64 = "eglGetDisplay"
+    fn initialize(dpy: u64, major: u64, minor: u64) -> u32 = "eglInitialize"
+    fn bind_api(api: u32) -> u32 = "eglBindAPI"
+    fn create_window_surface(dpy: u64, cfg: u64, win: u64, attribs: u64) -> u64 = "eglCreateWindowSurface"
+    fn make_current(dpy: u64, draw: u64, read: u64, ctx: u64) -> u32 = "eglMakeCurrent"
+    fn swap_buffers(dpy: u64, surf: u64) -> u32 = "eglSwapBuffers"
+    fn swap_interval(dpy: u64, interval: i32) -> u32 = "eglSwapInterval"
+    fn get_current_context() -> u64 = "eglGetCurrentContext"
+    fn destroy_surface(dpy: u64, surf: u64) -> u32 = "eglDestroySurface"
+    fn destroy_context(dpy: u64, ctx: u64) -> u32 = "eglDestroyContext"
+    fn terminate(dpy: u64) -> u32 = "eglTerminate"
+}
+
+pub extern service Gl {
+    fn get_error() -> u32 = "glGetError"
+    fn finish() = "glFinish"
+    fn flush() = "glFlush"
+    fn enable(cap: u32) = "glEnable"
+    fn disable(cap: u32) = "glDisable"
+    fn enablei(cap: u32, idx: u32) = "glEnablei"
+    fn disablei(cap: u32, idx: u32) = "glDisablei"
+    fn blend_func_separatei(buf: u32, srgb: u32, drgb: u32, sa: u32, da: u32) = "glBlendFuncSeparatei"
+    fn blend_equation_separatei(buf: u32, mrgb: u32, ma: u32) = "glBlendEquationSeparatei"
+    fn color_mask(r: u8, g: u8, b: u8, a: u8) = "glColorMask"
+    fn color_maski(buf: u32, r: u8, g: u8, b: u8, a: u8) = "glColorMaski"
+    fn stencil_func_separate(face: u32, func: u32, ref_val: i32, mask: u32) = "glStencilFuncSeparate"
+    fn stencil_op_separate(face: u32, sfail: u32, dpfail: u32, dppass: u32) = "glStencilOpSeparate"
+    fn stencil_mask(mask: u32) = "glStencilMask"
+    fn viewport(x: i32, y: i32, w: i32, h: i32) = "glViewport"
+    fn scissor(x: i32, y: i32, w: i32, h: i32) = "glScissor"
+    fn active_texture(unit: u32) = "glActiveTexture"
+    fn bind_texture(target: u32, tex: u32) = "glBindTexture"
+    fn tex_storage_2d(target: u32, levels: i32, internalformat: u32, w: i32, h: i32) = "glTexStorage2D"
+    fn tex_storage_2d_multisample(target: u32, samples: i32, internalformat: u32, w: i32, h: i32, fixed: u8) = "glTexStorage2DMultisample"
+    fn generate_mipmap(target: u32) = "glGenerateMipmap"
+    fn pixel_storei(pname: u32, param: i32) = "glPixelStorei"
+    fn bind_sampler(unit: u32, sampler: u32) = "glBindSampler"
+    fn sampler_parameteri(sampler: u32, pname: u32, param: i32) = "glSamplerParameteri"
+    fn bind_buffer(target: u32, buf: u32) = "glBindBuffer"
+    fn bind_buffer_base(target: u32, idx: u32, buf: u32) = "glBindBufferBase"
+    fn bind_buffer_range(target: u32, idx: u32, buf: u32, offset: i64, size: i64) = "glBindBufferRange"
+    fn copy_buffer_sub_data(rtarget: u32, wtarget: u32, roff: i64, woff: i64, size: i64) = "glCopyBufferSubData"
+    fn bind_framebuffer(target: u32, fbo: u32) = "glBindFramebuffer"
+    fn framebuffer_texture_2d(target: u32, att: u32, textarget: u32, tex: u32, level: i32) = "glFramebufferTexture2D"
+    fn check_framebuffer_status(target: u32) -> u32 = "glCheckFramebufferStatus"
+    fn blit_framebuffer(sx0: i32, sy0: i32, sx1: i32, sy1: i32, dx0: i32, dy0: i32, dx1: i32, dy1: i32, mask: u32, filter: u32) = "glBlitFramebuffer"
+    fn bind_vertex_array(vao: u32) = "glBindVertexArray"
+    fn enable_vertex_attrib_array(idx: u32) = "glEnableVertexAttribArray"
+    fn disable_vertex_attrib_array(idx: u32) = "glDisableVertexAttribArray"
+    fn vertex_attrib_divisor(idx: u32, div: u32) = "glVertexAttribDivisor"
+    fn create_shader(kind: u32) -> u32 = "glCreateShader"
+    fn compile_shader(shader: u32) = "glCompileShader"
+    fn delete_shader(shader: u32) = "glDeleteShader"
+    fn create_program() -> u32 = "glCreateProgram"
+    fn attach_shader(prog: u32, shader: u32) = "glAttachShader"
+    fn link_program(prog: u32) = "glLinkProgram"
+    fn delete_program(prog: u32) = "glDeleteProgram"
+    fn use_program(prog: u32) = "glUseProgram"
+    fn uniform1i(loc: i32, v: i32) = "glUniform1i"
+    fn draw_arrays(mode: u32, first: i32, count: i32) = "glDrawArrays"
+    fn draw_arrays_instanced(mode: u32, first: i32, count: i32, inst_count: i32) = "glDrawArraysInstanced"
+    fn bind_image_texture(unit: u32, tex: u32, level: i32, layered: u8, layer: i32, access: u32, fmt: u32) = "glBindImageTexture"
+    fn dispatch_compute(x: u32, y: u32, z: u32) = "glDispatchCompute"
+    fn memory_barrier(barriers: u32) = "glMemoryBarrier"
+}
+
+pub extern service GlShim {
+    fn shader_count() -> u32 = "dslx_shader_count"
+    fn shader_src(name: [u8]) -> u64 = "dslx_shader_src"
+    fn shader_src_len(name: [u8]) -> u64 = "dslx_shader_src_len"
+    fn gpu_state_get() -> u64 = "dslx_gpu_state_get"
+    fn gpu_state_set(ptr: u64) = "dslx_gpu_state_set"
+    fn alloc(bytes: u64) -> u64 = "dslx_alloc"
+    fn realloc(ptr: u64, bytes: u64) -> u64 = "dslx_realloc"
+    fn free(ptr: u64) = "dslx_free"
+    fn memcpy(dst: u64, src: u64, bytes: u64) = "dslx_memcpy"
+    fn memset(dst: u64, val: u32, bytes: u64) = "dslx_memset"
+    fn clock_ns() -> u64 = "dslx_clock_ns"
+    fn egl_choose_config(dpy: u64) -> u64 = "dslx_egl_choose_config"
+    fn egl_create_context(dpy: u64, cfg: u64) -> u64 = "dslx_egl_create_context"
+    fn egl_create_pbuffer(dpy: u64, cfg: u64, w: i32, h: i32) -> u64 = "dslx_egl_create_pbuffer"
+    fn egl_query_surface_size(dpy: u64, surf: u64, mut out_w: i32, mut out_h: i32) -> i32 = "dslx_egl_query_surface_size"
+    fn gl_has_ext(name: [u8]) -> i32 = "dslx_gl_has_ext"
+    fn gl_get_int(pname: u32) -> i32 = "dslx_gl_get_int"
+    fn gl_gen_one(kind: i32) -> u32 = "dslx_gl_gen_one"
+    fn gl_del_one(kind: i32, id: u32) = "dslx_gl_del_one"
+    fn gl_shader_source(shader: u32, src: [u8]) = "dslx_gl_shader_source"
+    fn gl_shader_iv(shader: u32, pname: u32) -> i32 = "dslx_gl_shader_iv"
+    fn gl_program_iv(prog: u32, pname: u32) -> i32 = "dslx_gl_program_iv"
+    fn gl_active_uniform_name(prog: u32, idx: u32, mut buf: [u8], mut out_type: u32) -> u64 = "dslx_gl_active_uniform_name"
+    fn gl_uniform_loc(prog: u32, name: [u8]) -> i32 = "dslx_gl_uniform_loc"
+    fn gl_vertex_attrib_ptr(idx: u32, size: i32, ty: u32, norm: u32, stride: i32, offset: u64) = "dslx_gl_vertex_attrib_ptr"
+    fn gl_vertex_attrib_iptr(idx: u32, size: i32, ty: u32, stride: i32, offset: u64) = "dslx_gl_vertex_attrib_iptr"
+    fn gl_draw_buffers(count: i32) = "dslx_gl_draw_buffers"
+    fn gl_invalidate_fbo(color: i32, ds: i32) = "dslx_gl_invalidate_fbo"
+    fn gl_clear_color_fv(drawbuf: i32, r: f32, g: f32, b: f32, a: f32) = "dslx_gl_clear_color_fv"
+    fn gl_clear_stencil_iv(val: i32) = "dslx_gl_clear_stencil_iv"
+    fn gl_read_pixels_raw(x: i32, y: i32, w: i32, h: i32, fmt: u32, ty: u32, dst_ptr: u64) = "dslx_gl_read_pixels_raw"
+    fn gl_tex_sub_image_2d_raw(target: u32, level: i32, x: i32, y: i32, w: i32, h: i32, fmt: u32, ty: u32, src_ptr: u64) = "dslx_gl_tex_sub_image_2d_raw"
+    fn gl_buffer_data_raw(target: u32, size: u64, src_ptr: u64, usage: u32) = "dslx_gl_buffer_data_raw"
+    fn gl_buffer_sub_data_raw(target: u32, offset: u64, size: u64, src_ptr: u64) = "dslx_gl_buffer_sub_data_raw"
+    fn gl_map_buffer_range(target: u32, offset: u64, len: u64, access: u32) -> u64 = "dslx_gl_map_buffer_range"
+    fn gl_unmap_buffer(target: u32) -> u32 = "dslx_gl_unmap_buffer"
+    fn gl_fence_sync() -> u64 = "dslx_gl_fence_sync"
+    fn gl_fence_wait_and_del(sync_ptr: u64) = "dslx_gl_fence_wait_and_del"
+    fn gl_buffer_storage_ext(target: u32, size: u64, flags: u32) -> i32 = "dslx_gl_buffer_storage_ext"
+}
+
+@repr(C) @derive(Copy)
+pub struct EglState {
+    wl_display: u64 = 0
+    wl_surface: u64 = 0
+    wl_egl_win: u64 = 0
+    egl_dpy: u64 = 0
+    egl_cfg: u64 = 0
+    egl_ctx: u64 = 0
+    egl_surf: u64 = 0
+    egl_pbuf: u64 = 0
+    win_w: u32 = 1280
+    win_h: u32 = 800
+    scale: f32 = 1.0
+    msaa: u32 = 4
+    dual_src: u32 = 0
+    fetch_kind: i32 = 0
+    context_lost: u32 = 0
+    oom_flag: u32 = 0
+    sized: u32 = 1
+    initialized: u32 = 0
+}
+
+pub fn gl_drain_errors(mut egl: EglState) -> u32 needs { Gl } {
+    let first: u32 = 0
+    for _ in 0..16 {
+        let e = Gl.get_error()
+        if e == 0 {
+            break
+        }
+        if e == GL_CONTEXT_LOST {
+            egl.context_lost = 1
+            return e
+        }
+        if e == GL_OUT_OF_MEMORY {
+            egl.oom_flag = 1
+        }
+        if first == 0 {
+            first = e
+        }
+    }
+    first
+}
+
+pub fn egl_is_gone(mut egl: EglState) -> bool needs { Egl, Gl } {
+    if egl.context_lost == 0 {
+        if Egl.get_current_context() == EGL_NO_CONTEXT {
+            egl.context_lost = 1
+        } else {
+            let _ = gl_drain_errors(mut egl)
+        }
+    }
+    egl.context_lost != 0
+}
+
+pub fn egl_init_context(mut egl: EglState, wl_display: u64, wl_surface: u64, w: u32, h: u32, scale: f32) -> i32 needs { WlEgl, Egl, Gl, GlShim } {
+    egl.wl_display = wl_display
+    egl.wl_surface = wl_surface
+    egl.win_w = if w > 64 { w } else { 64 }
+    egl.win_h = if h > 64 { h } else { 64 }
+    egl.scale = if scale > 0.0 { scale } else { 1.0 }
+    egl.context_lost = 0
+    egl.oom_flag = 0
+    egl.sized = 1
+
+    let dpy = Egl.get_display(wl_display)
+    if dpy == EGL_NO_DISPLAY {
+        return 0
+    }
+    if Egl.initialize(dpy, 0, 0) == 0 {
+        return 0
+    }
+    let _ = Egl.bind_api(EGL_OPENGL_ES_API)
+    let cfg = GlShim.egl_choose_config(dpy)
+    if cfg == 0 {
+        let _ = Egl.terminate(dpy)
+        return 0
+    }
+    let ctx = GlShim.egl_create_context(dpy, cfg)
+    if ctx == EGL_NO_CONTEXT {
+        let _ = Egl.terminate(dpy)
+        return 0
+    }
+    let pbuf = GlShim.egl_create_pbuffer(dpy, cfg, 16, 16)
+    let win: u64 = 0
+    let surf: u64 = 0
+    if wl_surface != 0 {
+        win = WlEgl.create(wl_surface, egl.win_w.to_i32(), egl.win_h.to_i32())
+        if win != 0 {
+            surf = Egl.create_window_surface(dpy, cfg, win, 0)
+        }
+    }
+    let active = if surf != EGL_NO_SURFACE { surf } else { pbuf }
+    if active == EGL_NO_SURFACE || Egl.make_current(dpy, active, active, ctx) == 0 {
+        if surf != EGL_NO_SURFACE { let _ = Egl.destroy_surface(dpy, surf) }
+        if pbuf != EGL_NO_SURFACE { let _ = Egl.destroy_surface(dpy, pbuf) }
+        if win != 0 { WlEgl.destroy(win) }
+        let _ = Egl.destroy_context(dpy, ctx)
+        let _ = Egl.terminate(dpy)
+        return 0
+    }
+    if surf != EGL_NO_SURFACE {
+        let _ = Egl.swap_interval(dpy, 1)
+    }
+
+    egl.egl_dpy = dpy
+    egl.egl_cfg = cfg
+    egl.egl_ctx = ctx
+    egl.egl_pbuf = pbuf
+    egl.wl_egl_win = win
+    egl.egl_surf = surf
+
+    let has_dual = GlShim.gl_has_ext(std.bytes.of_str("GL_EXT_blend_func_extended"))
+    let has_fb_ext = GlShim.gl_has_ext(std.bytes.of_str("GL_EXT_shader_framebuffer_fetch"))
+    let has_fb_arm = GlShim.gl_has_ext(std.bytes.of_str("GL_ARM_shader_framebuffer_fetch"))
+    egl.dual_src = if has_dual != 0 { 1 } else { 0 }
+    egl.fetch_kind = if has_fb_ext != 0 { 1 } else if has_fb_arm != 0 { 2 } else { 0 }
+    if egl.fetch_kind == 2 {
+        Gl.enable(GL_FETCH_PER_SAMPLE_ARM)
+    }
+
+    let max_samples = GlShim.gl_get_int(GL_MAX_SAMPLES)
+    if max_samples >= 4 {
+        egl.msaa = 4
+    } else if max_samples >= 2 {
+        egl.msaa = 2
+    } else {
+        egl.msaa = 1
+    }
+    Gl.disable(GL_DITHER)
+    egl.initialized = 1
+    1
+}
+
+pub fn egl_resize_surface(mut egl: EglState, w: u32, h: u32, scale: f32) needs { WlEgl } {
+    let nw = if w > 64 { w } else { 64 }
+    let nh = if h > 64 { h } else { 64 }
+    if egl.wl_egl_win != 0 && (nw != egl.win_w || nh != egl.win_h) {
+        WlEgl.resize(egl.wl_egl_win, nw.to_i32(), nh.to_i32(), 0, 0)
+    }
+    egl.win_w = nw
+    egl.win_h = nh
+    if scale > 0.0 {
+        egl.scale = scale
+    }
+    egl.sized = 1
+}
+
+pub fn egl_present_fbo(mut egl: EglState, read_fbo: u32, tex_w: u32, tex_h: u32) needs { Egl, Gl, GlShim } {
+    if egl.egl_surf == EGL_NO_SURFACE || read_fbo == 0 || egl.context_lost != 0 {
+        return
+    }
+    let sw: i32 = egl.win_w.to_i32()
+    let sh: i32 = egl.win_h.to_i32()
+    let _ = GlShim.egl_query_surface_size(egl.egl_dpy, egl.egl_surf, mut sw, mut sh)
+    let w = tex_w.to_i32()
+    let h = tex_h.to_i32()
+    Gl.disable(GL_SCISSOR_TEST)
+    Gl.bind_framebuffer(GL_READ_FRAMEBUFFER, read_fbo)
+    Gl.bind_framebuffer(GL_DRAW_FRAMEBUFFER, 0)
+    // Flip Y on final present: all offscreen targets are top-row-first (shaders.sh --flip-vert-y)
+    Gl.blit_framebuffer(0, 0, w, h, 0, sh, w, sh - h, GL_COLOR_BUFFER_BIT, GL_NEAREST.to_u32())
+    let ok = Egl.swap_buffers(egl.egl_dpy, egl.egl_surf)
+    if ok == 0 {
+        let _ = egl_is_gone(mut egl)
+    }
+}
+
+pub fn egl_shutdown_context(mut egl: EglState) needs { WlEgl, Egl } {
+    if egl.egl_dpy != EGL_NO_DISPLAY {
+        let _ = Egl.make_current(egl.egl_dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT)
+        if egl.egl_surf != EGL_NO_SURFACE {
+            let _ = Egl.destroy_surface(egl.egl_dpy, egl.egl_surf)
+            egl.egl_surf = EGL_NO_SURFACE
+        }
+        if egl.egl_pbuf != EGL_NO_SURFACE {
+            let _ = Egl.destroy_surface(egl.egl_dpy, egl.egl_pbuf)
+            egl.egl_pbuf = EGL_NO_SURFACE
+        }
+        if egl.egl_ctx != EGL_NO_CONTEXT {
+            let _ = Egl.destroy_context(egl.egl_dpy, egl.egl_ctx)
+            egl.egl_ctx = EGL_NO_CONTEXT
+        }
+        let _ = Egl.terminate(egl.egl_dpy)
+        egl.egl_dpy = EGL_NO_DISPLAY
+    }
+    if egl.wl_egl_win != 0 {
+        WlEgl.destroy(egl.wl_egl_win)
+        egl.wl_egl_win = 0
+    }
+    egl.initialized = 0
+}
