@@ -1,0 +1,378 @@
+/// Image decoding, EXIF orientation, resizing, sRGB-linear greyscale conversion,
+/// premultiplication, and PNG/JPEG export encoding in Blood 0.0.25.
+namespace drawslop_linux
+
+pub extern service ImageCodecShim {
+    fn png_probe(data: [u8], mut out_w: u32, mut out_h: u32) -> i32 = "dslx_png_probe"
+    fn png_decode_rgba(data: [u8], mut out_rgba: [u8]) -> i32 = "dslx_png_decode_rgba"
+    fn png_encode_file(path: [u8], w: u32, h: u32, rgba: [u8]) -> i32 = "dslx_png_encode_file"
+    fn jpeg_probe(data: [u8], mut out_w: u32, mut out_h: u32) -> i32 = "dslx_jpeg_probe"
+    fn jpeg_decode_rgba(data: [u8], mut out_rgba: [u8]) -> i32 = "dslx_jpeg_decode_rgba"
+    fn jpeg_encode_file(path: [u8], w: u32, h: u32, rgba: [u8], quality: i32) -> i32 = "dslx_jpeg_encode_file"
+}
+
+fn srgb_to_lin(v: u8) -> f32 {
+    let x = v.to_f32() / 255.0
+    if x < 0.04045 {
+        x / 12.92
+    } else {
+        std.f32.pow((x + 0.055) / 1.055, 2.4)
+    }
+}
+
+fn lin_to_srgb(l: f32) -> f32 {
+    if l < 0.0031308 {
+        l * 12.92
+    } else {
+        1.055 * std.f32.pow(l, 1.0 / 2.4) - 0.055
+    }
+}
+
+/// Converts straight RGBA8 pixel to Drawslop sRGB greyscale composited over white
+/// (matches host_win.cpp greyOf: R=0.2225, G=0.7169, B=0.0606).
+pub fn rgba_to_grey(r: u8, g: u8, b: u8, a: u8) -> u8 {
+    if a == 0u8 { return 255u8 }
+    let af = a.to_f32() / 255.0
+    let l = 0.2225 * srgb_to_lin(r) + 0.7169 * srgb_to_lin(g) + 0.0606 * srgb_to_lin(b)
+    let out = lin_to_srgb(std.num.clamp(l, 0.0, 1.0)) * 255.0 * af + 255.0 * (1.0 - af) + 0.5
+    std.num.clamp(out, 0.0, 255.0).to_u8()
+}
+
+fn exif_rd16(data: [u8], off: u64, le: bool) -> u32 {
+    if off + 2 > data.len() { return 0 }
+    if le { data[off].to_u32() | (data[off + 1].to_u32() << 8) }
+    else { (data[off].to_u32() << 8) | data[off + 1].to_u32() }
+}
+
+fn exif_rd32(data: [u8], off: u64, le: bool) -> u64 {
+    if off + 4 > data.len() { return 0 }
+    if le {
+        data[off].to_u64() | (data[off + 1].to_u64() << 8) | (data[off + 2].to_u64() << 16) | (data[off + 3].to_u64() << 24)
+    } else {
+        (data[off].to_u64() << 24) | (data[off + 1].to_u64() << 16) | (data[off + 2].to_u64() << 8) | data[off + 3].to_u64()
+    }
+}
+
+/// Parses EXIF Orientation tag (0x0112) from a JPEG buffer; returns 1..8 (default 1).
+pub fn parse_jpeg_exif_orientation(data: [u8]) -> u32 {
+    if data.len() < 12 || data[0] != 0xffu8 || data[1] != 0xd8u8 { return 1 }
+    let pos: u64 = 2
+    while pos + 4 < data.len() {
+        if data[pos] != 0xffu8 { break }
+        let marker = data[pos + 1]
+        if marker == 0xd9u8 || marker == 0xdau8 { break }
+        let seg_len = (data[pos + 2].to_u64() << 8) | data[pos + 3].to_u64()
+        if seg_len < 2 || pos + 2 + seg_len > data.len() { break }
+        if marker == 0xe1u8 && seg_len >= 16 {
+            let tiff = pos + 10
+            if data[pos + 4] == 69u8 && data[pos + 5] == 120u8 && data[pos + 6] == 105u8 && data[pos + 7] == 102u8 && data[pos + 8] == 0u8 && data[pos + 9] == 0u8 {
+                let le = data[tiff] == 73u8 && data[tiff + 1] == 73u8
+                let be = data[tiff] == 77u8 && data[tiff + 1] == 77u8
+                if !le && !be { return 1 }
+                let ifd_off = exif_rd32(data, tiff + 4, le)
+                let ifd = tiff + ifd_off
+                if ifd + 2 <= data.len() {
+                    let count = exif_rd16(data, ifd, le).to_u64()
+                    for i in 0..count {
+                        let e = ifd + 2 + i * 12
+                        if e + 12 > data.len() { break }
+                        if exif_rd16(data, e, le) == 0x0112u32 {
+                            let val = exif_rd16(data, e + 8, le)
+                            if val >= 1 && val <= 8 { return val }
+                            return 1
+                        }
+                    }
+                }
+                return 1
+            }
+        }
+        pos += 2 + seg_len
+    }
+    1
+}
+
+/// Applies EXIF orientation (1..8) to a straight RGBA8 image.
+pub fn apply_exif_orientation(src: [u8], w: u32, h: u32, orient: u32, mut out_w: u32, mut out_h: u32) -> Vec<u8> {
+    let swapped = orient >= 5 && orient <= 8
+    out_w = if swapped { h } else { w }
+    out_h = if swapped { w } else { h }
+    let total = out_w.to_u64() * out_h.to_u64() * 4
+    let dst = Vec.filled(total, 0u8)
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let ow = out_w.to_u64()
+    for y in 0..hu {
+        for x in 0..wu {
+            let (dx, dy) = match orient {
+                2 => (wu - 1 - x, y)
+                3 => (wu - 1 - x, hu - 1 - y)
+                4 => (x, hu - 1 - y)
+                5 => (y, x)
+                6 => (hu - 1 - y, x)
+                7 => (hu - 1 - y, wu - 1 - x)
+                8 => (y, wu - 1 - x)
+                _ => (x, y)
+            }
+            let si = (y * wu + x) * 4
+            let di = (dy * ow + dx) * 4
+            dst[di] = src[si]
+            dst[di + 1] = src[si + 1]
+            dst[di + 2] = src[si + 2]
+            dst[di + 3] = src[si + 3]
+        }
+    }
+    dst
+}
+
+/// Bilinear resize of RGBA8 image.
+pub fn resize_rgba_bilinear(src: [u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let dst = Vec.filled(dw.to_u64() * dh.to_u64() * 4, 0u8)
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 { return dst }
+    let sx_scale = sw.to_f32() / dw.to_f32()
+    let sy_scale = sh.to_f32() / dh.to_f32()
+    let swu = sw.to_u64()
+    let shu = sh.to_u64()
+    let dwu = dw.to_u64()
+    let dhu = dh.to_u64()
+    for y in 0..dhu {
+        let fy = (y.to_f32() + 0.5) * sy_scale - 0.5
+        let y0 = std.num.clamp(std.f32.floor(fy), 0.0, (sh - 1).to_f32()).to_u64()
+        let y1 = std.num.min(y0 + 1, shu - 1)
+        let wy = std.num.clamp(fy - y0.to_f32(), 0.0, 1.0)
+        for x in 0..dwu {
+            let fx = (x.to_f32() + 0.5) * sx_scale - 0.5
+            let x0 = std.num.clamp(std.f32.floor(fx), 0.0, (sw - 1).to_f32()).to_u64()
+            let x1 = std.num.min(x0 + 1, swu - 1)
+            let wx = std.num.clamp(fx - x0.to_f32(), 0.0, 1.0)
+
+            let i00 = (y0 * swu + x0) * 4
+            let i10 = (y0 * swu + x1) * 4
+            let i01 = (y1 * swu + x0) * 4
+            let i11 = (y1 * swu + x1) * 4
+            let di = (y * dwu + x) * 4
+            for c in 0u64..4u64 {
+                let top = src[i00 + c].to_f32() * (1.0 - wx) + src[i10 + c].to_f32() * wx
+                let bot = src[i01 + c].to_f32() * (1.0 - wx) + src[i11 + c].to_f32() * wx
+                let v = top * (1.0 - wy) + bot * wy + 0.5
+                dst[di + c] = std.num.clamp(v, 0.0, 255.0).to_u8()
+            }
+        }
+    }
+    dst
+}
+
+pub fn premultiply_rgba(mut px: [u8]) {
+    let n = px.len() / 4
+    for i in 0..n {
+        let base = i * 4
+        let a = px[base + 3].to_u32()
+        if a == 255 { continue }
+        if a == 0 {
+            px[base] = 0u8
+            px[base + 1] = 0u8
+            px[base + 2] = 0u8
+        } else {
+            px[base] = ((px[base].to_u32() * a + 127) / 255).to_u8()
+            px[base + 1] = ((px[base + 1].to_u32() * a + 127) / 255).to_u8()
+            px[base + 2] = ((px[base + 2].to_u32() * a + 127) / 255).to_u8()
+        }
+    }
+}
+
+pub fn unpremultiply_rgba(mut px: [u8]) {
+    let n = px.len() / 4
+    for i in 0..n {
+        let base = i * 4
+        let a = px[base + 3].to_u32()
+        if a == 0 || a == 255 { continue }
+        px[base] = std.num.min((px[base].to_u32() * 255 + a / 2) / a, 255u32).to_u8()
+        px[base + 1] = std.num.min((px[base + 1].to_u32() * 255 + a / 2) / a, 255u32).to_u8()
+        px[base + 2] = std.num.min((px[base + 2].to_u32() * 255 + a / 2) / a, 255u32).to_u8()
+    }
+}
+
+pub fn composite_on_white(mut px: [u8]) {
+    let n = px.len() / 4
+    for i in 0..n {
+        let base = i * 4
+        let a = px[base + 3].to_u32()
+        if a < 255 {
+            let inv = 255 - a
+            px[base] = std.num.min(px[base].to_u32() + inv, 255u32).to_u8()
+            px[base + 1] = std.num.min(px[base + 1].to_u32() + inv, 255u32).to_u8()
+            px[base + 2] = std.num.min(px[base + 2].to_u32() + inv, 255u32).to_u8()
+            px[base + 3] = 255u8
+        }
+    }
+}
+
+/// Decodes PNG or JPEG file to upright straight RGBA8, optionally scaling longer side to <= max_dim.
+pub fn decode_rgba_file(path_bytes: [u8], max_dim: u32, mut out_w: u32, mut out_h: u32) -> Vec<u8> needs { std.sys.Fs, ImageCodecShim } {
+    out_w = 0
+    out_h = 0
+    let path = bytes_to_str_lossy(path_bytes)
+    if path.is_empty() { return [] }
+    let raw = match try std.sys.Fs.read(path) {
+        .Ok(b) => b
+        .Err(_) => return []
+    }
+    let slice = raw.view_of()
+    if slice.len() < 8 { return [] }
+
+    let is_png = slice[0] == 0x89u8 && slice[1] == 0x50u8 && slice[2] == 0x4eu8 && slice[3] == 0x47u8
+    let is_jpg = slice[0] == 0xffu8 && slice[1] == 0xd8u8
+    if !is_png && !is_jpg { return [] }
+
+    let w: u32 = 0
+    let h: u32 = 0
+    let ok_probe = if is_png {
+        ImageCodecShim.png_probe(slice, mut w, mut h)
+    } else {
+        ImageCodecShim.jpeg_probe(slice, mut w, mut h)
+    }
+    if ok_probe == 0 || w == 0 || h == 0 || w.to_u64() * h.to_u64() > 67108864 { return [] }
+
+    let pixels = Vec.filled(w.to_u64() * h.to_u64() * 4, 0u8)
+    let ok_dec = if is_png {
+        ImageCodecShim.png_decode_rgba(slice, mut pixels)
+    } else {
+        ImageCodecShim.jpeg_decode_rgba(slice, mut pixels)
+    }
+    if ok_dec == 0 { return [] }
+
+    if is_jpg {
+        let orient = parse_jpeg_exif_orientation(slice)
+        if orient != 1 {
+            let ow: u32 = 0
+            let oh: u32 = 0
+            pixels = apply_exif_orientation(pixels.view_of(), w, h, orient, mut ow, mut oh)
+            w = ow
+            h = oh
+        }
+    }
+
+    if max_dim > 0 {
+        let longest = std.num.max(w, h)
+        if longest > max_dim {
+            let k = max_dim.to_f32() / longest.to_f32()
+            let nw = std.num.max(1u32, (w.to_f32() * k + 0.5).to_u32())
+            let nh = std.num.max(1u32, (h.to_f32() * k + 0.5).to_u32())
+            pixels = resize_rgba_bilinear(pixels.view_of(), w, h, nw, nh)
+            w = nw
+            h = nh
+        }
+    }
+
+    out_w = w
+    out_h = h
+    pixels
+}
+
+/// Converts a decoded RGBA image into a 512x512 greyscale image (kind 0 = fit on white, kind 1 = center-crop).
+pub fn rgba_to_512_grey(kind: u32, src: [u8], w: u32, h: u32, mut out: [u8]) -> i32 {
+    let z: u32 = 512
+    if out.len() < 262144 || w == 0 || h == 0 { return 0 }
+    let denom = if kind != 0 { std.num.min(w, h) } else { std.num.max(w, h) }
+    let k = z.to_f32() / denom.to_f32()
+    let rw = std.num.max(1u32, (w.to_f32() * k + 0.5).to_u32())
+    let rh = std.num.max(1u32, (h.to_f32() * k + 0.5).to_u32())
+    if rw.to_u64() * rh.to_u64() > 67108864 { return 0 }
+    let scaled = resize_rgba_bilinear(src, w, h, rw, rh)
+    let sv = scaled.view_of()
+    let ox = (rw.to_i32() - z.to_i32()) / 2
+    let oy = (rh.to_i32() - z.to_i32()) / 2
+    let rwu = rw.to_u64()
+    for y in 0u32..z {
+        for x in 0u32..z {
+            let sx = x.to_i32() + ox
+            let sy = y.to_i32() + oy
+            let di = y.to_u64() * 512 + x.to_u64()
+            if sx >= 0 && sy >= 0 && sx < rw.to_i32() && sy < rh.to_i32() {
+                let si = (sy.to_u64() * rwu + sx.to_u64()) * 4
+                out[di] = rgba_to_grey(sv[si], sv[si + 1], sv[si + 2], sv[si + 3])
+            } else {
+                out[di] = 255u8
+            }
+        }
+    }
+    1
+}
+
+pub fn img_load_512_grey(kind: u32, path: [u8], mut out: [u8]) -> i32 needs { std.sys.Fs, ImageCodecShim } {
+    if out.len() < 262144 { return 0 }
+    let w: u32 = 0
+    let h: u32 = 0
+    let rgba = decode_rgba_file(path, 0, mut w, mut h)
+    if w == 0 || h == 0 { return 0 }
+    rgba_to_512_grey(kind, rgba.view_of(), w, h, mut out)
+}
+
+pub fn img_load_grey(path: [u8], most: u32, mut out: [u8], mut size: [f32]) -> i32 needs { std.sys.Fs, ImageCodecShim } {
+    if size.len() < 2 || most < 8 || most > 4096 { return 0 }
+    let w: u32 = 0
+    let h: u32 = 0
+    let rgba = decode_rgba_file(path, most, mut w, mut h)
+    let pixels = w.to_u64() * h.to_u64()
+    if pixels == 0 || pixels > out.len() { return 0 }
+    let v = rgba.view_of()
+    for i in 0..pixels {
+        let b = i * 4
+        out[i] = rgba_to_grey(v[b], v[b + 1], v[b + 2], v[b + 3])
+    }
+    size[0] = w.to_f32()
+    size[1] = h.to_f32()
+    1
+}
+
+pub fn img_load_pic(slot_raw: u32, path: [u8]) -> i32 needs { std.sys.Fs, ImageCodecShim } {
+    let max_dim: u32 = if (slot_raw & 131072) != 0 { 4096 } else { if (slot_raw & 65536) != 0 { 640 } else { 1024 } }
+    let slot = slot_raw & 65535
+    if slot > 255 { return 0 }
+    if path.len() == 0 {
+        let _ = gpu_upload_pic(slot, 0, 0, [])
+        return 0
+    }
+    let w: u32 = 0
+    let h: u32 = 0
+    let rgba = decode_rgba_file(path, max_dim, mut w, mut h)
+    if w == 0 || h == 0 { return 0 }
+    premultiply_rgba(mut rgba)
+    if gpu_upload_pic(slot, w, h, rgba.view_of()) == 0 { return 0 }
+    ((w << 16) | (h & 65535)).to_i32()
+}
+
+pub fn img_load_photo(path: [u8], mut size: [f32]) -> i32 needs { std.sys.Fs, ImageCodecShim } {
+    if path.len() == 0 || size.len() < 2 {
+        let _ = gpu_upload_photo(0, 0, [])
+        return 0
+    }
+    let w: u32 = 0
+    let h: u32 = 0
+    let rgba = decode_rgba_file(path, 2048, mut w, mut h)
+    if w == 0 || h == 0 { return 0 }
+    premultiply_rgba(mut rgba)
+    if gpu_upload_photo(w, h, rgba.view_of()) == 0 { return 0 }
+    size[0] = w.to_f32()
+    size[1] = h.to_f32()
+    1
+}
+
+pub fn img_export(path: [u8], w: u32, h: u32, how: [f32]) -> i32 needs { ImageCodecShim } {
+    if w == 0 || h == 0 {
+        let empty: Vec<u8> = []
+        let _ = gpu_render_export(0, 0, how, mut empty)
+        return 0
+    }
+    if w > 8192 || h > 8192 || how.len() < 9 || path.len() == 0 { return 0 }
+    let rgba = Vec.filled(w.to_u64() * h.to_u64() * 4, 0u8)
+    if gpu_render_export(w, h, how, mut rgba) == 0 { return 0 }
+    let jpg_q = how[7]
+    if jpg_q > 0.0 {
+        composite_on_white(mut rgba)
+        let q = std.num.clamp((jpg_q * 100.0 + 0.5).to_i32(), 1, 100)
+        ImageCodecShim.jpeg_encode_file(path, w, h, rgba.view_of(), q)
+    } else {
+        unpremultiply_rgba(mut rgba)
+        ImageCodecShim.png_encode_file(path, w, h, rgba.view_of())
+    }
+}

@@ -1,0 +1,135 @@
+/// Wayland windowing, HiDPI scaling, xkbcommon keysym->VK translation, and event pumping.
+namespace drawslop_linux
+
+pub extern service WlShim {
+    fn open(init_w: u32, init_h: u32) -> i32 = "dslx_wl_open"
+    fn close() = "dslx_wl_close"
+    fn display() -> u64 = "dslx_wl_display"
+    fn surface() -> u64 = "dslx_wl_surface"
+    fn dims(mut w: f32, mut h: f32, mut scale: f32) = "dslx_wl_dims"
+    fn take_resized(mut w: f32, mut h: f32, mut scale: f32) -> i32 = "dslx_wl_take_resized"
+    fn is_open() -> i32 = "dslx_wl_is_open"
+    fn is_closing() -> i32 = "dslx_wl_is_closing"
+    fn set_title(title: [u8]) = "dslx_wl_set_title"
+    fn set_cursor(kind: u32) = "dslx_wl_set_cursor"
+    fn toggle_fullscreen() -> i32 = "dslx_wl_toggle_fullscreen"
+    fn pump(wait_ms: u32) -> i32 = "dslx_wl_pump"
+    fn peek() -> i32 = "dslx_wl_peek"
+    fn pop_event(mut ev: Ev) -> i32 = "dslx_wl_pop_event"
+}
+
+/// Translates an XKB keysym to the Win32-compatible VK code expected by Drawslop (src/tools.blood).
+pub fn xkb_keysym_to_vk(sym: u32) -> u32 {
+    if sym >= 0x61 && sym <= 0x7a { return sym - 32 } // 'a'..'z' -> 'A'..'Z' (65..90)
+    if sym >= 0x41 && sym <= 0x5a { return sym }      // 'A'..'Z'
+    if sym >= 0x30 && sym <= 0x39 { return sym }      // '0'..'9' (48..57)
+    match sym {
+        0x0020 => 32   // Space
+        0x005b | 0x007b => 219 // '[' / '{' -> VK_OEM_4
+        0x005d | 0x007d => 221 // ']' / '}' -> VK_OEM_6
+        0xff08 => 8    // BackSpace
+        0xff09 => 9    // Tab
+        0xff0d | 0xff8d => 13 // Return / KP_Enter
+        0xff1b => 27   // Escape
+        0xffff => 46   // Delete
+        0xff51 => 37   // Left
+        0xff52 => 38   // Up
+        0xff53 => 39   // Right
+        0xff54 => 40   // Down
+        0xff50 => 36   // Home
+        0xff57 => 35   // End
+        0xffbe => 112  // F1
+        0xffbf => 113  // F2
+        0xffc0 => 114  // F3
+        0xffc1 => 115  // F4
+        0xffc2 => 116  // F5
+        0xffc3 => 117  // F6
+        0xffc4 => 118  // F7
+        0xffc5 => 119  // F8
+        0xffc6 => 120  // F9
+        0xffc7 => 121  // F10
+        0xffc8 => 122  // F11
+        0xffc9 => 123  // F12
+        0xffe1 | 0xffe2 => 16 // Shift
+        0xffe3 | 0xffe4 => 17 // Control
+        0xffe9 | 0xffea => 18 // Alt
+        _ => 0
+    }
+}
+
+pub fn translate_event(ev: Ev) -> (Ev, bool) {
+    let out = ev
+    if out.kind == 5 || out.kind == 6 {
+        let vk = xkb_keysym_to_vk(out.key)
+        if vk == 0 { return (out, false) }
+        out.key = vk
+    }
+    (out, true)
+}
+
+pub fn wl_open_window() -> i32 needs { WlShim, FontShim } {
+    if WlShim.open(1280, 800) == 0 { return 0 }
+    let w: f32 = 1280.0
+    let h: f32 = 800.0
+    let scale: f32 = 1.0
+    WlShim.dims(mut w, mut h, mut scale)
+    let disp = WlShim.display()
+    let surf = WlShim.surface()
+    if gpu_init(disp, surf, w.to_u32(), h.to_u32(), scale) == 0 {
+        WlShim.close()
+        return 0
+    }
+    let _ = fonts_build_and_upload(scale)
+    1
+}
+
+fn handle_pending_resize() needs { WlShim, FontShim } {
+    let w: f32 = 0.0
+    let h: f32 = 0.0
+    let scale: f32 = 1.0
+    if WlShim.take_resized(mut w, mut h, mut scale) != 0 {
+        gpu_resize(w.to_u32(), h.to_u32(), scale)
+        let _ = fonts_build_and_upload(scale)
+    }
+}
+
+pub fn wl_pump_events(mut evs: [Ev], wait_ms: u32) -> i64 needs { WlShim, FontShim } {
+    if WlShim.is_open() == 0 { return -1 }
+    let r = WlShim.pump(wait_ms)
+    handle_pending_resize()
+    let count: u64 = 0
+    let ev = Ev {}
+    while count < evs.len() && WlShim.pop_event(mut ev) != 0 {
+        let (mapped, keep) = translate_event(ev)
+        if keep {
+            evs[count] = mapped
+            count += 1
+        }
+    }
+    if count == 0 && (r < 0 || WlShim.is_closing() != 0) {
+        gpu_shutdown()
+        WlShim.close()
+        return -1
+    }
+    count.to_i64()
+}
+
+pub fn wl_peek_events(mut evs: [Ev]) -> i64 needs { WlShim, FontShim } {
+    if WlShim.is_open() == 0 { return 0 }
+    let _ = WlShim.peek()
+    handle_pending_resize()
+    let count: u64 = 0
+    let ev = Ev {}
+    while count < evs.len() && WlShim.pop_event(mut ev) != 0 {
+        let (mapped, keep) = translate_event(ev)
+        if keep {
+            evs[count] = mapped
+            count += 1
+        }
+    }
+    if count == 0 && WlShim.is_closing() != 0 && evs.len() > 0 {
+        evs[0] = Ev { kind: 5, key: 27 }
+        return 1
+    }
+    count.to_i64()
+}

@@ -1,0 +1,178 @@
+/// Fontconfig + FreeType 1024x1024 R8 glyph atlas builder (4 fonts x 95 ASCII glyphs 32..126).
+namespace drawslop_linux
+
+pub const ATLAS_DIM: u32 = 1024
+pub const FONT_COUNT: u32 = 4
+pub const GLYPHS_PER_FONT: u32 = 95
+pub const TOTAL_GLYPHS: u64 = 380
+
+pub extern service FontShim {
+    fn fc_find_font(weight: i32, mut out_path: [u8]) -> i32 = "dslx_fc_find_font"
+    fn ft_open(path: [u8], px_size: u32) -> u64 = "dslx_ft_open"
+    fn ft_close(face: u64) = "dslx_ft_close"
+    fn ft_face_metrics(face: u64, mut out_ascender: i32, mut out_height: i32) = "dslx_ft_face_metrics"
+    fn ft_render_char(face: u64, ch: u32, mut out_buf: [u8], mut out_metrics: [i32]) -> i32 = "dslx_ft_render_char"
+    fn glyphs_store(src: [Glyph]) = "dslx_glyphs_store"
+    fn glyphs_load(mut dst: [Glyph]) = "dslx_glyphs_load"
+}
+
+pub struct AtlasPacker {
+    x: u32 = 2
+    y: u32 = 2
+    row_h: u32 = 0
+}
+
+pub fn AtlasPacker.alloc(mut p: AtlasPacker, pw: u32, ph: u32) -> (u32, u32, bool) {
+    if p.x + pw + 2 > ATLAS_DIM {
+        p.x = 2
+        p.y += p.row_h + 3
+        p.row_h = 0
+    }
+    if p.y + ph + 2 > ATLAS_DIM {
+        return (0, 0, false)
+    }
+    let rx = p.x
+    let ry = p.y
+    p.x += pw + 2
+    if ph > p.row_h { p.row_h = ph }
+    (rx, ry, true)
+}
+
+pub fn AtlasPacker.next_font(mut p: AtlasPacker, line_h: u32) {
+    p.x = 2
+    p.y += std.num.max(p.row_h, line_h) + 3
+    p.row_h = 0
+}
+
+pub fn font_px_for(idx: u32) -> f32 {
+    match idx {
+        0 => 13.0
+        1 => 13.0
+        2 => 21.0
+        _ => 11.0
+    }
+}
+
+pub fn font_weight_for(idx: u32) -> i32 {
+    match idx {
+        0 => 400
+        1 => 600
+        2 => 650
+        _ => 500
+    }
+}
+
+/// Builds a fallback monospace placeholder glyph table (used when no font is available).
+pub fn build_fallback_glyphs(scale: f32) -> Vec<Glyph> {
+    let out = Vec.filled(TOTAL_GLYPHS, Glyph {})
+    let sc = if scale > 0.25 { scale } else { 1.0 }
+    for f in 0u32..FONT_COUNT {
+        let px = font_px_for(f) * sc
+        let adv = px * 0.55
+        for c in 0u32..GLYPHS_PER_FONT {
+            let idx = (f * GLYPHS_PER_FONT + c).to_u64()
+            out[idx] = Glyph { w: adv, h: px, adv: adv }
+        }
+    }
+    out
+}
+
+/// Rasterizes all 4 x 95 ASCII glyphs via Fontconfig + FreeType into a 1024x1024 R8 atlas,
+/// stores glyph metrics in persistent state, and uploads the atlas to the GPU via bridge.
+pub fn fonts_build_and_upload(scale: f32) -> i32 needs { FontShim } {
+    let sc = std.num.clamp(scale, 0.5, 4.0)
+    let atlas = Vec.filled(ATLAS_DIM.to_u64() * ATLAS_DIM.to_u64(), 0u8)
+    let glyphs = Vec.filled(TOTAL_GLYPHS, Glyph {})
+    let packer = AtlasPacker {}
+    let path_buf = Vec.filled(512, 0u8)
+    let bmp_buf = Vec.filled(128 * 128, 0u8)
+    let metrics = Vec.filled(5, 0i32)
+
+    let at_f = ATLAS_DIM.to_f32()
+    let any_face = false
+
+    for f in 0u32..FONT_COUNT {
+        let px = std.num.max(8u32, (font_px_for(f) * sc + 0.5).to_u32())
+        let wt = font_weight_for(f)
+        let plen = FontShim.fc_find_font(wt, mut path_buf)
+        let face = if plen > 0 {
+            FontShim.ft_open(path_buf.view_of()[0..plen.to_u64()], px)
+        } else {
+            0u64
+        }
+        if face == 0u64 {
+            let adv = px.to_f32() * 0.55
+            for c in 0u32..GLYPHS_PER_FONT {
+                let idx = (f * GLYPHS_PER_FONT + c).to_u64()
+                glyphs[idx] = Glyph { w: adv, h: px.to_f32(), adv: adv }
+            }
+            continue
+        }
+        any_face = true
+
+        let asc: i32 = 0
+        let line_h: i32 = 0
+        FontShim.ft_face_metrics(face, mut asc, mut line_h)
+        let ph = std.num.max(line_h, px.to_i32()).to_u32()
+
+        for c in 0u32..GLYPHS_PER_FONT {
+            let ch = 32u32 + c
+            let ok = FontShim.ft_render_char(face, ch, mut bmp_buf, mut metrics)
+            let idx = (f * GLYPHS_PER_FONT + c).to_u64()
+            if ok == 0 {
+                glyphs[idx] = Glyph { adv: px.to_f32() * 0.5 }
+                continue
+            }
+            let bw = std.num.max(metrics[0], 0).to_u32()
+            let bh = std.num.max(metrics[1], 0).to_u32()
+            let bleft = metrics[2]
+            let btop = metrics[3]
+            let adv = std.num.max(metrics[4], 1).to_u32()
+
+            let pw = std.num.max(adv, bw) + 4
+            let (ax, ay, fit) = packer.alloc(pw, ph)
+            if fit {
+                if bw > 0 && bh > 0 && bw.to_u64() * bh.to_u64() <= bmp_buf.len() {
+                    let dst_x0 = ax.to_i32() + 2 + bleft
+                    let dst_y0 = ay.to_i32() + asc - btop
+                    for by in 0u32..bh {
+                        let dy = dst_y0 + by.to_i32()
+                        if dy < ay.to_i32() || dy >= (ay + ph).to_i32() || dy < 0 || dy >= ATLAS_DIM.to_i32() { continue }
+                        for bx in 0u32..bw {
+                            let dx = dst_x0 + bx.to_i32()
+                            if dx < ax.to_i32() || dx >= (ax + pw).to_i32() || dx < 0 || dx >= ATLAS_DIM.to_i32() { continue }
+                            let v = bmp_buf[by.to_u64() * bw.to_u64() + bx.to_u64()]
+                            let dst_i = dy.to_u64() * ATLAS_DIM.to_u64() + dx.to_u64()
+                            if v > atlas[dst_i] { atlas[dst_i] = v }
+                        }
+                    }
+                }
+                glyphs[idx] = Glyph {
+                    u0: ax.to_f32() / at_f,
+                    v0: ay.to_f32() / at_f,
+                    u1: (ax + pw).to_f32() / at_f,
+                    v1: (ay + ph).to_f32() / at_f,
+                    w: pw.to_f32(),
+                    h: ph.to_f32(),
+                    ox: -2.0,
+                    oy: 0.0,
+                    adv: adv.to_f32(),
+                }
+            } else {
+                glyphs[idx] = Glyph { adv: adv.to_f32() }
+            }
+        }
+        packer.next_font(ph)
+        FontShim.ft_close(face)
+    }
+
+    if !any_face {
+        glyphs = build_fallback_glyphs(sc)
+    }
+    FontShim.glyphs_store(glyphs.view_of())
+    gpu_upload_font_atlas(ATLAS_DIM, ATLAS_DIM, atlas.view_of())
+}
+
+pub fn fonts_copy_glyphs(mut g: [Glyph]) needs { FontShim } {
+    FontShim.glyphs_load(mut g)
+}

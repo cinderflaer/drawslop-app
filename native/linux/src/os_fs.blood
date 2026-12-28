@@ -1,0 +1,256 @@
+/// Pure Blood Linux OS & filesystem operations for Drawslop:
+/// datadir, sorted directory listing, mtime, file dialogs, reveal, share, CLI opened, export log.
+namespace drawslop_linux
+
+pub extern service OsStateShim {
+    fn opened_claim() -> i32 = "dslx_opened_claim"
+    fn export_timer_set(ns: u64) = "dslx_export_timer_set"
+    fn export_timer_get() -> u64 = "dslx_export_timer_get"
+}
+
+pub fn copy_str_to_buf(s: str, mut out: [u8]) -> i64 {
+    let n = std.num.min(s.len(), out.len())
+    for i in 0..n {
+        out[i] = s.byte(i)
+    }
+    n.to_i64()
+}
+
+pub fn bytes_to_str_lossy(b: [u8]) -> str {
+    (try std.text.from_utf8_slice(b)).ok() ?? ""
+}
+
+pub fn cstr_prefix_to_str(b: [u8]) -> str {
+    let n: u64 = 0
+    while n < b.len() && b[n] != 0u8 {
+        n += 1
+    }
+    if n == 0 { return "" }
+    bytes_to_str_lossy(b[0..n])
+}
+
+pub fn sanitize_filename(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c < 32u8 || c == 47u8 || c == 92u8 || c == 58u8 || c == 42u8 || c == 63u8 || c == 34u8 || c == 60u8 || c == 62u8 || c == 124u8 {
+            out.push_byte(45u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    let s = (try out.to_str()).ok() ?? "Untitled"
+    if s.is_empty() { "Untitled" } else { s }
+}
+
+pub fn dialog_extension(kind: u32) -> str {
+    match kind {
+        0 | 1 => "slop"
+        2 | 4 => "svg"
+        3 | 5 => "png"
+        6 | 7 => "slopbrush"
+        8 => "pdf"
+        9 => "jpg"
+        10 => "ai"
+        _ => "slop"
+    }
+}
+
+pub fn dialog_is_save(kind: u32) -> bool {
+    kind == 0 || kind == 2 || kind == 3 || kind == 6 || kind >= 8
+}
+
+pub fn ensure_save_extension(path: str, kind: u32) -> str {
+    if !dialog_is_save(kind) || path.is_empty() { return path.clone() }
+    let ext = dialog_extension(kind)
+    let dot_ext = ".$ext"
+    if path.ends_with(dot_ext) { return path.clone() }
+    if kind == 9 && (path.ends_with(".jpeg") || path.ends_with(".JPG") || path.ends_with(".JPEG")) {
+        return path.clone()
+    }
+    "$path.$ext"
+}
+
+pub fn os_datadir_core(mut out: [u8]) -> i64 needs { std.sys.Env, std.sys.Fs } {
+    let dir = match std.sys.Env.var("DS_DATA") {
+        .Some(v) if !v.is_empty() => v
+        _ => match std.sys.Env.var("XDG_DATA_HOME") {
+            .Some(xdg) if !xdg.is_empty() => "$xdg/drawslop"
+            _ => match std.sys.Env.var("HOME") {
+                .Some(home) if !home.is_empty() => "$home/.local/share/drawslop"
+                _ => "/tmp/drawslop"
+            }
+        }
+    }
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    copy_str_to_buf(dir, mut out)
+}
+
+pub fn os_files_core(dir_bytes: [u8], mut out: [u8]) -> i64 needs { std.sys.Fs } {
+    let dir = bytes_to_str_lossy(dir_bytes)
+    if dir.is_empty() { return 0 }
+    let entries = match try std.sys.Fs.list(dir) {
+        .Ok(v) => v
+        .Err(_) => return 0
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.kind == std.sys.FileKind.File && !e.name.is_empty() && !e.name.starts_with(".") {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    let buf = std.bytes.Bytes.new()
+    for name in names {
+        buf.push_str(name)
+        buf.push_byte(10u8)
+    }
+    let view = buf.view_of()
+    let n = std.num.min(view.len(), out.len())
+    for i in 0..n {
+        out[i] = view[i]
+    }
+    n.to_i64()
+}
+
+pub fn os_mtime_core(path_bytes: [u8]) -> u64 needs { std.sys.Fs } {
+    let path = bytes_to_str_lossy(path_bytes)
+    if path.is_empty() { return 0 }
+    match try std.sys.Fs.stat(path) {
+        .Ok(st) => if st.modified.ns > 0 { st.modified.ns.to_u64() } else { 0 }
+        .Err(_) => 0
+    }
+}
+
+pub fn os_dialog_core(kind: u32, mut out: [u8]) -> i64 needs { std.sys.Env, std.sys.Process } {
+    let k = std.num.min(kind, 10u32)
+    match std.sys.Env.var("DS_DIALOG") {
+        .Some(v) if !v.is_empty() => {
+            let final_path = ensure_save_extension(v, k)
+            return copy_str_to_buf(final_path, mut out)
+        }
+        _ => {}
+    }
+
+    let save = dialog_is_save(k)
+    let ext = dialog_extension(k)
+    let suggested = sanitize_filename(cstr_prefix_to_str(out))
+    let filter = match k {
+        0 | 1 => "Drawslop document | *.slop"
+        2 | 4 => "SVG artwork | *.svg"
+        3 => "PNG image | *.png"
+        5 => "Images | *.png *.jpg *.jpeg *.bmp *.webp"
+        6 => "Drawslop brush | *.slopbrush"
+        7 => "Brushes and artwork | *.abr *.slopbrush *.ai *.svg"
+        8 => "PDF document | *.pdf"
+        9 => "JPEG image | *.jpg *.jpeg"
+        10 => "Illustrator | *.ai"
+        _ => "All files | *"
+    }
+
+    let cmd = std.sys.command("zenity")
+    cmd.args.push("--file-selection")
+    if save {
+        cmd.args.push("--save")
+        cmd.args.push("--confirm-overwrite")
+        cmd.args.push("--filename=$suggested.$ext")
+    }
+    cmd.args.push("--file-filter=$filter")
+    let zres: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    match zres {
+        .Some(res) => {
+            let picked = res.stdout.trim()
+            if !picked.is_empty() {
+                let final_path = ensure_save_extension(picked, k)
+                return copy_str_to_buf(final_path, mut out)
+            }
+            return 0
+        }
+        .None => {}
+    }
+
+    let kcmd = std.sys.command("kdialog")
+    if save {
+        kcmd.args.push("--getsavefilename")
+        kcmd.args.push("$suggested.$ext")
+        kcmd.args.push("*.$ext")
+    } else {
+        kcmd.args.push("--getopenfilename")
+        kcmd.args.push(".")
+        kcmd.args.push("*.$ext")
+    }
+    let kres: Option<std.sys.Output> = try std.sys.Process.run(kcmd)
+    match kres {
+        .Some(res) => {
+            let picked = res.stdout.trim()
+            if !picked.is_empty() {
+                let final_path = ensure_save_extension(picked, k)
+                return copy_str_to_buf(final_path, mut out)
+            }
+            0
+        }
+        .None => 0
+    }
+}
+
+pub fn os_reveal_core(path_bytes: [u8]) needs { std.sys.Process } {
+    let path = bytes_to_str_lossy(path_bytes)
+    if path.is_empty() { return }
+    let cmd = std.sys.command("xdg-open")
+    cmd.args.push(path)
+    let _: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+}
+
+pub fn os_share_core(path_bytes: [u8]) -> i32 needs { std.sys.Process } {
+    if path_bytes.len() == 0 { return 0 }
+    let path = bytes_to_str_lossy(path_bytes)
+    let dir = (try std.path.parent(path)).ok() ?? path
+    if !dir.is_empty() {
+        let cmd = std.sys.command("xdg-open")
+        cmd.args.push(dir)
+        let _: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    }
+    0
+}
+
+pub fn os_opened_core(mut out: [u8]) -> i64 needs { std.sys.Env, OsStateShim } {
+    if OsStateShim.opened_claim() == 0 { return 0 }
+    match std.sys.Env.var("DS_OPEN") {
+        .Some(v) if !v.is_empty() => return copy_str_to_buf(v, mut out)
+        _ => {}
+    }
+    let idx: u64 = 1
+    while true {
+        match std.sys.Env.arg(idx) {
+            .Some(a) => {
+                if a.ends_with(".slop") {
+                    return copy_str_to_buf(a, mut out)
+                }
+                idx += 1
+            }
+            .None => break
+        }
+    }
+    0
+}
+
+pub fn os_export_log_core(what_bytes: [u8], path_bytes: [u8]) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, OsStateShim } {
+    let now = std.sys.Clock.now()
+    if what_bytes.len() == 0 {
+        OsStateShim.export_timer_set(now)
+        return
+    }
+    let start = OsStateShim.export_timer_get()
+    let dt_ms = if now > start { (now - start) / 1000000 } else { 0 }
+    let what = bytes_to_str_lossy(what_bytes)
+    let path = bytes_to_str_lossy(path_bytes)
+    let sz: u64 = if path.is_empty() {
+        0
+    } else {
+        match try std.sys.Fs.stat(path) {
+            .Ok(st) => st.len
+            .Err(_) => 0
+        }
+    }
+    std.sys.Stdio.eprintln("[drawslop] export $what: ${dt_ms}ms, ${sz} bytes")
+}
