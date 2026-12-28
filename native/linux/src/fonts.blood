@@ -16,6 +16,7 @@ pub extern service FontShim {
     fn glyphs_load(mut dst: [Glyph]) = "dslx_glyphs_load"
 }
 
+@derive(Copy)
 pub struct AtlasPacker {
     x: u32 = 2
     y: u32 = 2

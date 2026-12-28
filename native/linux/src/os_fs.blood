@@ -71,7 +71,7 @@ pub fn ensure_save_extension(path: str, kind: u32) -> str {
     "$path.$ext"
 }
 
-pub fn os_datadir_core(mut out: [u8]) -> i64 needs { std.sys.Env, std.sys.Fs } {
+pub fn os_datadir_core(mut out: [u8]) -> i64 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let dir = match std.sys.Env.var("DS_DATA") {
         .Some(v) if !v.is_empty() => v
         _ => match std.sys.Env.var("XDG_DATA_HOME") {
@@ -82,7 +82,10 @@ pub fn os_datadir_core(mut out: [u8]) -> i64 needs { std.sys.Env, std.sys.Fs } {
             }
         }
     }
-    let _ = try std.sys.Fs.make_dir_all(dir)
+    match try std.sys.Fs.make_dir_all(dir) {
+        .Ok(_) => {}
+        .Err(_) => std.sys.Stdio.eprintln("[drawslop] warning: could not create data dir $dir")
+    }
     copy_str_to_buf(dir, mut out)
 }
 
@@ -193,22 +196,28 @@ pub fn os_dialog_core(kind: u32, mut out: [u8]) -> i64 needs { std.sys.Env, std.
     }
 }
 
-pub fn os_reveal_core(path_bytes: [u8]) needs { std.sys.Process } {
+pub fn os_reveal_core(path_bytes: [u8]) needs { std.sys.Process, std.sys.Stdio } {
     let path = bytes_to_str_lossy(path_bytes)
     if path.is_empty() { return }
     let cmd = std.sys.command("xdg-open")
     cmd.args.push(path)
-    let _: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if res.is_none() {
+        std.sys.Stdio.eprintln("[drawslop] warning: xdg-open failed")
+    }
 }
 
-pub fn os_share_core(path_bytes: [u8]) -> i32 needs { std.sys.Process } {
+pub fn os_share_core(path_bytes: [u8]) -> i32 needs { std.sys.Process, std.sys.Stdio } {
     if path_bytes.len() == 0 { return 0 }
     let path = bytes_to_str_lossy(path_bytes)
     let dir = (try std.path.parent(path)).ok() ?? path
     if !dir.is_empty() {
         let cmd = std.sys.command("xdg-open")
-        cmd.args.push(dir)
-        let _: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        cmd.args.push(dir.clone())
+        let res: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+        if res.is_none() {
+            std.sys.Stdio.eprintln("[drawslop] warning: xdg-open failed for $dir")
+        }
     }
     0
 }

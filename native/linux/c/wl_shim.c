@@ -148,6 +148,7 @@ typedef struct {
 } FT_FaceRec;
 
 extern FT_Error FT_Init_FreeType(FT_Library *alibrary);
+extern FT_Error FT_Done_FreeType(FT_Library library);
 extern FT_Error FT_New_Face(FT_Library library, const char *filepathname, FT_Long face_index, FT_FaceRec **aface);
 extern FT_Error FT_Done_Face(FT_FaceRec *face);
 extern FT_Error FT_Set_Pixel_Sizes(FT_FaceRec *face, FT_UInt pixel_width, FT_UInt pixel_height);
@@ -849,12 +850,29 @@ void dslx_wl_close(void) {
     if (g_wl.xkb_ctx) xkb_context_unref(g_wl.xkb_ctx);
     if (g_wl.cursor_theme) wl_cursor_theme_destroy(g_wl.cursor_theme);
     if (g_wl.cursor_surface) wl_surface_destroy(g_wl.cursor_surface);
+    if (g_wl.tablet_tool) zwp_tablet_tool_v2_destroy(g_wl.tablet_tool);
+    if (g_wl.tablet_seat) zwp_tablet_seat_v2_destroy(g_wl.tablet_seat);
+    if (g_wl.tablet_mgr) zwp_tablet_manager_v2_destroy(g_wl.tablet_mgr);
+    if (g_wl.pointer) wl_pointer_destroy(g_wl.pointer);
+    if (g_wl.keyboard) wl_keyboard_destroy(g_wl.keyboard);
+    if (g_wl.touch) wl_touch_destroy(g_wl.touch);
+    if (g_wl.seat) wl_seat_destroy(g_wl.seat);
     if (g_wl.xdg_toplevel) xdg_toplevel_destroy(g_wl.xdg_toplevel);
     if (g_wl.xdg_surface) xdg_surface_destroy(g_wl.xdg_surface);
+    if (g_wl.xdg_wm_base) xdg_wm_base_destroy(g_wl.xdg_wm_base);
     if (g_wl.frac_scale) wp_fractional_scale_v1_destroy(g_wl.frac_scale);
+    if (g_wl.frac_mgr) wp_fractional_scale_manager_v1_destroy(g_wl.frac_mgr);
     if (g_wl.viewport) wp_viewport_destroy(g_wl.viewport);
+    if (g_wl.viewporter) wp_viewporter_destroy(g_wl.viewporter);
     if (g_wl.surface) wl_surface_destroy(g_wl.surface);
+    if (g_wl.shm) wl_shm_destroy(g_wl.shm);
+    if (g_wl.compositor) wl_compositor_destroy(g_wl.compositor);
+    if (g_wl.registry) wl_registry_destroy(g_wl.registry);
     if (g_wl.display) wl_display_disconnect(g_wl.display);
+    if (g_ft_lib) {
+        FT_Done_FreeType(g_ft_lib);
+        g_ft_lib = NULL;
+    }
     memset(&g_wl, 0, sizeof(g_wl));
 }
 
