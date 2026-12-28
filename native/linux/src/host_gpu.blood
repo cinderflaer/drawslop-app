@@ -463,16 +463,7 @@ pub fn ds_verts(at: u64, v: [Vtx], keep: u32) -> i32 {
                 }
             }
 
-            let raw = GlShim.alloc(n * 32)
-            if raw == 0 {
-                std.ffi.MutPtr.write(sp, st)
-                return 0
-            }
-            let vp = std.ffi.MutPtr.from_raw<Vtx>(raw)
-            for k in 0..n { std.ffi.MutPtr.write_at(vp, k, v[k]) }
-            Gl.bind_buffer(GL_COPY_WRITE_BUFFER, st.vb_s.id)
-            GlShim.gl_buffer_sub_data_raw(GL_COPY_WRITE_BUFFER, at * 32, n * 32, raw)
-            GlShim.free(raw)
+            GlShim.gl_upload_vtx_sub(st.vb_s.id, at, v)
             std.ffi.MutPtr.write(sp, st)
             1
         }

@@ -635,8 +635,10 @@ pub struct GpuState {
     last_frame: GFrame = GFrame {}
     last_layers_ptr: u64 = 0
     last_layers_len: u32 = 0
+    last_layers_cap: u32 = 0
     last_draws_ptr: u64 = 0
     last_draws_len: u32 = 0
+    last_draws_cap: u32 = 0
     acc_i: i32 = 0
     nav_i: i32 = 0
     nav_owes: u32 = 0

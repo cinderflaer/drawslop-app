@@ -22,11 +22,18 @@ void dslx_memcpy(uint64_t dst, uint64_t src, uint64_t bytes);
 void dslx_memset(uint64_t dst, uint32_t val, uint64_t bytes);
 uint64_t dslx_clock_ns(void);
 
-/* EGL attribute-list wrappers */
+/* EGL attribute-list wrappers & pre-init */
+void dslx_egl_preinit(void);
+int32_t dslx_gl_is_software(void);
 uint64_t dslx_egl_choose_config(uint64_t dpy);
 uint64_t dslx_egl_create_context(uint64_t dpy, uint64_t cfg);
 uint64_t dslx_egl_create_pbuffer(uint64_t dpy, uint64_t cfg, int32_t w, int32_t h);
 int32_t dslx_egl_query_surface_size(uint64_t dpy, uint64_t surf, int32_t *out_w, int32_t *out_h);
+
+/* Zero-alloc direct slice upload helpers */
+void dslx_gl_upload_ubo(uint32_t buf, const float *data, size_t count, uint64_t *cap_bytes);
+void dslx_gl_upload_vtx_stream(uint32_t buf, const void *data, size_t count, uint64_t *cap_bytes);
+void dslx_gl_upload_vtx_sub(uint32_t buf, uint64_t off_verts, const void *data, size_t count);
 
 /* GLES 3.2 pointer-cast / array-param / extension helpers */
 int32_t dslx_gl_has_ext(const uint8_t *name, size_t len);
