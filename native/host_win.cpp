@@ -139,7 +139,11 @@ static LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l){LRESULT done;if(ha
 static double sinceStart();static std::string startNote;static void startStep(const char*what){char b[64];snprintf(b,64,"%s%s %.0f",startNote.empty()?"":", ",what,sinceStart());startNote+=b;}
 static double sinceStart(){FILETIME a,b,c,d,n;if(!GetProcessTimes(GetCurrentProcess(),&a,&b,&c,&d))return 0;GetSystemTimePreciseAsFileTime(&n);auto v=[](FILETIME t){return(double)(((uint64_t)t.dwHighDateTime<<32)|t.dwLowDateTime);};return(v(n)-v(a))/1e4;}
 #else
+#ifdef __ANDROID__
 #include "android/port.h" // Android: the same renderer on OpenGL ES, see native/android
+#else
+#include "linux/port.h" // Linux: the same renderer on OpenGL ES, see native/linux
+#endif
 #endif
 // Paint buffers for textured dabs: colour with build-up and strongest dab, for the main and the dual tip.
 struct Paint{ID3D11Texture2D*t[4];ID3D11RenderTargetView*r[4];ID3D11ShaderResourceView*v[4];};static Paint pt;
@@ -337,7 +341,7 @@ static void begin(ID3D11ShaderResourceView*from,const float*was,const float*now)
 static void onward(){if(!msR||!dsV)return;ID3D11ShaderResourceView*nul[8]={};C->PSSetShaderResources(0,8,nul);C->OMSetRenderTargets(1,&msR,dsV);C->ClearDepthStencilView(dsV,D3D11_CLEAR_STENCIL,0,0);C->OMSetDepthStencilState(dOff,0);}
 static const size_t CELLS=3u<<20;static const int BASES=3;static uint64_t stampB;
 /// How much of what smudges carry is kept to be used again, see carrySteps().
-#ifdef __ANDROID__
+#ifndef _WIN32
 static bool exporting; // see ds_exporting()
 API uint32_t ds_left(void);
 /// As carryMax() of the iPad: it goes with the room there is, and an export, which goes over the same smudges again and again, may keep more when that is little.
@@ -349,7 +353,7 @@ static size_t carryGone; // bytes let go of since an export last waited for the 
 static const size_t CARRY_MAX=512u<<20;
 #endif
 struct Carry{ID3D11Texture2D*t=0;ID3D11ShaderResourceView*v=0;ID3D11UnorderedAccessView*u=0;int w=0,h=0,last=-1,N=0,cols=0;float f=1;uint64_t used=0;size_t bytes()const{return(size_t)w*h*4;}void drop(){SAFE(u);SAFE(v);SAFE(t);w=h=0;}Carry(){}Carry(const Carry&)=delete;Carry&operator=(const Carry&)=delete;~Carry(){
-#ifdef __ANDROID__
+#ifndef _WIN32
  carryGone+=bytes();
 #endif
  drop();}
@@ -358,7 +362,7 @@ typedef std::shared_ptr<Carry>Carried;static std::map<uint64_t,Carried>carries;s
 struct Cells{ID3D11Buffer*b=0;ID3D11UnorderedAccessView*u=0;void drop(){SAFE(u);SAFE(b);}bool make(UINT n,UINT stride){drop();D3D11_BUFFER_DESC d={n*stride,D3D11_USAGE_DEFAULT,D3D11_BIND_UNORDERED_ACCESS,0,D3D11_RESOURCE_MISC_BUFFER_STRUCTURED,stride};if(FAILED(D->CreateBuffer(&d,0,&b)))return false;return SUCCEEDED(D->CreateUnorderedAccessView(b,0,&u));}};
 struct Sim{Cells cv,un,seen,f[2];int flip=0,x=0,y=0,w=0,h=0;size_t cells=0;Sim(){}Sim(const Sim&)=delete;Sim&operator=(const Sim&)=delete;~Sim(){cv.drop();un.drop();seen.drop();f[0].drop();f[1].drop();}
  bool prep(int X,int Y,int W,int H){x=X;y=Y;w=W;h=H;size_t n=((size_t)W+8)*(H+8);if(n>cells||!cv.u){cells=n+n/4;if(!cv.make((UINT)cells,8)||
-#ifdef __ANDROID__ // three buffers, not five: a tablet need not have more than four for one shader, with the picture among them. `un` holds what `seen` does too, f[0] both rows of f
+#ifndef _WIN32 // three buffers, not five: GLES 3.2 shaders.sh packs `seen` into `un` and both rows of f into f[0]
   !un.make((UINT)cells,16)){cells=0;return false;}}if(!f[0].u&&!f[0].make(2*64*64,16))return false;return true;}};static Sim scratch;
 #else
   !un.make((UINT)cells,8)||!seen.make((UINT)cells,4)){cells=0;return false;}}for(auto&q:f)if(!q.u&&!q.make(64*64,16))return false;return true;}};static Sim scratch;
@@ -379,14 +383,14 @@ static void steps(const DsVtx*v,size_t n,size_t from,std::vector<Step>&o,int mos
 static int parts(uint32_t row){return shp[row+4].c1[1]<1.5f?8:4;}
 static void cellBox(const DsDraw&x,float sg,int N,int*o){o[0]=(int)floorf(x.x0*sg)-N/2;o[1]=(int)floorf(x.y0*sg)-N/2;o[2]=(int)ceilf(x.x1*sg)+N/2;o[3]=(int)ceilf(x.y1*sg)+N/2;}
 static void simulate(Sim&s,Carry&c,const std::vector<Step>&v,uint32_t row,float sg,ID3D11ShaderResourceView*base,int bx,int by,bool fresh){
-#ifdef __ANDROID__
+#ifndef _WIN32
  // What was let go of stays in memory until the chip has done the work that uses it: an export, which lets go of much in a row, waits for that, as on the iPad.
  if(exporting&&carryGone>(64u<<20)){carryGone=0;glFinish();}
 #endif
  DsFrame f={};f.m[0]=f.m[4]=sg;{const int was=old_;old_=0;cbuf(cbS,&f,false);old_=was;}const DsShape*r=&shp[row];ID3D11ShaderResourceView*nul[8]={};C->OMSetRenderTargets(0,0,0);C->PSSetShaderResources(0,8,nul);
  ID3D11ShaderResourceView*sv[7]={sbv,base,0,0,0,tipOr(r[1].c0[0]),grOr(r[1].c0[1])};C->CSSetShaderResources(0,7,sv);ID3D11SamplerState*ss[2]={sW,sC};C->CSSetSamplers(0,2,ss);ID3D11Buffer*cb[3]={cbS,cbC,cbB};C->CSSetConstantBuffers(0,3,cb);
  float b[24]={};b[12]=(float)s.x;b[13]=(float)s.y;b[14]=(float)s.w;b[15]=(float)s.h;b[16]=(float)row;b[17]=(float)c.N;b[18]=sg;b[19]=(float)c.cols;
-#ifdef __ANDROID__
+#ifndef _WIN32
  auto bind=[&]{ID3D11UnorderedAccessView*u[6]={c.u,s.cv.u,s.un.u,s.f[0].u};C->CSSetUnorderedAccessViews(0,6,u,0);};
 #else
  auto bind=[&]{ID3D11UnorderedAccessView*u[6]={c.u,s.cv.u,s.un.u,s.seen.u,s.f[s.flip].u,s.f[1-s.flip].u};C->CSSetUnorderedAccessViews(0,6,u,0);};
@@ -871,6 +875,11 @@ static bool scripted(DsEv*o,int64_t&got){static double hold;static ID3D11Query*d
   if(sscanf_s(b,"%u %u %u %u %f %f %f %u %f %f",&e.kind,&e.dev,&e.id,&e.flags,&e.x,&e.y,&e.p,&e.key,&e.tx,&e.ty)>=7){e.t=(uint32_t)clock_;o[0]=e;got=1;return true;}}
  got=-1;return true;}
 #else
+#ifdef __ANDROID__
 #include "android/app.h"
 #include "android/previews.h"
+#else
+#include "linux/app.h"
+#include "linux/previews.h"
+#endif
 #endif
