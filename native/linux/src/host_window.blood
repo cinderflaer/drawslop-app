@@ -15,7 +15,7 @@ pub fn image_decode_rgba_impl(_path: [u8], _max_dim: u32, mut out_w: u32, mut ou
 
 @export("ds_open")
 pub fn ds_open() -> i32 {
-    provide { WlShim, FontShim } {
+    provide { WlShim, FontShim, GpuBridge } {
         wl_open_window()
     }
 }
@@ -26,16 +26,16 @@ pub fn ds_info(mut i: GInfo) {
     let h: f32 = 800.0
     let scale: f32 = 1.0
     let ok: u32 = 0
-    provide { WlShim } {
+    let gpu_ms: f32 = 0.0
+    let tick: f32 = 0.0
+    let msaa: u32 = 0
+    provide { WlShim, GpuBridge } {
         if WlShim.is_open() != 0 {
             WlShim.dims(mut w, mut h, mut scale)
             ok = 1
         }
+        gpu_stats(mut gpu_ms, mut tick, mut msaa)
     }
-    let gpu_ms: f32 = 0.0
-    let tick: f32 = 0.0
-    let msaa: u32 = 0
-    gpu_stats(mut gpu_ms, mut tick, mut msaa)
     i.w = w
     i.h = h
     i.scale = scale
@@ -48,14 +48,14 @@ pub fn ds_info(mut i: GInfo) {
 
 @export("ds_pump")
 pub fn ds_pump(mut evs: [Ev], wait_ms: u32) -> i64 {
-    provide { WlShim, FontShim } {
+    provide { WlShim, FontShim, GpuBridge } {
         wl_pump_events(mut evs, wait_ms)
     }
 }
 
 @export("ds_peek")
 pub fn ds_peek(mut evs: [Ev]) -> i64 {
-    provide { WlShim, FontShim } {
+    provide { WlShim, FontShim, GpuBridge } {
         wl_peek_events(mut evs)
     }
 }
@@ -72,7 +72,7 @@ pub fn ds_hands() -> i32 { 0 }
 
 @export("ds_export")
 pub fn ds_export(path: [u8], w: u32, h: u32, how: [f32]) -> i32 {
-    provide { ImageCodecShim } {
+    provide { ImageCodecShim, GpuBridge } {
         img_export(path, w, h, how)
     }
 }
@@ -121,7 +121,7 @@ pub fn ds_grey(path: [u8], most: u32, mut out: [u8], mut size: [f32]) -> i32 {
 
 @export("ds_pic")
 pub fn ds_pic(slot: u32, path: [u8]) -> i32 {
-    provide { std.sys.Host, ImageCodecShim } {
+    provide { std.sys.Host, ImageCodecShim, GpuBridge } {
         img_load_pic(slot, path)
     }
 }
@@ -131,7 +131,7 @@ pub fn ds_put(_path: [u8], _data: [u8]) -> i32 { -1 }
 
 @export("ds_photo")
 pub fn ds_photo(path: [u8], mut size: [f32]) -> i32 {
-    provide { std.sys.Host, ImageCodecShim } {
+    provide { std.sys.Host, ImageCodecShim, GpuBridge } {
         img_load_photo(path, mut size)
     }
 }

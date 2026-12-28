@@ -67,7 +67,7 @@ pub fn translate_event(ev: Ev) -> (Ev, bool) {
     (out, true)
 }
 
-pub fn wl_open_window() -> i32 needs { WlShim, FontShim } {
+pub fn wl_open_window() -> i32 needs { WlShim, FontShim, GpuBridge } {
     if WlShim.open(1280, 800) == 0 { return 0 }
     let w: f32 = 1280.0
     let h: f32 = 800.0
@@ -83,7 +83,7 @@ pub fn wl_open_window() -> i32 needs { WlShim, FontShim } {
     1
 }
 
-fn handle_pending_resize() needs { WlShim, FontShim } {
+fn handle_pending_resize() needs { WlShim, FontShim, GpuBridge } {
     let w: f32 = 0.0
     let h: f32 = 0.0
     let scale: f32 = 1.0
@@ -93,7 +93,7 @@ fn handle_pending_resize() needs { WlShim, FontShim } {
     }
 }
 
-pub fn wl_pump_events(mut evs: [Ev], wait_ms: u32) -> i64 needs { WlShim, FontShim } {
+pub fn wl_pump_events(mut evs: [Ev], wait_ms: u32) -> i64 needs { WlShim, FontShim, GpuBridge } {
     if WlShim.is_open() == 0 { return -1 }
     let r = WlShim.pump(wait_ms)
     handle_pending_resize()
@@ -114,7 +114,7 @@ pub fn wl_pump_events(mut evs: [Ev], wait_ms: u32) -> i64 needs { WlShim, FontSh
     count.to_i64()
 }
 
-pub fn wl_peek_events(mut evs: [Ev]) -> i64 needs { WlShim, FontShim } {
+pub fn wl_peek_events(mut evs: [Ev]) -> i64 needs { WlShim, FontShim, GpuBridge } {
     if WlShim.is_open() == 0 { return 0 }
     let _ = WlShim.peek()
     handle_pending_resize()

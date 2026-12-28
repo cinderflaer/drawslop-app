@@ -324,7 +324,7 @@ pub fn img_load_grey(path: [u8], most: u32, mut out: [u8], mut size: [f32]) -> i
     1
 }
 
-pub fn img_load_pic(slot_raw: u32, path: [u8]) -> i32 needs { std.sys.Fs, ImageCodecShim } {
+pub fn img_load_pic(slot_raw: u32, path: [u8]) -> i32 needs { std.sys.Fs, ImageCodecShim, GpuBridge } {
     let max_dim: u32 = if (slot_raw & 131072) != 0 { 4096 } else { if (slot_raw & 65536) != 0 { 640 } else { 1024 } }
     let slot = slot_raw & 65535
     if slot > 255 { return 0 }
@@ -341,7 +341,7 @@ pub fn img_load_pic(slot_raw: u32, path: [u8]) -> i32 needs { std.sys.Fs, ImageC
     ((w << 16) | (h & 65535)).to_i32()
 }
 
-pub fn img_load_photo(path: [u8], mut size: [f32]) -> i32 needs { std.sys.Fs, ImageCodecShim } {
+pub fn img_load_photo(path: [u8], mut size: [f32]) -> i32 needs { std.sys.Fs, ImageCodecShim, GpuBridge } {
     if path.len() == 0 || size.len() < 2 {
         let _ = gpu_upload_photo(0, 0, [])
         return 0
@@ -357,7 +357,7 @@ pub fn img_load_photo(path: [u8], mut size: [f32]) -> i32 needs { std.sys.Fs, Im
     1
 }
 
-pub fn img_export(path: [u8], w: u32, h: u32, how: [f32]) -> i32 needs { ImageCodecShim } {
+pub fn img_export(path: [u8], w: u32, h: u32, how: [f32]) -> i32 needs { ImageCodecShim, GpuBridge } {
     if w == 0 || h == 0 {
         let empty: Vec<u8> = []
         let _ = gpu_render_export(0, 0, how, mut empty)

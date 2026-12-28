@@ -79,7 +79,7 @@ pub fn build_fallback_glyphs(scale: f32) -> Vec<Glyph> {
 
 /// Rasterizes all 4 x 95 ASCII glyphs via Fontconfig + FreeType into a 1024x1024 R8 atlas,
 /// stores glyph metrics in persistent state, and uploads the atlas to the GPU via bridge.
-pub fn fonts_build_and_upload(scale: f32) -> i32 needs { FontShim } {
+pub fn fonts_build_and_upload(scale: f32) -> i32 needs { FontShim, GpuBridge } {
     let sc = std.num.clamp(scale, 0.5, 4.0)
     let atlas = Vec.filled(ATLAS_DIM.to_u64() * ATLAS_DIM.to_u64(), 0u8)
     let glyphs = Vec.filled(TOTAL_GLYPHS, Glyph {})

@@ -1,42 +1,48 @@
 /// Cross-module bridge connecting window-eng and graphics-eng.
 namespace drawslop_linux
 
-pub fn gpu_init(wl_display: u64, wl_surface: u64, w: u32, h: u32, scale: f32) -> i32 {
-    gpu_init_impl(wl_display, wl_surface, w, h, scale)
+pub fn gpu_init(wl_display: u64, wl_surface: u64, w: u32, h: u32, scale: f32) -> i32 needs { GpuBridge } {
+    GpuBridge.init(wl_display, wl_surface, w, h, scale)
 }
 
-pub fn gpu_resize(w: u32, h: u32, scale: f32) {
-    gpu_resize_impl(w, h, scale)
+pub fn gpu_resize(w: u32, h: u32, scale: f32) needs { GpuBridge } {
+    GpuBridge.resize(w, h, scale)
 }
 
-pub fn gpu_shutdown() {
-    gpu_shutdown_impl()
+pub fn gpu_shutdown() needs { GpuBridge } {
+    GpuBridge.shutdown()
 }
 
-pub fn gpu_upload_font_atlas(w: u32, h: u32, pixels: [u8]) -> i32 {
-    gpu_upload_font_atlas_impl(w, h, pixels)
+pub fn gpu_upload_font_atlas(w: u32, h: u32, pixels: [u8]) -> i32 needs { GpuBridge } {
+    GpuBridge.upload_font_atlas(w, h, pixels)
 }
 
-pub fn gpu_upload_pic(slot: u32, w: u32, h: u32, rgba: [u8]) -> i32 {
-    gpu_upload_pic_impl(slot, w, h, rgba)
+pub fn gpu_upload_pic(slot: u32, w: u32, h: u32, rgba: [u8]) -> i32 needs { GpuBridge } {
+    GpuBridge.upload_pic(slot, w, h, rgba)
 }
 
-pub fn gpu_upload_photo(w: u32, h: u32, rgba: [u8]) -> i32 {
-    gpu_upload_photo_impl(w, h, rgba)
+pub fn gpu_upload_photo(w: u32, h: u32, rgba: [u8]) -> i32 needs { GpuBridge } {
+    GpuBridge.upload_photo(w, h, rgba)
 }
 
-pub fn gpu_render_export(w: u32, h: u32, how: [f32], mut rgba_out: [u8]) -> i32 {
-    gpu_render_export_impl(w, h, how, mut rgba_out)
+pub fn gpu_render_export(w: u32, h: u32, how: [f32], mut rgba_out: [u8]) -> i32 needs { GpuBridge } {
+    GpuBridge.render_export(w, h, how, mut rgba_out)
 }
 
-pub fn gpu_stats(mut gpu_ms: f32, mut tick: f32, mut msaa: u32) {
-    gpu_stats_impl(mut gpu_ms, mut tick, mut msaa)
+pub fn gpu_stats(mut gpu_ms: f32, mut tick: f32, mut msaa: u32) needs { GpuBridge } {
+    GpuBridge.stats(mut gpu_ms, mut tick, mut msaa)
 }
 
-pub fn window_dims(mut w: f32, mut h: f32, mut scale: f32) {
-    window_dims_impl(mut w, mut h, mut scale)
+pub fn window_dims(mut w: f32, mut h: f32, mut scale: f32) needs { WlShim } {
+    if WlShim.is_open() != 0 {
+        WlShim.dims(mut w, mut h, mut scale)
+    } else {
+        w = 1280.0
+        h = 800.0
+        scale = 1.0
+    }
 }
 
-pub fn image_decode_rgba(path: [u8], max_dim: u32, mut out_w: u32, mut out_h: u32) -> Vec<u8> {
-    image_decode_rgba_impl(path, max_dim, mut out_w, mut out_h)
+pub fn image_decode_rgba(path: [u8], max_dim: u32, mut out_w: u32, mut out_h: u32) -> Vec<u8> needs { std.sys.Fs, ImageCodecShim } {
+    decode_rgba_file(path, max_dim, mut out_w, mut out_h)
 }

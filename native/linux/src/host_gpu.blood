@@ -769,7 +769,7 @@ pub fn ds_region_get(id: i32, x: u32, y: u32, w: u32, h: u32, at: u64, row: u64,
 @export("ds_texture")
 pub fn ds_texture(path: [u8]) -> i32 {
     provide { std.Unsafe } {
-        provide { Gl, GlShim } {
+        provide { std.sys.Host, ImageCodecShim, Gl, GlShim } {
             let sp = gpu_state_get()
             if std.ffi.MutPtr.is_null(sp) { return 0 }
             let st = std.ffi.MutPtr.read(sp)
