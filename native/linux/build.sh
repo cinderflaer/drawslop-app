@@ -34,7 +34,27 @@ mkdir -p "$OUT" "$SHADERS" "$WL_OUT" "$APP_OBJ" "$C_OBJ"
 # 1. Compile shared HLSL -> GLSL ES 3.20 (target/linux/shaders/glsl.h)
 if [ ! -s "$SHADERS/glsl.h" ] || [ "$ROOT/native/shaders.hlsl.h" -nt "$SHADERS/glsl.h" ]; then
     echo "[linux] compiling shaders -> target/linux/shaders/glsl.h"
-    JOBS="$JOBS" sh "$ROOT/native/android/shaders.sh" "$SHADERS"
+    SH_BIN="$SHADERS/bin"
+    rm -rf "$SH_BIN"
+    mkdir -p "$SH_BIN"
+    if ! command -v glslang >/dev/null 2>&1; then
+        if GLSLANG_VAL=$(command -v glslangValidator 2>/dev/null); then
+            ln -sf "$GLSLANG_VAL" "$SH_BIN/glslang"
+        else
+            echo "error: glslang (or glslangValidator) not found on PATH" >&2
+            exit 1
+        fi
+    fi
+    if ! command -v spirv-cross >/dev/null 2>&1; then
+        echo "error: spirv-cross not found on PATH" >&2
+        exit 1
+    fi
+    if [ "$CXX" != "clang++" ] || ! command -v clang++ >/dev/null 2>&1; then
+        CXX_BIN=$(command -v "$CXX" 2>/dev/null || printf '%s' "$CXX")
+        printf '#!/bin/sh\nexec "%s" "$@"\n' "$CXX_BIN" > "$SH_BIN/clang++"
+        chmod +x "$SH_BIN/clang++"
+    fi
+    PATH="$SH_BIN:$PATH" JOBS="$JOBS" sh "$ROOT/native/android/shaders.sh" "$SHADERS"
 fi
 
 # 2. Generate Wayland extension protocol bindings via wayland-scanner
@@ -99,8 +119,8 @@ IR_CFLAGS=$(sed -n 's/^cflags: //p' "$IR_OUT/MANIFEST.txt")
 rm -f "$APP_OBJ"/*.o
 echo "[linux] compiling drawslop LLVM IR shards (jobs=$JOBS)"
 export CC IR_CFLAGS APP_OBJ
-ls "$IR_OUT"/*.ll | xargs -P "$JOBS" -n 1 sh -c \
-    '"$CC" -c $IR_CFLAGS "$1" -o "$APP_OBJ/$(basename "$1" .ll).o"' _
+(cd "$IR_OUT" && ls ./*.ll | xargs -P "$JOBS" -n 1 sh -c \
+    '"$CC" -c $IR_CFLAGS "$1" -o "$APP_OBJ/$(basename "$1" .ll).o"' _)
 
 # 6. Link final native Linux binary
 echo "[linux] linking target/linux/drawslop"

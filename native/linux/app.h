@@ -326,7 +326,7 @@ static void warm() {
  ID3D11VertexShader* V[] = { vs, vsf, vsd, vsd, vscv, vscv, vscv, vscv, vsm, vsm, vsq, vsq, vsq };
  ID3D11PixelShader*  P[] = { ps, psn, psd[0], psd[1], pscv[0], pscv[1], pscb[0], pscb[1], psm[0], psm[1], psld, pswp, psbn };
  while (at < sizeof V / sizeof *V) {
-  if (!Q.empty() || (!headless && dslx_wl_peek())) return;
+  if (!Q.empty() || (!headless && dslx_wl_peek() != 0)) return;
   C->pair(V[at], P[at]);
   at++;
  }
@@ -361,7 +361,9 @@ API int64_t ds_pump(DsEv* o, size_t n, uint32_t wait) {
  if (headless) return -1;
  if (wait) warm();
  syncResize();
- if (Q.empty() && !dslx_wl_peek()) {
+ int32_t pk = dslx_wl_peek();
+ if (pk < 0) return -1;
+ if (Q.empty() && pk == 0) {
   if (dslx_wl_pump(wait) < 0) return -1;
  } else {
   if (dslx_wl_pump(0) < 0) return -1;
