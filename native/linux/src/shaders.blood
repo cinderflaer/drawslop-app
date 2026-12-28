@@ -1,0 +1,493 @@
+/// GLSL ES 3.20 shader loading, psmix patching, program linking & combined sampler reflection.
+/// Faithful Blood 0.0.25 port of native/android/{port,d3d,shade}.h.
+namespace drawslop_linux
+
+// --- Shader stage indices ---
+pub const VS_MAIN: u32 = 0
+pub const VS_FAN: u32 = 1
+pub const VS_QUAD: u32 = 2
+pub const VS_UI: u32 = 3
+pub const VS_DAB: u32 = 4
+pub const VS_COV: u32 = 5
+pub const VS_MIX: u32 = 6
+pub const VS_COUNT: u32 = 7
+
+pub const PS_MAIN: u32 = 0
+pub const PS_NULL: u32 = 1
+pub const PS_COMP: u32 = 2
+pub const PS_ART: u32 = 3
+pub const PS_RIM: u32 = 4
+pub const PS_COPY: u32 = 5
+pub const PS_UI: u32 = 6
+pub const PS_THUMB: u32 = 7
+pub const PS_WARP: u32 = 8
+pub const PS_PHOTO: u32 = 9
+pub const PS_SHEET: u32 = 10
+pub const PS_BURN: u32 = 11
+pub const PS_LOAD: u32 = 12
+pub const PS_DAB0: u32 = 13
+pub const PS_DAB1: u32 = 14
+pub const PS_COV0: u32 = 15
+pub const PS_COV1: u32 = 16
+pub const PS_COVB0: u32 = 17
+pub const PS_COVB1: u32 = 18
+pub const PS_MIX0: u32 = 19
+pub const PS_MIX1: u32 = 20
+pub const PS_COUNT: u32 = 21
+
+pub const CS_BEGIN: u32 = 0
+pub const CS_MIX0: u32 = 1
+pub const CS_MIX1: u32 = 2
+pub const CS_COUNT: u32 = 3
+
+pub const MAX_SAMPLER_BINDINGS: u64 = 12
+pub const MAX_PROGRAMS: u64 = 64
+
+@repr(C) @derive(Copy)
+pub struct SamplerBinding {
+    loc: i32 = -1
+    slot: i32 = -1
+    samp: i32 = -1
+    is_rows: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct GlProgram {
+    key: u64 = 0
+    prog: u32 = 0
+    half_loc: i32 = -1
+    num_samplers: u32 = 0
+    s0: SamplerBinding = SamplerBinding {}
+    s1: SamplerBinding = SamplerBinding {}
+    s2: SamplerBinding = SamplerBinding {}
+    s3: SamplerBinding = SamplerBinding {}
+    s4: SamplerBinding = SamplerBinding {}
+    s5: SamplerBinding = SamplerBinding {}
+    s6: SamplerBinding = SamplerBinding {}
+    s7: SamplerBinding = SamplerBinding {}
+    s8: SamplerBinding = SamplerBinding {}
+    s9: SamplerBinding = SamplerBinding {}
+    s10: SamplerBinding = SamplerBinding {}
+    s11: SamplerBinding = SamplerBinding {}
+}
+
+pub fn prog_get_sampler(p: GlProgram, idx: u32) -> SamplerBinding {
+    match idx {
+        0 => p.s0
+        1 => p.s1
+        2 => p.s2
+        3 => p.s3
+        4 => p.s4
+        5 => p.s5
+        6 => p.s6
+        7 => p.s7
+        8 => p.s8
+        9 => p.s9
+        10 => p.s10
+        _ => p.s11
+    }
+}
+
+pub fn prog_set_sampler(mut p: GlProgram, idx: u32, b: SamplerBinding) {
+    match idx {
+        0 => { p.s0 = b }
+        1 => { p.s1 = b }
+        2 => { p.s2 = b }
+        3 => { p.s3 = b }
+        4 => { p.s4 = b }
+        5 => { p.s5 = b }
+        6 => { p.s6 = b }
+        7 => { p.s7 = b }
+        8 => { p.s8 = b }
+        9 => { p.s9 = b }
+        10 => { p.s10 = b }
+        _ => { p.s11 = b }
+    }
+}
+
+/// Replaces the first occurrence of `needle` in `haystack` with `repl`.
+pub fn str_replace_first(haystack: str, needle: str, repl: str) -> str {
+    let idx = haystack.find(needle) catch { NotFound => return haystack.clone() }
+    let out = haystack[0..idx].clone()
+    out.push(repl)
+    let tail_start = idx + needle.len()
+    if tail_start < haystack.len() {
+        out.push(haystack[tail_start..haystack.len()])
+    }
+    out
+}
+
+/// Patches `psmix` GLSL ES 3.20 source for dual-source blending, framebuffer fetch (EXT/ARM),
+/// or two-pass `halves` fallback (port of native/android/port.h:18-24).
+pub fn patch_psmix(src: str, dual_src: bool, fetch_kind: i32) -> str {
+    let a = "layout(location = 0) out highp vec4 _entryPointOutput_c;"
+    let k = "layout(location = 1) out highp vec4 _entryPointOutput_k;"
+    let top = "#version 320 es\n"
+    let q = src.clone()
+    if dual_src {
+        q = str_replace_first(q, top, "#version 320 es\n#extension GL_EXT_blend_func_extended : require\n")
+        q = str_replace_first(q, a, "layout(location = 0, index = 0) out highp vec4 _entryPointOutput_c;")
+        q = str_replace_first(q, k, "layout(location = 0, index = 1) out highp vec4 _entryPointOutput_k;")
+        return q
+    }
+    if fetch_kind == 0 {
+        q = str_replace_first(q, a, "layout(location = 0) out highp vec4 paint_;uniform highp int half_;highp vec4 _entryPointOutput_c;")
+        q = str_replace_first(q, k, "highp vec4 _entryPointOutput_k;")
+        q = str_replace_first(q, "void main()", "void main_()")
+        q.push("\nvoid main(){main_();paint_=half_==0?vec4(_entryPointOutput_c.rgb,_entryPointOutput_k.a):vec4(0.0,0.0,0.0,_entryPointOutput_c.a);}\n")
+        return q
+    }
+    let is_ext = fetch_kind == 1
+    let ext_line = if is_ext {
+        "#version 320 es\n#extension GL_EXT_shader_framebuffer_fetch : require\n"
+    } else {
+        "#version 320 es\n#extension GL_ARM_shader_framebuffer_fetch : require\n"
+    }
+    let decl_a = if is_ext {
+        "layout(location = 0) inout highp vec4 paint_;highp vec4 _entryPointOutput_c;"
+    } else {
+        "layout(location = 0) out highp vec4 paint_;highp vec4 _entryPointOutput_c;"
+    }
+    let tail = if is_ext {
+        "\nvoid main(){highp vec4 was=paint_;main_();paint_=_entryPointOutput_c+was*(vec4(1.0)-_entryPointOutput_k);}\n"
+    } else {
+        "\nvoid main(){highp vec4 was=gl_LastFragColorARM;main_();paint_=_entryPointOutput_c+was*(vec4(1.0)-_entryPointOutput_k);}\n"
+    }
+    q = str_replace_first(q, top, ext_line)
+    q = str_replace_first(q, a, decl_a)
+    q = str_replace_first(q, k, "highp vec4 _entryPointOutput_k;")
+    q = str_replace_first(q, "void main()", "void main_()")
+    q.push(tail)
+    q
+}
+
+/// Parses SPIRV-Cross combined sampler uniform names (`SPIRV_Cross_Combined<tex><sampler>`)
+/// into `(slot, sampler_idx, is_shapes_rows)` matching native/android/d3d.h:76-80.
+pub fn parse_combined_sampler(name: str) -> SamplerBinding {
+    let pre = "SPIRV_Cross_Combined"
+    if !name.starts_with(pre) {
+        return SamplerBinding {}
+    }
+    let rest = name[pre.len()..name.len()].clone()
+    let samp: i32 = -1
+    let tex_name = ""
+    if rest.ends_with("SPIRV_Cross_DummySampler") {
+        samp = 2
+        tex_name = rest[0..(rest.len() - 24)].clone()
+    } else if rest.ends_with("wrapS") {
+        samp = 0
+        tex_name = rest[0..(rest.len() - 5)].clone()
+    } else if rest.ends_with("clampS") {
+        samp = 1
+        tex_name = rest[0..(rest.len() - 6)].clone()
+    } else {
+        return SamplerBinding {}
+    }
+
+    let slot: i32 = -1
+    let is_rows: u32 = 0
+    if tex_name == "shapesT" {
+        slot = 0
+        is_rows = 1
+    } else if tex_name == "grains" {
+        slot = 1
+    } else if tex_name == "water" {
+        slot = 8
+    } else if tex_name == "src" {
+        slot = 0
+    } else if tex_name == "dst" {
+        slot = 1
+    } else if tex_name == "basE" {
+        slot = 2
+    } else if tex_name == "atlas" {
+        slot = 3
+    } else if tex_name == "tipT" {
+        slot = 5
+    } else if tex_name == "grT" {
+        slot = 6
+    } else if tex_name == "pa" {
+        slot = 2
+    } else if tex_name == "pm" {
+        slot = 3
+    } else if tex_name == "qa" {
+        slot = 4
+    } else if tex_name == "qm" {
+        slot = 7
+    } else if tex_name == "dsT" || tex_name == "udT" {
+        slot = 1
+    }
+
+    SamplerBinding { loc: -1, slot: slot, samp: samp, is_rows: is_rows }
+}
+
+pub fn vs_stage_name(idx: u32) -> str {
+    match idx {
+        0 => "x.vs.vert"
+        1 => "x.vsfan.vert"
+        2 => "x.vsq.vert"
+        3 => "x.vsui.vert"
+        4 => "x.vsdab.vert"
+        5 => "x.vscov.vert"
+        _ => "x.vsmix.vert"
+    }
+}
+
+pub fn ps_stage_name(idx: u32) -> str {
+    match idx {
+        0 => "x.ps.frag"
+        1 => "x.psnull.frag"
+        2 => "x.pscomp.frag"
+        3 => "x.psart.frag"
+        4 => "x.psrim.frag"
+        5 => "x.pscopy.frag"
+        6 => "x.psui.frag"
+        7 => "x.psthumb.frag"
+        8 => "x.pswarp.frag"
+        9 => "x.psphoto.frag"
+        10 => "x.pssheet.frag"
+        11 => "x.psburn.frag"
+        12 => "x.psload.frag"
+        13 => "0.psdab.frag"
+        14 => "1.psdab.frag"
+        15 => "0.pscov.frag"
+        16 => "1.pscov.frag"
+        17 => "0.pscovb.frag"
+        18 => "1.pscovb.frag"
+        19 => "0.psmix.frag"
+        _ => "1.psmix.frag"
+    }
+}
+
+pub fn cs_stage_name(idx: u32) -> str {
+    match idx {
+        0 => "x.csbegin.comp"
+        1 => "0.csmix.comp"
+        _ => "1.csmix.comp"
+    }
+}
+
+/// Returns whether a vertex shader stage takes per-vertex inputs (vs, vsfan, vsui, vsdab, vsmix)
+/// vs full-screen/procedural triangles with no vertex attributes (vsq, vscov).
+pub fn vs_has_vertex_inputs(vs_idx: u32) -> bool {
+    vs_idx != VS_QUAD && vs_idx != VS_COV
+}
+
+priv fn read_shader_src_str(name: str) -> str needs { GlShim, std.Unsafe } {
+    let nb = std.bytes.of_str(name)
+    let raw = GlShim.shader_src(nb)
+    let slen = GlShim.shader_src_len(nb)
+    if raw == 0 || slen == 0 {
+        return ""
+    }
+    let buf: Vec<u8> = Vec.with_capacity(slen)
+    let p = std.ffi.Ptr.from_raw<u8>(raw)
+    for i in 0..slen {
+        buf.push(std.ffi.Ptr.read_at(p, i))
+    }
+    std.text.from_utf8(buf) catch { Malformed => "" }
+}
+
+pub fn compile_gl_shader(kind: u32, src: str) -> u32 needs { Gl, GlShim } {
+    if src.is_empty() {
+        return 0
+    }
+    let sh = Gl.create_shader(kind)
+    if sh == 0 {
+        return 0
+    }
+    let bytes = std.bytes.of_str(src)
+    GlShim.gl_shader_source(sh, bytes)
+    Gl.compile_shader(sh)
+    let ok = GlShim.gl_shader_iv(sh, GL_COMPILE_STATUS)
+    if ok == 0 {
+        Gl.delete_shader(sh)
+        return 0
+    }
+    sh
+}
+
+pub fn link_gl_program(a: u32, b: u32, key: u64) -> GlProgram needs { Gl, GlShim } {
+    let res = GlProgram { key: key }
+    if a == 0 {
+        return res
+    }
+    let p = Gl.create_program()
+    if p == 0 {
+        return res
+    }
+    Gl.attach_shader(p, a)
+    if b != 0 {
+        Gl.attach_shader(p, b)
+    }
+    Gl.link_program(p)
+    if GlShim.gl_program_iv(p, GL_LINK_STATUS) == 0 {
+        Gl.delete_program(p)
+        return res
+    }
+    res.prog = p
+    Gl.use_program(p)
+
+    let active_n = GlShim.gl_program_iv(p, GL_ACTIVE_UNIFORMS)
+    let name_buf: Vec<u8> = Vec.filled(256, 0)
+    let unit_idx: u32 = 0
+    for i in 0..active_n.to_u64() {
+        let ty: u32 = 0
+        let nlen = GlShim.gl_active_uniform_name(p, i.to_u32(), mut name_buf, mut ty)
+        if ty != GL_SAMPLER_2D || nlen == 0 {
+            continue
+        }
+        let u_bytes = name_buf.slice(0, nlen)
+        let uname = std.text.from_utf8(u_bytes) catch { Malformed => continue }
+        let binding = parse_combined_sampler(uname)
+        if binding.slot >= 0 && binding.samp >= 0 && unit_idx < MAX_SAMPLER_BINDINGS.to_u32() {
+            let loc = GlShim.gl_uniform_loc(p, std.bytes.of_str(uname))
+            binding.loc = loc
+            if loc >= 0 {
+                Gl.uniform1i(loc, unit_idx.to_i32())
+            }
+            prog_set_sampler(mut res, unit_idx, binding)
+            unit_idx += 1
+        }
+    }
+    res.num_samplers = unit_idx
+    res.half_loc = GlShim.gl_uniform_loc(p, std.bytes.of_str("half_"))
+    res
+}
+
+@repr(C) @derive(Copy)
+pub struct ShaderBank {
+    vs_ptr: u64 = 0     // u32[VS_COUNT]
+    ps_ptr: u64 = 0     // u32[PS_COUNT]
+    cs_ptr: u64 = 0     // GlProgram[CS_COUNT]
+    progs_ptr: u64 = 0  // GlProgram[MAX_PROGRAMS]
+    progs_len: u32 = 0
+    ready: u32 = 0
+}
+
+pub fn shader_bank_init(mut bank: ShaderBank, dual_src: bool, fetch_kind: i32) -> i32 needs { Gl, GlShim, std.Unsafe } {
+    bank.vs_ptr = GlShim.alloc(VS_COUNT.to_u64() * 4)
+    bank.ps_ptr = GlShim.alloc(PS_COUNT.to_u64() * 4)
+    bank.cs_ptr = GlShim.alloc(CS_COUNT.to_u64() * std.mem.size_of<GlProgram>())
+    bank.progs_ptr = GlShim.alloc(MAX_PROGRAMS * std.mem.size_of<GlProgram>())
+    bank.progs_len = 0
+    if bank.vs_ptr == 0 || bank.ps_ptr == 0 || bank.cs_ptr == 0 || bank.progs_ptr == 0 {
+        return 0
+    }
+
+    let vs_p = std.ffi.MutPtr.from_raw<u32>(bank.vs_ptr)
+    let ps_p = std.ffi.MutPtr.from_raw<u32>(bank.ps_ptr)
+    let cs_p = std.ffi.MutPtr.from_raw<GlProgram>(bank.cs_ptr)
+
+    let all_ok = true
+    for i in 0..VS_COUNT {
+        let src = read_shader_src_str(vs_stage_name(i))
+        let id = compile_gl_shader(GL_VERTEX_SHADER, src)
+        std.ffi.MutPtr.write_at(vs_p, i.to_u64(), id)
+        if id == 0 { all_ok = false }
+    }
+    for i in 0..PS_COUNT {
+        let src = read_shader_src_str(ps_stage_name(i))
+        let patched = if i == PS_MIX0 || i == PS_MIX1 {
+            patch_psmix(src, dual_src, fetch_kind)
+        } else {
+            src
+        }
+        let id = compile_gl_shader(GL_FRAGMENT_SHADER, patched)
+        std.ffi.MutPtr.write_at(ps_p, i.to_u64(), id)
+        if id == 0 { all_ok = false }
+    }
+    for i in 0..CS_COUNT {
+        let src = read_shader_src_str(cs_stage_name(i))
+        let sh = compile_gl_shader(GL_COMPUTE_SHADER, src)
+        let prog = link_gl_program(sh, 0, i.to_u64())
+        if sh != 0 { Gl.delete_shader(sh) }
+        std.ffi.MutPtr.write_at(cs_p, i.to_u64(), prog)
+        if prog.prog == 0 { all_ok = false }
+    }
+
+    // Pre-link core vertex/fragment pairs to avoid first-stroke hitches
+    let _ = shader_bank_get_prog(mut bank, VS_MAIN, PS_MAIN)
+    let _ = shader_bank_get_prog(mut bank, VS_MAIN, PS_NULL)
+    let _ = shader_bank_get_prog(mut bank, VS_FAN, PS_NULL)
+    let _ = shader_bank_get_prog(mut bank, VS_QUAD, PS_COMP)
+    let _ = shader_bank_get_prog(mut bank, VS_QUAD, PS_ART)
+    let _ = shader_bank_get_prog(mut bank, VS_QUAD, PS_RIM)
+    let _ = shader_bank_get_prog(mut bank, VS_QUAD, PS_COPY)
+    let _ = shader_bank_get_prog(mut bank, VS_QUAD, PS_LOAD)
+    let _ = shader_bank_get_prog(mut bank, VS_QUAD, PS_WARP)
+    let _ = shader_bank_get_prog(mut bank, VS_UI, PS_UI)
+    let _ = shader_bank_get_prog(mut bank, VS_UI, PS_THUMB)
+
+    bank.ready = if all_ok { 1 } else { 0 }
+    if all_ok { 1 } else { 0 }
+}
+
+pub fn shader_bank_get_prog(mut bank: ShaderBank, vs_idx: u32, ps_idx: u32) -> GlProgram needs { Gl, GlShim, std.Unsafe } {
+    if bank.progs_ptr == 0 || vs_idx >= VS_COUNT || ps_idx >= PS_COUNT {
+        return GlProgram {}
+    }
+    let key: u64 = (vs_idx.to_u64() << 32) | ps_idx.to_u64()
+    let progs = std.ffi.MutPtr.from_raw<GlProgram>(bank.progs_ptr)
+    for i in 0..bank.progs_len.to_u64() {
+        let p = std.ffi.MutPtr.read_at(progs, i)
+        if p.key == key {
+            return p
+        }
+    }
+    let vs_id = std.ffi.MutPtr.read_at(std.ffi.MutPtr.from_raw<u32>(bank.vs_ptr), vs_idx.to_u64())
+    let ps_id = std.ffi.MutPtr.read_at(std.ffi.MutPtr.from_raw<u32>(bank.ps_ptr), ps_idx.to_u64())
+    let linked = link_gl_program(vs_id, ps_id, key)
+    if linked.prog != 0 && bank.progs_len.to_u64() < MAX_PROGRAMS {
+        std.ffi.MutPtr.write_at(progs, bank.progs_len.to_u64(), linked)
+        bank.progs_len += 1
+    }
+    linked
+}
+
+pub fn shader_bank_get_cs(bank: ShaderBank, cs_idx: u32) -> GlProgram needs { std.Unsafe } {
+    if bank.cs_ptr == 0 || cs_idx >= CS_COUNT {
+        return GlProgram {}
+    }
+    std.ffi.MutPtr.read_at(std.ffi.MutPtr.from_raw<GlProgram>(bank.cs_ptr), cs_idx.to_u64())
+}
+
+pub fn shader_bank_destroy(mut bank: ShaderBank) needs { Gl, GlShim, std.Unsafe } {
+    if bank.progs_ptr != 0 {
+        let progs = std.ffi.MutPtr.from_raw<GlProgram>(bank.progs_ptr)
+        for i in 0..bank.progs_len.to_u64() {
+            let p = std.ffi.MutPtr.read_at(progs, i)
+            if p.prog != 0 { Gl.delete_program(p.prog) }
+        }
+        GlShim.free(bank.progs_ptr)
+        bank.progs_ptr = 0
+        bank.progs_len = 0
+    }
+    if bank.cs_ptr != 0 {
+        let cs_p = std.ffi.MutPtr.from_raw<GlProgram>(bank.cs_ptr)
+        for i in 0..CS_COUNT.to_u64() {
+            let p = std.ffi.MutPtr.read_at(cs_p, i)
+            if p.prog != 0 { Gl.delete_program(p.prog) }
+        }
+        GlShim.free(bank.cs_ptr)
+        bank.cs_ptr = 0
+    }
+    if bank.vs_ptr != 0 {
+        let vs_p = std.ffi.MutPtr.from_raw<u32>(bank.vs_ptr)
+        for i in 0..VS_COUNT.to_u64() {
+            let id = std.ffi.MutPtr.read_at(vs_p, i)
+            if id != 0 { Gl.delete_shader(id) }
+        }
+        GlShim.free(bank.vs_ptr)
+        bank.vs_ptr = 0
+    }
+    if bank.ps_ptr != 0 {
+        let ps_p = std.ffi.MutPtr.from_raw<u32>(bank.ps_ptr)
+        for i in 0..PS_COUNT.to_u64() {
+            let id = std.ffi.MutPtr.read_at(ps_p, i)
+            if id != 0 { Gl.delete_shader(id) }
+        }
+        GlShim.free(bank.ps_ptr)
+        bank.ps_ptr = 0
+    }
+    bank.ready = 0
+}
