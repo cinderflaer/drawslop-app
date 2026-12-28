@@ -216,6 +216,9 @@ static struct {
     struct wl_surface *cursor_surface;
     uint32_t pointer_serial;
     uint32_t cursor_kind;
+    uint32_t cursor_applied_serial;
+    uint32_t cursor_applied_kind;
+    int32_t cursor_theme_scale;
 
     struct xkb_context *xkb_ctx;
     struct xkb_keymap *xkb_keymap;
@@ -235,6 +238,9 @@ static struct {
     float ptr_x, ptr_y;
     uint32_t ptr_buttons;
     uint32_t ptr_down_flags;
+    uint32_t last_ptr_kind;
+    float last_ptr_x, last_ptr_y;
+    uint32_t last_ev_t;
 
     /* Tablet stylus state */
     int32_t pen_in_prox;
@@ -271,14 +277,44 @@ static uint32_t now_ms(void) {
     return (uint32_t)((n - g_wl.t0_ns) / 1000000ull);
 }
 
-static void q_push(DslxEv ev) {
+static void q_push_raw(DslxEv ev) {
+    /* Coalesce consecutive mouse hover-only events so stale hover never piles up. */
+    if (ev.kind == 10 && ev.dev == 0 && g_wl.q_head != g_wl.q_tail) {
+        uint32_t prev = (g_wl.q_tail + EV_CAP - 1) % EV_CAP;
+        if (g_wl.q[prev].kind == 10 && g_wl.q[prev].dev == 0) {
+            g_wl.q[prev] = ev;
+            return;
+        }
+    }
     uint32_t next = (g_wl.q_tail + 1) % EV_CAP;
     if (next == g_wl.q_head) {
         g_wl.q_head = (g_wl.q_head + 1) % EV_CAP;
     }
-    if (ev.t == 0) ev.t = now_ms();
     g_wl.q[g_wl.q_tail] = ev;
     g_wl.q_tail = next;
+}
+
+static void q_push(DslxEv ev) {
+    /* Unified monotonic app-relative ms clock (never mix Wayland epoch with now_ms). */
+    uint32_t t = now_ms();
+    if (ev.dev == 0 && (ev.kind == 1 || ev.kind == 2 || ev.kind == 3)) {
+        if (t <= g_wl.last_ev_t) t = g_wl.last_ev_t + 1;
+        /* mouseWay parity: emit final move before release if pointer moved since last sample. */
+        if (ev.kind == 3 && (g_wl.last_ptr_kind == 1 || g_wl.last_ptr_kind == 2) &&
+            (ev.x != g_wl.last_ptr_x || ev.y != g_wl.last_ptr_y)) {
+            DslxEv mv = ev;
+            mv.kind = 2;
+            mv.t = t;
+            q_push_raw(mv);
+            t += 1;
+        }
+        g_wl.last_ev_t = t;
+        g_wl.last_ptr_kind = ev.kind;
+        g_wl.last_ptr_x = ev.x;
+        g_wl.last_ptr_y = ev.y;
+    }
+    ev.t = t;
+    q_push_raw(ev);
 }
 
 static void update_phys_dims(void) {
@@ -308,12 +344,26 @@ static void update_phys_dims(void) {
 
 static void apply_cursor(void) {
     if (!g_wl.pointer || !g_wl.pointer_serial) return;
+    if (g_wl.cursor_applied_serial == g_wl.pointer_serial &&
+        g_wl.cursor_applied_kind == g_wl.cursor_kind) {
+        return;
+    }
+    g_wl.cursor_applied_serial = g_wl.pointer_serial;
+    g_wl.cursor_applied_kind = g_wl.cursor_kind;
+
     if (g_wl.cursor_kind == 1) {
         wl_pointer_set_cursor(g_wl.pointer, g_wl.pointer_serial, NULL, 0, 0);
         return;
     }
+    int32_t isc = (int32_t)floorf((g_wl.scale > 0.25f ? g_wl.scale : 1.0f) + 0.5f);
+    if (isc < 1) isc = 1;
+    if (g_wl.cursor_theme && g_wl.cursor_theme_scale != isc) {
+        wl_cursor_theme_destroy(g_wl.cursor_theme);
+        g_wl.cursor_theme = NULL;
+    }
     if (!g_wl.cursor_theme && g_wl.shm) {
-        g_wl.cursor_theme = wl_cursor_theme_load(NULL, 24, g_wl.shm);
+        g_wl.cursor_theme = wl_cursor_theme_load(NULL, 24 * isc, g_wl.shm);
+        g_wl.cursor_theme_scale = isc;
     }
     if (!g_wl.cursor_surface && g_wl.compositor) {
         g_wl.cursor_surface = wl_compositor_create_surface(g_wl.compositor);
@@ -333,10 +383,12 @@ static void apply_cursor(void) {
     struct wl_cursor_image *img = cur->images[0];
     struct wl_buffer *buf = wl_cursor_image_get_buffer(img);
     if (!buf) return;
+    wl_surface_set_buffer_scale(g_wl.cursor_surface, isc);
     wl_surface_attach(g_wl.cursor_surface, buf, 0, 0);
     wl_surface_damage(g_wl.cursor_surface, 0, 0, (int32_t)img->width, (int32_t)img->height);
     wl_surface_commit(g_wl.cursor_surface);
-    wl_pointer_set_cursor(g_wl.pointer, g_wl.pointer_serial, g_wl.cursor_surface, (int32_t)img->hotspot_x, (int32_t)img->hotspot_y);
+    wl_pointer_set_cursor(g_wl.pointer, g_wl.pointer_serial, g_wl.cursor_surface,
+                          (int32_t)img->hotspot_x / isc, (int32_t)img->hotspot_y / isc);
 }
 
 /* ---- xdg-shell listeners ---- */
@@ -923,6 +975,10 @@ int32_t dslx_wl_toggle_fullscreen(void) {
 
 static int32_t wl_poll_dispatch(int timeout_ms) {
     if (!g_wl.display) return -1;
+    if (wl_display_dispatch_pending(g_wl.display) < 0) {
+        g_wl.closing = 1;
+        return -1;
+    }
     while (wl_display_prepare_read(g_wl.display) != 0) {
         if (wl_display_dispatch_pending(g_wl.display) < 0) {
             g_wl.closing = 1;
@@ -944,10 +1000,14 @@ static int32_t wl_poll_dispatch(int timeout_ms) {
             g_wl.closing = 1;
             return -1;
         }
-        if (wl_display_dispatch_pending(g_wl.display) < 0) {
-            g_wl.closing = 1;
-            return -1;
-        }
+        int dispatched;
+        do {
+            dispatched = wl_display_dispatch_pending(g_wl.display);
+            if (dispatched < 0) {
+                g_wl.closing = 1;
+                return -1;
+            }
+        } while (dispatched > 0);
     } else {
         wl_display_cancel_read(g_wl.display);
         if (r > 0 && (pfd.revents & (POLLERR | POLLHUP))) {
@@ -998,30 +1058,61 @@ void dslx_export_timer_set(uint64_t ns) { g_export_timer_ns = ns; }
 uint64_t dslx_export_timer_get(void) { return g_export_timer_ns; }
 
 /* ---- Fontconfig + FreeType helpers ---- */
+static int is_bad_ui_font_path(const char *path) {
+    if (!path) return 1;
+    if (strstr(path, "Math") || strstr(path, "Serif") || strstr(path, "serif") ||
+        strstr(path, "TeX") || strstr(path, "Mono") || strstr(path, "Emoji") ||
+        strstr(path, "Oblique") || strstr(path, "Italic")) {
+        return 1;
+    }
+    return 0;
+}
+
 int32_t dslx_fc_find_font(int32_t weight, uint8_t *out_path, size_t out_cap) {
     if (!out_path || out_cap < 2) return 0;
     FcInit();
-    const char *spec = "sans-serif";
-    if (weight >= 650) spec = "sans-serif:weight=bold";
-    else if (weight >= 600) spec = "sans-serif:weight=semibold";
-    else if (weight >= 500) spec = "sans-serif:weight=medium";
+    static const char *const bold_specs[] = {
+        "Inter:weight=semibold",
+        "Noto Sans:weight=semibold",
+        "Liberation Sans:style=Bold",
+        "Cantarell:weight=bold",
+        "DejaVu Sans:style=Bold",
+        "sans-serif:weight=bold",
+        NULL
+    };
+    static const char *const reg_specs[] = {
+        "Inter:weight=regular",
+        "Noto Sans:weight=regular",
+        "Liberation Sans:style=Regular",
+        "Cantarell:weight=regular",
+        "DejaVu Sans:style=Book",
+        "DejaVu Sans:style=Regular",
+        "sans-serif:weight=regular",
+        NULL
+    };
+    const char *const *specs = (weight >= 600) ? bold_specs : reg_specs;
 
-    FcPattern *pat = FcNameParse((const unsigned char *)spec);
-    if (pat) {
-        FcConfigSubstitute(NULL, pat, 0);
-        FcDefaultSubstitute(pat);
-        int res = 0;
-        FcPattern *match = FcFontMatch(NULL, pat, &res);
-        FcPatternDestroy(pat);
-        if (match) {
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; specs[i]; i++) {
+            FcPattern *pat = FcNameParse((const unsigned char *)specs[i]);
+            if (!pat) continue;
+            FcConfigSubstitute(NULL, pat, 0);
+            FcDefaultSubstitute(pat);
+            int res = 0;
+            FcPattern *match = FcFontMatch(NULL, pat, &res);
+            FcPatternDestroy(pat);
+            if (!match) continue;
             unsigned char *file = NULL;
             if (FcPatternGetString(match, "file", 0, &file) == 0 && file) {
-                size_t len = strlen((const char *)file);
-                if (len < out_cap) {
-                    memcpy(out_path, file, len);
-                    out_path[len] = '\0';
-                    FcPatternDestroy(match);
-                    return (int32_t)len;
+                const char *fpath = (const char *)file;
+                if (pass == 1 || !is_bad_ui_font_path(fpath)) {
+                    size_t len = strlen(fpath);
+                    if (len < out_cap) {
+                        memcpy(out_path, fpath, len);
+                        out_path[len] = '\0';
+                        FcPatternDestroy(match);
+                        return (int32_t)len;
+                    }
                 }
             }
             FcPatternDestroy(match);
@@ -1076,7 +1167,7 @@ int32_t dslx_ft_render_char(uint64_t face_handle, uint32_t ch, uint8_t *out_buf,
     out_metrics[1] = (int32_t)bh;
     out_metrics[2] = (int32_t)g->bitmap_left;
     out_metrics[3] = (int32_t)g->bitmap_top;
-    out_metrics[4] = (int32_t)((g->advance.x + 32) >> 6);
+    out_metrics[4] = (int32_t)g->advance.x;
     if (bw > 0 && bh > 0 && g->bitmap.buffer && out_buf && (size_t)bw * bh <= buf_cap) {
         int pitch = g->bitmap.pitch;
         for (uint32_t y = 0; y < bh; y++) {

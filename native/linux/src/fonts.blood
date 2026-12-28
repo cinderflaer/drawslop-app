@@ -45,12 +45,14 @@ pub fn AtlasPacker.next_font(mut p: AtlasPacker, line_h: u32) {
     p.row_h = 0
 }
 
+/// Pixel sizes calibrated for Linux sans-serif (DejaVu Sans / Inter) to match Windows Segoe UI
+/// horizontal metrics ([13, 13, 21, 11] in host_win.cpp) so compact pill labels like "Inside" fit cleanly.
 pub fn font_px_for(idx: u32) -> f32 {
     match idx {
-        0 => 13.0
-        1 => 13.0
-        2 => 21.0
-        _ => 11.0
+        0 => 11.5
+        1 => 11.5
+        2 => 19.0
+        _ => 10.0
     }
 }
 
@@ -128,13 +130,16 @@ pub fn fonts_build_and_upload(scale: f32) -> i32 needs { FontShim, GpuBridge } {
             let bh = std.num.max(metrics[1], 0).to_u32()
             let bleft = metrics[2]
             let btop = metrics[3]
-            let adv = std.num.max(metrics[4], 1).to_u32()
+            let adv_f = std.num.max(metrics[4].to_f32() / 64.0, 1.0)
+            let adv_px = (adv_f + 0.5).to_u32()
+            let gx_pad = if bleft < 0 { -bleft } else { 0 }
+            let right_edge = (bw.to_i32() + std.num.max(bleft, 0) + gx_pad).to_u32()
 
-            let pw = std.num.max(adv, bw) + 4
+            let pw = std.num.max(adv_px, right_edge) + 4
             let (ax, ay, fit) = packer.alloc(pw, ph)
             if fit {
                 if bw > 0 && bh > 0 && bw.to_u64() * bh.to_u64() <= bmp_buf.len() {
-                    let dst_x0 = ax.to_i32() + 2 + bleft
+                    let dst_x0 = ax.to_i32() + 2 + gx_pad + bleft
                     let dst_y0 = ay.to_i32() + asc - btop
                     for by in 0u32..bh {
                         let dy = dst_y0 + by.to_i32()
@@ -155,12 +160,12 @@ pub fn fonts_build_and_upload(scale: f32) -> i32 needs { FontShim, GpuBridge } {
                     v1: (ay + ph).to_f32() / at_f,
                     w: pw.to_f32(),
                     h: ph.to_f32(),
-                    ox: -2.0,
+                    ox: (-2 - gx_pad).to_f32(),
                     oy: 0.0,
-                    adv: adv.to_f32(),
+                    adv: adv_f,
                 }
             } else {
-                glyphs[idx] = Glyph { adv: adv.to_f32() }
+                glyphs[idx] = Glyph { adv: adv_f }
             }
         }
         packer.next_font(ph)
